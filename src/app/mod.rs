@@ -5300,14 +5300,14 @@ impl App {
             .collect()
     }
 
-    fn cycle_focus(&mut self) {
+    fn cycle_focus(&mut self, backwards: bool) {
         // Skip hidden panes when cycling.
         let mut next = self.focus;
         for _ in 0..3 {
-            next = match next {
-                Pane::Tree => Pane::Editor,
-                Pane::Editor => Pane::Terminal,
-                Pane::Terminal => Pane::Tree,
+            next = match (next, backwards) {
+                (Pane::Tree, false) | (Pane::Terminal, true) => Pane::Editor,
+                (Pane::Editor, false) | (Pane::Tree, true) => Pane::Terminal,
+                (Pane::Terminal, false) | (Pane::Editor, true) => Pane::Tree,
             };
             if self.pane_visible(next) {
                 break;

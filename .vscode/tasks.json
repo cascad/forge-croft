@@ -1,0 +1,13 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build Forge Croft (WSL)",
+      "type": "shell",
+      "command": "bash forge/croft.sh --build",
+      "windows": { "command": ".\\forge-croft.cmd --build" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    }
+  ]
+}

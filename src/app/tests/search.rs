@@ -432,7 +432,7 @@ fn cycling_focus_away_from_search_clears_search_focus_flag() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.set_sidebar_view(SidebarView::Search);
-    app.cycle_focus();
+    app.cycle_focus(false);
     assert!(!app.search.focused);
 }
 

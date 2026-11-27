@@ -1,0 +1,2 @@
+forge/*.sh text eol=lf
+forge-croft.cmd text eol=crlf

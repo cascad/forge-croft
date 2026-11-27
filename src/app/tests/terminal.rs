@@ -5264,7 +5264,7 @@ fn cycling_focus_into_the_editor_also_restores_a_maximized_terminal() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.terminal_maximized = true;
     for _ in 0..3 {
-        app.cycle_focus();
+        app.cycle_focus(false);
         if matches!(app.focus, Pane::Editor) {
             break;
         }
@@ -5277,6 +5277,25 @@ fn cycling_focus_into_the_editor_also_restores_a_maximized_terminal() {
         !app.terminal_maximized,
         "cycling into the editor must restore it, same as any other route"
     );
+}
+
+#[test]
+fn shift_f6_cycles_backwards_and_skips_hidden_panes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = true;
+    app.show_tree = true;
+    app.focus_pane(Pane::Terminal);
+    let previous = key(KeyCode::F(6), KeyModifiers::SHIFT);
+    for expected in [Pane::Editor, Pane::Tree, Pane::Terminal] {
+        app.handle_key(previous).unwrap();
+        assert!(app.focus == expected);
+    }
+    app.show_tree = false;
+    app.handle_key(previous).unwrap();
+    assert!(app.focus == Pane::Editor);
+    app.handle_key(previous).unwrap();
+    assert!(app.focus == Pane::Terminal);
 }
 
 /// vim's `e` at the last word of a row hops to the next row's first word

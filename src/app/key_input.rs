@@ -1209,7 +1209,10 @@ impl App {
         // F6 pauses a running program (VS Code's Pause key) ONLY while a debug
         // session is live; with no session it falls through to its long-standing
         // role as croft's cycle-focus key.
-        if matches!(key.code, KeyCode::F(6)) && !self.debug_sessions.is_empty() {
+        if matches!(key.code, KeyCode::F(6))
+            && key.modifiers != KeyModifiers::SHIFT
+            && !self.debug_sessions.is_empty()
+        {
             self.debug_pause();
             return Ok(());
         }
@@ -1526,7 +1529,7 @@ impl App {
                 return Ok(());
             }
             (KeyCode::F(6), _) => {
-                self.cycle_focus();
+                self.cycle_focus(key.modifiers == KeyModifiers::SHIFT);
                 return Ok(());
             }
             _ => {}

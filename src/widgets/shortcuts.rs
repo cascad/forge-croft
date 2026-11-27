@@ -42,8 +42,8 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "F6",
-                description: "Cycle focus across panes",
+                keys: "F6 / Shift+F6",
+                description: "Focus the next / previous visible pane",
                 handler: "",
             },
             ShortcutEntry {

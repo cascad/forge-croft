@@ -4,6 +4,8 @@
 
 # croft
 
+[Forge Croft — запуск в Windows Terminal, Vim, панели и пример сборки](forge/README.md)
+
 A VS Code style three pane workspace that runs entirely inside your terminal. Written in Rust, shipped as a single static binary. The goal is a complete VS Code replacement: everything VS Code does, without leaving the TUI.
 
 ![croft explainer: a tour of the editor, terminal, Source Control, Live Run, and themes](https://raw.githubusercontent.com/vitali87/croft-assets/main/readme/overview.webp)
