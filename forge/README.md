@@ -1,6 +1,6 @@
 # Forge Croft
 
-Терминальная IDE на базе [Croft v0.2.182](https://github.com/vitali87/croft/tree/v0.2.182). На Windows PowerShell запускает локальную сборку в Ubuntu WSL2. Для первой пробы откройте PowerShell в Windows Terminal.
+Терминальная IDE на базе [Croft v0.2.182](https://github.com/vitali87/croft/tree/v0.2.182). На Windows откройте PowerShell в WezTerm или Windows Terminal. Команда запускает локальную сборку в Ubuntu WSL2.
 
 ## Запуск
 
@@ -9,6 +9,8 @@
 ```powershell
 .\forge-croft.cmd
 ```
+
+Если вкладка WezTerm уже открыта в Ubuntu, выполните `bash /mnt/f/repo/forge_croft/forge/croft.sh`.
 
 Откроется маленький Rust-проект с файлом `src/main.rs`. В редакторе нажмите `F8`. Задача из `.vscode/tasks.json` соберёт и запустит программу. В терминале появится `Hello, Forge Croft!`. Измените приветствие и снова нажмите `F8`, чтобы увидеть результат.
 

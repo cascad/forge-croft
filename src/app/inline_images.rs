@@ -2232,16 +2232,39 @@ pub(super) fn write_inline_images<'a>(
     pictures: impl IntoIterator<Item = (u16, u16, &'a [u8])>,
     cursor_on: bool,
 ) {
+    static WEZTERM_CONPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wezterm_conpty = *WEZTERM_CONPTY.get_or_init(|| {
+        std::env::var_os("WSL_DISTRO_NAME").is_some()
+            && std::env::var("TERM_PROGRAM").as_deref() == Ok("WezTerm")
+            && std::env::var_os("SSH_TTY").is_none()
+    });
     let _ = write!(out, "\x1b[?25l\x1b[s");
     for (cell_x, cell_y, payload) in pictures {
-        let _ = write!(out, "\x1b[{};{}H", cell_y + 1, cell_x + 1);
-        let _ = out.write_all(payload);
+        let _ = write_positioned_image(out, cell_x, cell_y, payload, wezterm_conpty);
     }
     let _ = write!(out, "\x1b[u");
     if cursor_on {
         let _ = write!(out, "\x1b[?25h");
     }
     let _ = out.flush();
+}
+
+pub(super) fn write_positioned_image(
+    out: &mut impl std::io::Write,
+    x: u16,
+    y: u16,
+    payload: &[u8],
+    wezterm_conpty: bool,
+) -> std::io::Result<()> {
+    write!(out, "\x1b[{};{}H", y + 1, x + 1)?;
+    if wezterm_conpty && let Some(file) = payload.strip_prefix(b"\x1b]1337;File=") {
+        // ConPTY publishes the requested position when the cursor is visible.
+        // Keep WezTerm's own cursor there while it places this fixed overlay.
+        out.write_all(b"\x1b[?25h\x1b]1337;File=doNotMoveCursor=1;")?;
+        out.write_all(file)?;
+        return out.write_all(b"\x1b[?25l");
+    }
+    out.write_all(payload)
 }
 
 /// The SGR prefix (reset + truecolor fg/bg) for one ratatui cell, used when

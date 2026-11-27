@@ -4133,6 +4133,24 @@ fn the_activity_bar_pictures_share_one_caret_guard() {
     assert_eq!(one, batch_of_one);
 }
 
+#[test]
+fn wezterm_conpty_places_inline_overlays_at_the_requested_cell() {
+    let osc = b"\x1b]1337;File=inline=1:UE5H\x07";
+    let mut out = Vec::new();
+    write_positioned_image(&mut out, 4, 2, osc, true).unwrap();
+    assert_eq!(
+        out,
+        b"\x1b[3;5H\x1b[?25h\x1b]1337;File=doNotMoveCursor=1;inline=1:UE5H\x07\x1b[?25l"
+    );
+
+    out.clear();
+    write_positioned_image(&mut out, 4, 2, osc, false).unwrap();
+    assert_eq!(out, b"\x1b[3;5H\x1b]1337;File=inline=1:UE5H\x07");
+    out.clear();
+    write_positioned_image(&mut out, 0, 0, b"\x1bPqDATA\x1b\\", true).unwrap();
+    assert_eq!(out, b"\x1b[1;1H\x1bPqDATA\x1b\\");
+}
+
 /// #2062: every activity-bar icon's pictures come out of the icon table
 /// exactly as the per-icon code baked them: its own picture and Kitty id,
 /// the view icons centered, the gear and the heart lower, the heart in its
