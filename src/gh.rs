@@ -6,7 +6,7 @@
 //! of "No such file or directory (os error 2)".
 
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 
 /// Why `gh` could not run when it is not installed.
 pub const MISSING: &str = "the GitHub CLI (gh) is not installed; install it from https://cli.github.com, then run gh auth login";
@@ -51,12 +51,12 @@ const TOKEN_VARS: [&str; 4] = [
 
 /// Whether `program`, run with `args` and its output thrown away, exits 0.
 fn succeeds(program: &str, args: &[&str]) -> Result<bool, String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::proc::command(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::review_ops::spawn_retrying_busy(&mut cmd)
+    crate::proc::spawn_retrying_busy(&mut cmd)
         .and_then(|mut child| child.wait())
         .map(|status| status.success())
         .map_err(|e| spawn_error(&e, None))
@@ -90,12 +90,12 @@ pub fn check_ready(program: &str) -> Result<(), String> {
 /// says is logged in is enough here, and a PR on one that is not fails
 /// later with gh's own message.
 fn any_host_signed_in(program: &str) -> Result<bool, String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::proc::command(program);
     cmd.args(["auth", "status"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out = crate::review_ops::spawn_retrying_busy(&mut cmd)
+    let out = crate::proc::spawn_retrying_busy(&mut cmd)
         .and_then(|child| child.wait_with_output())
         .map_err(|e| spawn_error(&e, None))?;
     let says = |b: &[u8]| String::from_utf8_lossy(b).contains("Logged in to");
@@ -105,6 +105,7 @@ fn any_host_signed_in(program: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn a_missing_gh_says_how_to_get_it() {
