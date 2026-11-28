@@ -163,6 +163,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_debug_build",
     "app.test_worker.drain",
     "app.drain_pending_test_debug",
+    "app.drain_python_debug_setup",
     "app.drain_pending_cargo_launch",
     "app.say_why_test_runs_ended",
     "app.sync_coverage",

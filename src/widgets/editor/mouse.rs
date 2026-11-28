@@ -235,11 +235,8 @@ impl Editor {
         ch: usize,
         root: &Path,
     ) -> Vec<(crate::lsp::manager::DiagnosticSeverity, String)> {
-        if self.diagnostics_path.as_deref() != self.path.as_deref() {
-            return Vec::new();
-        }
         let mut out = Vec::new();
-        for d in &self.diagnostics {
+        for d in self.visible_diagnostics() {
             let (start_line, start_char) = self.diagnostic_row(d.start_line, d.start_char);
             let (end_line, end_char) = self.diagnostic_row(d.end_line, d.end_char);
             if line < start_line || line > end_line {
@@ -281,10 +278,7 @@ impl Editor {
         if let Some((start, end)) = self.word_at(line, ch) {
             return Some((line, start, end));
         }
-        if self.diagnostics_path.as_deref() != self.path.as_deref() {
-            return None;
-        }
-        for d in &self.diagnostics {
+        for d in self.visible_diagnostics() {
             let (start_line, start_char) = self.diagnostic_row(d.start_line, d.start_char);
             let (end_line, end_char) = self.diagnostic_row(d.end_line, d.end_char);
             if line < start_line || line > end_line {

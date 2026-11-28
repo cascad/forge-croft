@@ -1552,7 +1552,7 @@ fn the_keyboard_shortcuts_view_spells_chords_for_linux() {
     assert_eq!(shown("toggle_line_comment"), "Ctrl+/");
     assert_eq!(shown("join_lines"), "Ctrl+Alt+Shift+J");
     assert_eq!(shown("toggle_vim_mode"), "Super+E");
-    assert_eq!(shown("toggle_terminal"), "Ctrl+J");
+    assert_eq!(shown("toggle_terminal"), "Ctrl+T");
     assert_eq!(shown("move_line_up"), "Alt+\u{2191}");
     assert_eq!(shown("copy_line_down"), "Shift+Alt+\u{2193}");
 }

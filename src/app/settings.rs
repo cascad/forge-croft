@@ -1383,6 +1383,7 @@ impl App {
 
         self.save_cleanup = crate::widgets::editor::SaveCleanup::from_prefs(p);
         self.follow_vim_mode_pref(p.vim_mode);
+        self.vim.set_command_keys(p.vim_command_keys.clone());
         if !p.disable_inline_blame && !self.inline_blame_enabled {
             // Re-enabling refetches, like toggle_inline_blame.
             self.blame_fetched = None;

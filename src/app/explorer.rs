@@ -1445,7 +1445,77 @@ impl App {
             return;
         }
         let extending = key.modifiers.contains(KeyModifiers::SHIFT);
-        match key.code {
+        let code = if self.vim.enabled && (key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            let command = match self.vim.command_key(key).code {
+                KeyCode::Char(c) if extending => KeyCode::Char(c.to_ascii_uppercase()),
+                code => code,
+            };
+            match command {
+                KeyCode::Char('h') => {
+                    self.tree.collapse_selection_branch();
+                    return;
+                }
+                KeyCode::Char('j') => KeyCode::Down,
+                KeyCode::Char('k') => KeyCode::Up,
+                KeyCode::Char('l' | 'o') => {
+                    if self
+                        .tree
+                        .nodes
+                        .get(self.tree.selected)
+                        .is_some_and(|node| node.is_dir)
+                    {
+                        self.tree.expand_selected();
+                        return;
+                    }
+                    KeyCode::Enter
+                }
+                KeyCode::Char('P') => KeyCode::Right,
+                KeyCode::Char(c @ ('a' | 'A')) => {
+                    let target = self.explorer_create_target_dir();
+                    let kind = if c == 'a' {
+                        CreateKind::File
+                    } else {
+                        CreateKind::Folder
+                    };
+                    self.open_create_prompt(kind, target);
+                    return;
+                }
+                KeyCode::Char('r') => {
+                    if let Some(path) = self.explorer_selected_path() {
+                        self.open_rename_prompt(path);
+                    }
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    self.delete_selection();
+                    return;
+                }
+                KeyCode::Char(c @ ('y' | 'x')) => {
+                    let mode = if c == 'y' {
+                        ExplorerClipMode::Copy
+                    } else {
+                        ExplorerClipMode::Cut
+                    };
+                    self.copy_selection_to_explorer_clipboard(mode);
+                    return;
+                }
+                KeyCode::Char('p') => {
+                    self.paste_explorer_clipboard();
+                    return;
+                }
+                KeyCode::Char(c @ ('H' | 'R')) => {
+                    if c == 'H' {
+                        self.tree.show_excluded = !self.tree.show_excluded;
+                    }
+                    self.tree.refresh_roots();
+                    return;
+                }
+                _ => key.code,
+            }
+        } else {
+            key.code
+        };
+        match code {
             KeyCode::Up => {
                 if extending {
                     self.tree.move_up_extend();
@@ -2217,6 +2287,7 @@ impl App {
         // that kept them showed the previous project's errors forever.
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.sync_build_diagnostic_overlays(true);
         // Refresh the window/icon title: it was emitted once at startup from
         // the launch dir and never updated, so after a re-root it kept showing
         // the parent (e.g. "Documents") instead of the repo. OSC 0 is
@@ -2278,6 +2349,7 @@ impl App {
         // refusing NEW debug builds until the stale compile finished.
         self.disarm_failure_breakpoint();
         self.pending_test_debug = None;
+        self.pending_python_debug.clear();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }
@@ -2484,10 +2556,10 @@ impl App {
             .is_some_and(|t| now.duration_since(t.last) < TREE_TYPEAHEAD_WINDOW);
         let prefix = if within_window {
             let mut p = self.tree_typeahead.as_ref().unwrap().prefix.clone();
-            p.push(c.to_ascii_lowercase());
+            p.extend(c.to_lowercase());
             p
         } else {
-            c.to_ascii_lowercase().to_string()
+            c.to_lowercase().to_string()
         };
         let n = self.tree.nodes.len();
         if n > 0 {

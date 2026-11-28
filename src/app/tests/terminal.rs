@@ -1618,29 +1618,27 @@ fn cmd_c_on_terminal_selection_lands_text_on_macos_clipboard() {
 }
 
 #[test]
-fn ctrl_j_is_recognized_as_terminal_toggle() {
-    assert!(is_terminal_toggle_key(key(
+fn ctrl_t_is_recognized_as_terminal_toggle_on_both_layouts() {
+    for letter in ['t', 'T', 'е', 'Е'] {
+        assert!(is_terminal_toggle_key(key(
+            KeyCode::Char(letter),
+            KeyModifiers::CONTROL
+        )));
+    }
+}
+
+#[test]
+fn only_plain_control_t_toggles_the_terminal() {
+    assert!(!is_terminal_toggle_key(key(
         KeyCode::Char('j'),
         KeyModifiers::CONTROL
     )));
-}
-
-#[test]
-fn ctrl_shift_j_is_not_terminal_toggle_anymore() {
-    // Ctrl+Shift+J is now reserved for the terminal-maximize chord, so
-    // the terminal-toggle matcher must reject it. Ctrl+J alone (with no
-    // shift) still toggles.
-    let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-    assert!(!is_terminal_toggle_key(key(KeyCode::Char('J'), mods)));
-    assert!(!is_terminal_toggle_key(key(KeyCode::Char('j'), mods)));
-}
-
-#[test]
-fn plain_j_is_not_terminal_toggle() {
-    assert!(!is_terminal_toggle_key(key(
-        KeyCode::Char('j'),
-        KeyModifiers::NONE
-    )));
+    for mods in [
+        KeyModifiers::NONE,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ] {
+        assert!(!is_terminal_toggle_key(key(KeyCode::Char('t'), mods)));
+    }
 }
 
 #[test]

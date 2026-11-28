@@ -751,6 +751,13 @@ impl App {
         self.move_active_editor_to_group(target, dir);
     }
 
+    pub(super) fn select_editor_tab(&mut self, idx: usize) {
+        if self.editor.select(idx) {
+            self.sync_open_file_poll_mtime();
+            self.status = format!("Tab {}", idx + 1);
+        }
+    }
+
     /// View: Move Editor Left / Right (#1565): the active tab one place
     /// along its tab bar. At the end of the bar (or of the pinned block)
     /// nothing moves and the status line says so.

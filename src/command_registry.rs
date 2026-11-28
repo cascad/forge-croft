@@ -639,7 +639,7 @@ commands! {
     TransposeCharacters {
         id: "transpose_characters",
         title: "Transpose Characters around the Cursor",
-        hint: "Ctrl+T",
+        hint: "",
     }
     IndentationToSpaces {
         id: "indentation_to_spaces",
@@ -1875,7 +1875,7 @@ commands! {
     ToggleTerminal {
         id: "toggle_terminal",
         title: "View: Toggle Terminal",
-        hint: "Ctrl+J",
+        hint: "Ctrl+T",
     }
     /// The Customize Layout popup's rows as commands (#852), VS Code's
     /// names: the bars' visibility, the side bar's side, and pickers for
@@ -2710,6 +2710,16 @@ commands! {
         id: "navigator_ignore_comment",
         title: "Navigator: Ignore Comment",
         hint: "Shift+F4",
+    }
+    ToggleExplorerFocus {
+        id: "toggle_explorer_focus",
+        title: "View: Toggle Focus Between Explorer and Editor",
+        hint: "",
+    }
+    DebugCheckSetup {
+        id: "debug_check_setup",
+        title: "Debug: Check Setup",
+        hint: "",
     }
 }
 

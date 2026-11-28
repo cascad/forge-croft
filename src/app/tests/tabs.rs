@@ -877,7 +877,7 @@ fn build_tab_context_menu_items_offers_copy_path_for_any_path_local_or_remote() 
 #[test]
 fn build_tab_context_menu_items_offers_keep_open_only_for_a_preview_tab() {
     let p = std::path::Path::new("/tmp/demo.rs");
-    // Preview tab (italic): "Keep Open" appears, carrying this tab's index, and
+    // Preview tab: "Keep Open" appears, carrying this tab's index, and
     // sits just before the Pin / split group.
     let preview = build_tab_context_menu_items(0, 1, false, Some(p), false, true, false);
     assert!(matches!(

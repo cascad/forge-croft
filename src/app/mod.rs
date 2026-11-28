@@ -1704,7 +1704,7 @@ pub struct App {
     /// `Ctrl+Shift+J` maximizes the terminal pane: the editor / welcome
     /// collapses to zero height and the terminal fills the entire right
     /// column next to the Explorer. Pressing the chord again, or hiding
-    /// the terminal entirely with `Ctrl+J`, clears the flag.
+    /// the terminal entirely with `Ctrl+T`, clears the flag.
     terminal_maximized: bool,
     /// Layout (Customize Layout popup): whether the left activity bar is
     /// shown. Persisted via `crate::prefs`.
@@ -1827,7 +1827,7 @@ pub struct App {
     /// Overwrite (Replace) mode, toggled by the Insert key. One switch for the
     /// whole app, as in VS Code: it follows you from tab to tab.
     overwrite_mode: bool,
-    /// Whether the terminal's caret was last set to the overwrite block, so
+    /// Whether the terminal's caret was last set to a block, so
     /// the style escape is sent only when the wanted shape changes.
     caret_block_sent: bool,
     editor_click: ClickTracker,
@@ -3481,6 +3481,8 @@ pub struct App {
     /// error), and its config launches into its slot when it lands. One per
     /// compound member that builds; Stop Debugging drops them all.
     pending_cargo_launches: Vec<PendingCargoLaunch>,
+    python_debug_setup: Option<debugger::PythonDebugSetup>,
+    pending_python_debug: Vec<debugger::PendingPythonDebug>,
     /// Variable `variablesReference`s the user has expanded in the Variables
     /// panel. Persisted across polls so re-fetched variables stay open.
     pub debug_expanded: std::collections::HashSet<i64>,
@@ -4853,6 +4855,8 @@ impl App {
             pending_attach: None,
             pending_test_debug: None,
             pending_cargo_launches: Vec::new(),
+            python_debug_setup: None,
+            pending_python_debug: Vec::new(),
             debug_expanded: std::collections::HashSet::new(),
             watch_exprs: Vec::new(),
             watch_vals: std::collections::HashMap::new(),
@@ -5075,6 +5079,8 @@ impl App {
         // construction time.
         // #1286: start in Vim mode when it was saved as the default.
         app.follow_vim_mode_pref(loaded_prefs.vim_mode);
+        app.vim
+            .set_command_keys(loaded_prefs.vim_command_keys.clone());
         // #256: the PROBLEMS scope comes from prefs; set it after
         // construction so the panel keeps one plain `new()`.
         app.problems.scope =
@@ -6796,7 +6802,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                             let _ = out.write_all(&reattach_reassert_seq(app.theme));
                             let _ = out.flush();
                             // The re-assert set the steady bar; resend the
-                            // overwrite block on the next draw if wanted.
+                            // appropriate block on the next draw if wanted.
                             app.caret_block_sent = false;
                         }
                     }

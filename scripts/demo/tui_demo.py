@@ -218,7 +218,9 @@ class Demo:
         """Launch croft in the project and give it `settle` seconds to draw."""
         env = {
             "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_STATE_HOME": str(self.home / ".local/state"),
             "COLORTERM": "truecolor",
             # No "update available" card in the middle of a recording.
             "CROFT_NO_UPDATE_CHECK": "1",
@@ -237,7 +239,7 @@ class Demo:
             "-f", "/dev/null", "new-session", "-d", "-s", "demo",
             "-x", str(self.cols), "-y", str(self.rows),
             "-e", "TERM=xterm-256color", "-e", "PS1=$ ",
-            f"cd {_q(str(self.project))} && env -u XDG_CONFIG_HOME {cmd} {_q(str(self.binary))} .",
+            f"cd {_q(str(self.project))} && env {cmd} {_q(str(self.binary))} .",
         )
         self._tmux("set", "-as", "terminal-features", ",*:RGB")
         time.sleep(settle)
@@ -319,6 +321,21 @@ class Demo:
             return
         self._tmux("send-keys", "-t", "demo", "-l", text)
 
+    def capture_text(self, *, styles: bool = False) -> str:
+        """Read the current tmux screen without waiting or recording a frame."""
+        if self.terminal != "xterm":
+            raise RuntimeError("Text capture requires the tmux backend")
+        args = ["capture-pane", "-p", "-N", "-t", "demo"]
+        if styles:
+            args.append("-e")
+        return self._tmux(*args)
+
+    def capture_output_to(self, path: Path) -> None:
+        """Record bytes written by croft before tmux interprets them."""
+        if self.terminal != "xterm":
+            raise RuntimeError("Output capture requires the tmux backend")
+        self._tmux("pipe-pane", "-O", "-t", "demo", f"cat >> {_q(str(path))}")
+
     def snap(self, hold_ms: int) -> None:
         """Capture the screen as the next frame, held for `hold_ms`."""
         time.sleep(0.35)
@@ -330,7 +347,7 @@ class Demo:
         # -N keeps each row's trailing blanks: a pane painted to its right
         # edge with no border glyph there (Croft Loch's padding) otherwise
         # loses its background and replays on the terminal default.
-        text = self._tmux("capture-pane", "-p", "-e", "-N", "-t", "demo")
+        text = self.capture_text(styles=True)
         self.frames.append((text, hold_ms))
 
     def save(self, gif: str | Path, still: str | Path | None = None, still_frame: int = -1) -> None:

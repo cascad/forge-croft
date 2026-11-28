@@ -247,7 +247,6 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_select_to_bracket_key,
         is_navigate_back_key,
         is_navigate_forward_key,
-        is_transpose_key,
         is_indentation_to_spaces_key,
         is_indentation_to_tabs_key,
         is_trim_final_newlines_key,

@@ -918,6 +918,7 @@ pub struct Editor {
     /// after a tab switch, exactly as `semantic_path` does for tokens.
     diagnostics: Vec<crate::lsp::manager::Diagnostic>,
     diagnostics_path: Option<PathBuf>,
+    build_diagnostics: Option<(PathBuf, Vec<crate::lsp::manager::Diagnostic>)>,
     /// `edit_seq` when `diagnostics` were applied. After a later edit their
     /// positions and `data` describe text that has changed (#1030).
     diagnostics_seq: u64,
@@ -1271,6 +1272,7 @@ impl Editor {
             semantic_is_full: false,
             diagnostics: Vec::new(),
             diagnostics_path: None,
+            build_diagnostics: None,
             diagnostics_seq: 0,
             diagnostic_spans: Vec::new(),
             diagnostic_tag_spans: Vec::new(),

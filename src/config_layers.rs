@@ -616,9 +616,9 @@ fn known_setting_keys() -> &'static std::collections::BTreeSet<String> {
                 _ => Default::default(),
             };
         keys.insert(String::from("extends"));
-        // Skipped from the serialized default while it is empty, but a
-        // setting all the same (#1440).
+        // Empty maps are omitted from the serialized defaults.
         keys.insert(String::from("languages"));
+        keys.insert(String::from("vim_command_keys"));
         keys
     })
 }
@@ -1685,12 +1685,13 @@ mod tests {
         write(&user.join("base.json"), r#"{"theme":"nord"}"#);
         write(
             &user.join("config.json"),
-            r#"{"$schema":"x","extends":"base.json","format_on_save":true,"explorer_views":{"rust_dependencies":false},"linux":{"theme":"black"},"macos":{"theme":"dracula"}}"#,
+            r#"{"$schema":"x","extends":"base.json","format_on_save":true,"explorer_views":{"rust_dependencies":false},"vim_command_keys":{"α":"j"},"linux":{"theme":"black"},"macos":{"theme":"dracula"}}"#,
         );
         let m = load_merged_from(&user, Some(&root), "macos");
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
         assert!(m.prefs.format_on_save);
         assert!(!m.prefs.explorer_views.dependencies);
+        assert_eq!(m.prefs.vim_command_keys.get(&'α'), Some(&'j'));
         assert_eq!(m.prefs.theme, "dracula");
     }
 

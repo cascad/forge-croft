@@ -63,8 +63,10 @@ pub(in crate::app) fn lldb_dap_path() -> Option<String> {
 pub(in crate::app) fn lldb_dap_missing_message() -> String {
     let hint = if cfg!(target_os = "macos") {
         "install Xcode Command Line Tools"
+    } else if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        "install the Linux LLDB adapter in WSL; on Ubuntu 24.04 run sudo apt install lldb-19"
     } else {
-        "install LLVM, e.g. apt install lldb"
+        "install your host's LLVM LLDB package with lldb-dap"
     };
     format!("lldb-dap not found ({hint})")
 }

@@ -287,6 +287,72 @@ impl Editor {
         self.diagnostics_path.as_deref()
     }
 
+    /// Build matchers give points in character columns. Convert against the
+    /// buffer before using the same renderer as the LSP's UTF-16 ranges.
+    pub(crate) fn apply_build_diagnostics(
+        &mut self,
+        items: &[(u64, crate::widgets::problems::ProblemItem)],
+    ) -> bool {
+        let next = self
+            .path
+            .as_ref()
+            .filter(|_| !items.is_empty())
+            .map(|path| {
+                let diagnostics = items
+                    .iter()
+                    .map(|(_, item)| {
+                        let col = if item.col_utf16 {
+                            item.col
+                        } else {
+                            self.pos_to_utf16(item.line as usize, item.col as usize).1
+                        };
+                        crate::lsp::manager::Diagnostic {
+                            start_line: item.line,
+                            end_line: item.line,
+                            start_char: col,
+                            end_char: col,
+                            severity: item.severity,
+                            message: item.message.clone(),
+                            tags: Default::default(),
+                            code: item.code.clone(),
+                            origin: None,
+                        }
+                    })
+                    .collect();
+                (path.clone(), diagnostics)
+            });
+        if next == self.build_diagnostics {
+            return false;
+        }
+        self.build_diagnostics = next;
+        self.recompute_diagnostic_spans();
+        true
+    }
+
+    pub(crate) fn build_diagnostics_path(&self) -> Option<&Path> {
+        self.build_diagnostics
+            .as_ref()
+            .map(|(path, _)| path.as_path())
+    }
+
+    /// Both sources are rendered and described on hover. Code actions still
+    /// use only the diagnostics in the language-server store.
+    pub(super) fn visible_diagnostics(
+        &self,
+    ) -> impl Iterator<Item = &crate::lsp::manager::Diagnostic> {
+        let language = if self.diagnostics_path.as_deref() == self.path.as_deref() {
+            self.diagnostics.as_slice()
+        } else {
+            &[]
+        };
+        let build = self
+            .build_diagnostics
+            .as_ref()
+            .filter(|(path, _)| Some(path.as_path()) == self.path.as_deref())
+            .map_or(&[][..], |(_, rows)| rows.as_slice());
+        language.iter().chain(build)
+    }
+
     /// Clones of the diagnostics whose range intersects the inclusive logical
     /// line span `[start_line, end_line]`. Passed as `codeAction` context so the
     /// language server can attach quick fixes to the errors under the cursor.
@@ -341,8 +407,7 @@ impl Editor {
     /// underlined end to end like a real problem.
     pub(super) fn recompute_diagnostic_spans(&mut self) {
         use crate::lsp::manager::DiagnosticSeverity;
-        let same_file = self.diagnostics_path.as_deref() == self.path.as_deref();
-        if !same_file || self.diagnostics.is_empty() {
+        if self.visible_diagnostics().next().is_none() {
             self.diagnostic_spans = Vec::new();
             self.diagnostic_tag_spans = Vec::new();
             return;
@@ -351,7 +416,7 @@ impl Editor {
             vec![Vec::new(); self.lines.len()];
         let mut tag_spans: Vec<Vec<(usize, usize, crate::lsp::manager::DiagnosticTags)>> =
             vec![Vec::new(); self.lines.len()];
-        for d in &self.diagnostics {
+        for d in self.visible_diagnostics() {
             let hint = d.severity == DiagnosticSeverity::Hint;
             let (start_line, start_char) = self.diagnostic_row(d.start_line, d.start_char);
             let (end_line, end_char) = self.diagnostic_row(d.end_line, d.end_char);

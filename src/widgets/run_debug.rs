@@ -1221,13 +1221,14 @@ impl Widget for &mut RunDebugPanel {
         self.breakpoint_row_rects.clear();
         self.breakpoint_remove_rects.clear();
         self.debug_control_rects.clear();
-        let top_pad = if show_ended_console || !self.breakpoints.is_empty() {
-            0
-        } else if inner.height > cluster {
-            (inner.height - cluster) / 2
-        } else {
-            0
-        };
+        let top_pad =
+            if show_ended_console || self.feedback.is_some() || !self.breakpoints.is_empty() {
+                0
+            } else if inner.height > cluster {
+                (inner.height - cluster) / 2
+            } else {
+                0
+            };
         let mut y = inner.y + top_pad;
 
         if icon_h > 0 && y + icon_h <= inner.y + inner.height {
@@ -1304,45 +1305,43 @@ impl Widget for &mut RunDebugPanel {
         // actionable button. (`last_button_area` stays default, so a click in
         // the panel does nothing.) The no-file case still shows the generic
         // "Run and Debug" button.
-        if self.active_file.is_some() && !self.runnable {
-            return;
-        }
-        if y + BUTTON_H > inner.y + inner.height {
-            return;
-        }
-        let label = self.button_label();
-        let label_chars = label.chars().count() as u16;
-        // Pin the button to the panel's interior so it can never be wider
-        // than the available space; without this clamp `inner.width -
-        // button_w` underflowed at narrow sidebar widths and ratatui
-        // panicked indexing the buffer at a wrapped-u16 column.
-        let button_w = (label_chars + 8).min(inner.width.saturating_sub(2));
-        if button_w < 4 {
-            return;
-        }
-        let button_x = inner.x + inner.width.saturating_sub(button_w) / 2;
-        let button_area = Rect {
-            x: button_x,
-            y,
-            width: button_w,
-            height: BUTTON_H,
-        };
-        self.last_button_area = button_area;
-        // Black theme: brand-teal button fill; Croft Dark keeps VS Code blue;
-        // Croft Loch draws the shared pill, lifted under the pointer.
-        let (button_bg, button_fg) =
-            crate::widgets::source_control::primary_button_colors(self.theme, self.focus_gradient);
-        crate::widgets::source_control::render_button(
-            buf,
-            button_area,
-            label.as_str(),
-            button_bg,
-            button_fg,
-            self.theme,
-            crate::widgets::hover::contains(button_area, self.hover_pointer),
-        );
+        let mut next_y = y;
+        if (self.active_file.is_none() || self.runnable) && y + BUTTON_H <= inner.y + inner.height {
+            let label = self.button_label();
+            let label_chars = label.chars().count() as u16;
+            // Pin the button to the panel's interior so it can never be wider
+            // than the available space; without this clamp `inner.width -
+            // button_w` underflowed at narrow sidebar widths and ratatui
+            // panicked indexing the buffer at a wrapped-u16 column.
+            let button_w = (label_chars + 8).min(inner.width.saturating_sub(2));
+            if button_w >= 4 {
+                let button_x = inner.x + inner.width.saturating_sub(button_w) / 2;
+                let button_area = Rect {
+                    x: button_x,
+                    y,
+                    width: button_w,
+                    height: BUTTON_H,
+                };
+                self.last_button_area = button_area;
+                // Black theme: brand-teal button fill; Croft Dark keeps VS Code blue;
+                // Croft Loch draws the shared pill, lifted under the pointer.
+                let (button_bg, button_fg) = crate::widgets::source_control::primary_button_colors(
+                    self.theme,
+                    self.focus_gradient,
+                );
+                crate::widgets::source_control::render_button(
+                    buf,
+                    button_area,
+                    label.as_str(),
+                    button_bg,
+                    button_fg,
+                    self.theme,
+                    crate::widgets::hover::contains(button_area, self.hover_pointer),
+                );
 
-        let mut next_y = button_area.y + button_area.height + 1;
+                next_y = button_area.y + button_area.height + 1;
+            }
+        }
         // The launch.json config row (#250): which configuration F5 starts,
         // clickable to open the Debug Configuration picker.
         if let Some(label) = self.config_row_label()
@@ -1373,7 +1372,7 @@ impl Widget for &mut RunDebugPanel {
                 Style::default().fg(self.theme.ui(Color::Rgb(0xa3, 0xbe, 0x8c)))
             };
             let room = inner.width.saturating_sub(2) as usize;
-            for row in wrap_feedback(msg, room) {
+            for row in msg.lines().flat_map(|line| wrap_feedback(line, room)) {
                 if next_y >= inner.y + inner.height {
                     break;
                 }

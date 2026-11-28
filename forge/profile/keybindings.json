@@ -1,3 +1,5 @@
 [
-  { "key": "f8", "command": "run_build_task" }
+  { "key": "f8", "command": "run_build_task" },
+  { "key": "ctrl+e", "command": "toggle_explorer_focus" },
+  { "key": "ctrl+у", "command": "toggle_explorer_focus" }
 ]

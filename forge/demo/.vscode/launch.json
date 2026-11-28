@@ -1,0 +1,15 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Forge Croft demo (Cargo)",
+      "type": "lldb",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "cargo": {
+        "args": ["build", "--bin", "forge-croft-demo"],
+        "filter": { "name": "forge-croft-demo", "kind": "bin" }
+      }
+    }
+  ]
+}

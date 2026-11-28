@@ -146,6 +146,7 @@ pub struct FileTree {
     /// The project's `files_exclude` globs (#1345): matching entries are
     /// not listed, like VS Code's `files.exclude`.
     pub exclude: crate::widgets::search::PathFilter,
+    pub show_excluded: bool,
     /// Fold a folder whose only entry is a folder into one row with it
     /// (#1486). On by default; the `disable_compact_folders` setting clears
     /// it through [`Self::set_compact_folders`].
@@ -214,6 +215,7 @@ impl FileTree {
             scrub_tree: None,
             agent_touched: Arc::default(),
             exclude: Default::default(),
+            show_excluded: false,
             compact_folders: true,
             note_counts: Arc::default(),
             root_badges: Arc::default(),

@@ -67,7 +67,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "Ctrl+J",
+                keys: "Ctrl+T",
                 description: "Toggle the terminal pane",
                 handler: "is_terminal_toggle_key",
             },
@@ -575,11 +575,6 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Ctrl+Shift+-",
                 description: "Go Forward: return along the trail Go Back walked",
                 handler: "is_navigate_forward_key",
-            },
-            ShortcutEntry {
-                keys: "Ctrl+T",
-                description: "Transpose the characters around the cursor",
-                handler: "is_transpose_key",
             },
             ShortcutEntry {
                 keys: "Cmd+Shift+\\",

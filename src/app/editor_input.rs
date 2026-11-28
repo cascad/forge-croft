@@ -308,6 +308,27 @@ impl App {
             self.handle_editor_find_key(key);
             return;
         }
+        // Forge's Normal-mode buffer navigation, including read-only tabs.
+        let previous_tab = match (key.code, key.modifiers) {
+            (KeyCode::Tab, KeyModifiers::NONE) => Some(false),
+            (KeyCode::BackTab, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (KeyCode::Tab, KeyModifiers::SHIFT) => Some(true),
+            _ => None,
+        };
+        if let Some(previous) = previous_tab
+            && self.vim.enabled
+            && self.vim.mode() == crate::vim::VimMode::Normal
+            && self.completion_popup.is_none()
+            && !self.editor.snippet_active()
+        {
+            self.vim.clear_pending();
+            let count = self.editor.tab_count();
+            if count > 1 {
+                let offset = if previous { count - 1 } else { 1 };
+                self.select_editor_tab((self.editor.active_index() + offset) % count);
+            }
+            return;
+        }
         // F7 / Shift+F7 in a buffer with merge conflicts: jump between the
         // blocks, the same chord the diff view uses for its hunks (VS Code's
         // "Go to Next/Previous Conflict"). Only claimed while conflicts
@@ -611,13 +632,6 @@ impl App {
         }
         if is_navigate_back_key(key) {
             self.nav_back();
-            return;
-        }
-        // VS Code "Transpose Characters around the Cursor" (Ctrl+T).
-        if is_transpose_key(key) {
-            if self.editor_is_text() {
-                self.editor.transpose_chars();
-            }
             return;
         }
         // VS Code "Convert Indentation to Spaces" (Cmd+Opt+Shift+S).
@@ -1004,10 +1018,7 @@ impl App {
             return;
         }
         if let Some(idx) = jump_to_tab_index(key) {
-            if self.editor.select(idx) {
-                self.sync_open_file_poll_mtime();
-                self.status = format!("Tab {}", idx + 1);
-            }
+            self.select_editor_tab(idx);
             return;
         }
         if matches!(key.code, KeyCode::Esc) && self.editor.selection.is_some() {
@@ -1323,6 +1334,22 @@ impl App {
                 Target::Motion(m) => self.vim_operate_motion(op, m, count),
             },
             VimAction::DeleteChar(count) => self.vim_delete_chars(count),
+            VimAction::ReplaceChar(character, count) => {
+                let row = self.editor.cursor_row;
+                let col = self.editor.cursor_col;
+                let end = col.saturating_add(count);
+                if col < end && end <= self.vim_line_len(row) {
+                    self.editor
+                        .apply_span_edits(&[crate::widgets::editor::TextSpanEdit {
+                            start: (row, col),
+                            end: (row, end),
+                            new_text: std::iter::repeat_n(character, count).collect(),
+                            utf16: false,
+                        }]);
+                    self.editor.cursor_col = end - 1;
+                    self.editor.ensure_cursor_col_visible();
+                }
+            }
             VimAction::Insert(at) => self.vim_enter_insert(at),
             VimAction::Paste(at, count) => self.vim_paste(at, count),
             VimAction::Undo => {
@@ -2841,11 +2868,17 @@ impl App {
         );
     }
 
-    /// Make the terminal's caret match the typing mode: a block while the
-    /// editor has focus in overwrite mode, the steady bar croft runs with
-    /// otherwise. Emitted only when the wanted shape changes.
+    pub(super) fn editor_caret_is_block(&self) -> bool {
+        self.focus == Pane::Editor
+            && (self.overwrite_mode
+                || (self.vim.enabled && self.vim.mode() == crate::vim::VimMode::Normal))
+            && self.context_menu.is_none()
+            && !self.popup_open()
+    }
+
+    /// Keep the terminal caret in sync with the focused input's editing mode.
     pub(super) fn sync_caret_style(&mut self) {
-        let want_block = self.overwrite_mode && self.focus == Pane::Editor;
+        let want_block = self.editor_caret_is_block();
         if want_block == self.caret_block_sent {
             return;
         }

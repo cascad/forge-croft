@@ -88,33 +88,61 @@ pub fn python_version(python: &Path) -> Option<PyVersion> {
     PyVersion::parse(&out)
 }
 
-/// Ensure the debug venv exists with debugpy, creating it via `uv` on first use.
-/// Returns the venv interpreter path. Blocking: the first call shells out to
-/// `uv venv` + `uv pip install debugpy` (a few seconds); subsequent calls are a
-/// cheap existence check.
+fn has_debugpy(py: &Path) -> bool {
+    py.is_file()
+        && Command::new(py)
+            .args(["-I", "-c", "import debugpy.adapter"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+pub(crate) fn ready_debug_python() -> Option<PathBuf> {
+    debug_venv_python().filter(|py| has_debugpy(py))
+}
+
+/// Prepare the adapter in Croft's own environment. Run off the UI thread.
 pub fn ensure_debug_venv() -> Result<PathBuf> {
     let py = debug_venv_python().context("$HOME unset; cannot locate ~/.croft/debug-venv")?;
-    if py.exists() {
+    let dir = debug_venv_dir().context("$HOME unset")?;
+    let parent = dir
+        .parent()
+        .context("cannot locate the Croft setup directory")?;
+    std::fs::create_dir_all(parent).context("creating the Croft setup directory")?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parent.join("debug-venv.lock"))
+        .context("opening the Python debugger setup lock")?;
+    lock.lock().context("locking Python debugger setup")?;
+    if has_debugpy(&py) {
         return Ok(py);
     }
-    let dir = debug_venv_dir().context("$HOME unset")?;
-
-    // .output(), never .status(): uv paints progress bars on stderr, and an
-    // inherited TTY would spray them over the running TUI (same class as the
-    // pdftoppm trailer-dictionary spray).
-    let venv = Command::new("uv")
-        .args(["venv", "-p", PYTHON_VERSION])
-        .arg(&dir)
+    let uv = crate::lsp::install::ensure_uv().context(
+        "uv unavailable; install uv on this host or see ~/.croft/lsp.log for the setup failure",
+    )?;
+    if !Command::new(&py)
+        .args(["-I", "--version"])
         .output()
-        .context("running `uv venv` (is uv installed and on PATH?)")?;
-    if !venv.status.success() {
-        bail!(
-            "`uv venv -p {PYTHON_VERSION}` failed (is CPython {PYTHON_VERSION} available?): {}",
-            String::from_utf8_lossy(&venv.stderr).trim()
-        );
+        .is_ok_and(|out| out.status.success())
+    {
+        let venv = Command::new(&uv)
+            .args(["venv", "-p", PYTHON_VERSION])
+            .arg(&dir)
+            .output()
+            .with_context(|| format!("running {} venv", uv.display()))?;
+        if !venv.status.success() {
+            bail!(
+                "`uv venv -p {PYTHON_VERSION}` failed: {}",
+                String::from_utf8_lossy(&venv.stderr).trim()
+            );
+        }
     }
 
-    let pip = Command::new("uv")
+    // A previous pip failure can leave a working interpreter without debugpy.
+    let pip = Command::new(&uv)
         .args(["pip", "install", "--python"])
         .arg(&py)
         .arg("debugpy")
@@ -125,6 +153,9 @@ pub fn ensure_debug_venv() -> Result<PathBuf> {
             "`uv pip install debugpy` failed: {}",
             String::from_utf8_lossy(&pip.stderr).trim()
         );
+    }
+    if !has_debugpy(&py) {
+        bail!("could not import debugpy.adapter using {}", py.display());
     }
     Ok(py)
 }

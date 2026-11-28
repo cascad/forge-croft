@@ -201,6 +201,7 @@ impl App {
         self.pending_debug_launch = None;
         self.debug_build = None;
         self.pending_cargo_launches.clear();
+        self.pending_python_debug.clear();
         // A new run: the previous run's cleanup is not this one's.
         self.debug_post_tasks.clear();
         // A compound member from another workspace folder resolves, and
@@ -317,14 +318,11 @@ impl App {
             return;
         }
         let breakpoints = self.collect_editor_breakpoints();
-        let cwd = rc
-            .cwd
-            .clone()
-            .unwrap_or_else(|| self.active_workspace_root());
+        let workspace_root = self.active_workspace_root();
+        let cwd = rc.cwd.clone().unwrap_or_else(|| workspace_root.clone());
         let name = rc.name.clone();
-        // A note for the status: the debuggee interpreter's (#864) for a
-        // Python launch, or a browser run headless (#1410).
         let mut launch_note = None;
+        let mut adapter_location = None;
         let result = match rc.kind {
             AdapterKind::Debugpy => {
                 if rc.request == RequestKind::Launch && rc.program.is_none() && rc.module.is_none()
@@ -350,51 +348,44 @@ impl App {
                             ))
                         })
                 } else {
-                    match crate::dap::install::ensure_debug_venv() {
-                        Ok(py) => {
-                            let adapter_args =
-                                vec![String::from("-m"), String::from("debugpy.adapter")];
-                            let program_py = config_project_python(
-                                &rc,
-                                &cwd,
-                                &self.active_workspace_root(),
-                                &py,
-                            );
-                            let request = configs::debugpy_request(&rc, &program_py);
-                            // Whichever interpreter runs the program, the
-                            // config's own included (#864).
-                            if rc.request == RequestKind::Launch {
-                                match launch_request_python(&request, &cwd)
-                                    .as_deref()
-                                    .map_or(Ok(None), debuggee_python_note)
-                                {
-                                    Ok(note) => launch_note = note,
-                                    Err(refusal) => {
-                                        self.debug_error(format!("config \"{name}\": {refusal}"));
-                                        return;
-                                    }
+                    self.prepare_python_debug(move |app, py| {
+                        let adapter_args =
+                            vec![String::from("-m"), String::from("debugpy.adapter")];
+                        let program_py = config_project_python(&rc, &cwd, &workspace_root, &py);
+                        let request = configs::debugpy_request(&rc, &program_py);
+                        let note = if rc.request == RequestKind::Launch {
+                            match launch_request_python(&request, &cwd)
+                                .as_deref()
+                                .map_or(Ok(None), debuggee_python_note)
+                            {
+                                Ok(note) => note,
+                                Err(refusal) => {
+                                    app.debug_error(format!("config \"{name}\": {refusal}"));
+                                    return;
                                 }
                             }
-                            crate::dap::session::DapSession::launch_with(
-                                &py.to_string_lossy(),
-                                &adapter_args,
-                                &cwd,
-                                request,
-                                breakpoints,
-                            )
-                        }
-                        Err(e) => {
-                            self.debug_error(format!("Debugger setup failed: {e}"));
-                            return;
-                        }
-                    }
+                        } else {
+                            None
+                        };
+                        let result = crate::dap::session::DapSession::launch_with(
+                            &py.to_string_lossy(),
+                            &adapter_args,
+                            &cwd,
+                            request,
+                            breakpoints,
+                        );
+                        app.finish_config_launch(
+                            rc,
+                            slot,
+                            note,
+                            Some(format!("debugpy adapter: {}", py.display())),
+                            result,
+                        );
+                    });
+                    return;
                 }
             }
             AdapterKind::LldbDap => {
-                let Some(adapter) = lldb_dap_path() else {
-                    self.debug_error(lldb_dap_missing_message());
-                    return;
-                };
                 match rc.request {
                     RequestKind::Launch => {
                         let Some(program) = rc.program.as_deref() else {
@@ -424,6 +415,11 @@ impl App {
                         }
                     }
                 }
+                let Some(adapter) = lldb_dap_path() else {
+                    self.debug_setup_error(lldb_dap_missing_message());
+                    return;
+                };
+                adapter_location = Some(format!("LLDB adapter: {adapter}"));
                 crate::dap::session::DapSession::launch_with(
                     &adapter,
                     &[],
@@ -470,14 +466,17 @@ impl App {
                     })
                 } else {
                     match crate::dap::install::dlv_program() {
-                        Ok(dlv) => crate::dap::session::DapSession::launch_delve(
-                            &dlv,
-                            &cwd,
-                            configs::delve_request(&rc),
-                            breakpoints,
-                        ),
+                        Ok(dlv) => {
+                            adapter_location = Some(format!("Delve adapter: {}", dlv.display()));
+                            crate::dap::session::DapSession::launch_delve(
+                                &dlv,
+                                &cwd,
+                                configs::delve_request(&rc),
+                                breakpoints,
+                            )
+                        }
                         Err(e) => {
-                            self.debug_error(format!("{e}"));
+                            self.debug_setup_error(format!("{e}"));
                             return;
                         }
                     }
@@ -521,9 +520,22 @@ impl App {
                 )
             }
         };
+        self.finish_config_launch(rc, slot, launch_note, adapter_location, result);
+    }
+
+    fn finish_config_launch(
+        &mut self,
+        rc: crate::dap::configs::ResolvedConfig,
+        slot: LaunchSlot,
+        launch_note: Option<String>,
+        adapter_location: Option<String>,
+        result: anyhow::Result<crate::dap::session::DapSession>,
+    ) {
+        use crate::dap::configs::RequestKind;
+        let name = &rc.name;
         match result {
             Ok(session) => {
-                self.adopt_debug_session(&name, session, slot);
+                self.adopt_debug_session(name, session, slot);
                 let verb = match rc.request {
                     RequestKind::Launch => "Debugging",
                     RequestKind::Attach => "Attached:",
@@ -535,6 +547,9 @@ impl App {
                 self.reveal_debug_view();
                 if launch_note.is_some() {
                     self.debug_console_push(lead);
+                }
+                if let Some(location) = adapter_location {
+                    self.debug_console_push(location);
                 }
                 // A cppdbg configuration runs under lldb-dap (#1394): say
                 // which of its gdb settings have no effect there. Here, not

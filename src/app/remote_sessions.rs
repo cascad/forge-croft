@@ -1359,8 +1359,8 @@ pub(super) fn run_pending_scp_uploads(app: &mut App, terminal: &mut CroftTermina
         let _ = out.write_all(&takeover_mode_seq());
         let _ = out.flush();
     }
-    // The takeover block set the steady bar; the next draw puts the
-    // overwrite block back if it is wanted.
+    // The takeover block set the steady bar; the next draw restores the
+    // caret shape for the focused input.
     app.caret_block_sent = false;
     terminal.clear().ok();
     app.overlays.activity.mark_dirty();

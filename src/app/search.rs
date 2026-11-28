@@ -769,6 +769,7 @@ impl App {
     }
 
     pub(super) fn handle_file_finder_key(&mut self, key: KeyEvent) {
+        let key = self.picker_navigation_key(key);
         // Cmd+V / Ctrl+V: paste the system clipboard into the query as if
         // each character had been typed. Hosts that route Cmd+V through
         // bracketed paste (iTerm2 default) deliver an `Event::Paste(s)`

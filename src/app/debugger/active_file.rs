@@ -49,6 +49,9 @@ impl App {
             "sh" | "bash" => "bash",
             "zsh" => "zsh",
             "fish" => "fish",
+            // DrvFs can give every file the executable bit. Rust source
+            // still needs to go through the debugger's build step.
+            "rs" => return None,
             _ => {
                 // No known script runner. If the file is itself an executable
                 // (a compiled binary, usually extensionless), run it directly.
@@ -79,6 +82,7 @@ impl App {
         // Same as every other launch path: a parked older launch must not
         // fire later and replace this one (#567).
         self.pending_debug_launch = None;
+        self.pending_python_debug.clear();
         self.debug_build = None;
         // Zero-config "Debug active file" declares no postDebugTask.
         self.debug_post_tasks.clear();
@@ -144,15 +148,25 @@ impl App {
                 return;
             }
         };
-        let py = match crate::dap::install::ensure_debug_venv() {
-            Ok(py) => py,
-            Err(e) => {
-                self.debug_error(format!("Debugger setup failed: {e}"));
-                return;
-            }
-        };
-        let program_py = program_py.unwrap_or_else(|| py.clone());
         let breakpoints = self.collect_editor_breakpoints();
+        self.prepare_python_debug(move |app, py| {
+            app.launch_python_file(py, program_py, debug_root, path, breakpoints, note);
+        });
+    }
+
+    fn launch_python_file(
+        &mut self,
+        py: PathBuf,
+        program_py: Option<PathBuf>,
+        debug_root: PathBuf,
+        path: PathBuf,
+        breakpoints: std::collections::BTreeMap<
+            PathBuf,
+            Vec<crate::dap::session::SourceBreakpoint>,
+        >,
+        note: Option<String>,
+    ) {
+        let program_py = program_py.unwrap_or_else(|| py.clone());
         let adapter_args = vec![String::from("-m"), String::from("debugpy.adapter")];
         let py_str = py.to_string_lossy().into_owned();
         match crate::dap::session::DapSession::launch(
@@ -170,16 +184,18 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.adopt_debug_session(name.clone(), session, LaunchSlot::Replace);
-                self.run_debug.feedback = Some(format!("Debugging {name}"));
+                self.run_debug.feedback = Some(format!("Debugging {name} via debugpy"));
                 self.run_debug.feedback_is_error = false;
                 let lead = with_python_note(format!("Debugging {name}"), note.as_deref());
-                self.status = format!("{lead} — F5 continue · F10 step over · Shift+F5 stop");
+                self.status =
+                    format!("{lead} — debugpy · F5 continue · F10 step over · Shift+F5 stop");
                 self.reveal_debug_view();
                 // After the reveal, which clears the console; it outlasts
                 // the status line.
                 if note.is_some() {
                     self.debug_console_push(lead);
                 }
+                self.debug_console_push(format!("debugpy adapter: {}", py.display()));
             }
             Err(e) => {
                 self.debug_error(format!("Failed to start debugger: {e}"));
@@ -193,7 +209,7 @@ impl App {
         let dlv = match crate::dap::install::dlv_program() {
             Ok(d) => d,
             Err(e) => {
-                self.debug_error(format!("{e}"));
+                self.debug_setup_error(format!("{e}"));
                 return;
             }
         };
@@ -210,11 +226,13 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.adopt_debug_session(name.clone(), session, LaunchSlot::Replace);
-                self.run_debug.feedback = Some(format!("Debugging {name}"));
+                self.run_debug.feedback = Some(format!("Debugging {name} via Delve"));
                 self.run_debug.feedback_is_error = false;
-                self.status =
-                    format!("Debugging {name} — F5 continue · F10 step over · Shift+F5 stop");
+                self.status = format!(
+                    "Debugging {name} via Delve — F5 continue · F10 step over · Shift+F5 stop"
+                );
                 self.reveal_debug_view();
+                self.debug_console_push(format!("Delve adapter: {}", dlv.display()));
             }
             Err(e) => {
                 self.debug_error(format!("Failed to start debugger: {e}"));
@@ -284,7 +302,7 @@ impl App {
     /// own status rather than pretending otherwise.
     pub(in crate::app) fn start_lldb_debug_session(&mut self, path: &Path) {
         if lldb_dap_path().is_none() {
-            self.debug_error(lldb_dap_missing_message());
+            self.debug_setup_error(lldb_dap_missing_message());
             return;
         }
         let is_rust = path

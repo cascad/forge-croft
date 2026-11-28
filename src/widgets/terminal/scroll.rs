@@ -200,11 +200,20 @@ impl PtyTerminal {
         // size.
         let mut term = self.term.lock();
         let size = TermSize::new(cols as usize, rows as usize);
+        let run_pane = self.run_pane;
         let mut clock = self.clock.lock().unwrap();
         self.capture_rows
             .lock()
             .unwrap()
-            .reflow(&mut term, &mut clock, |term| resize_term(term, size));
+            .reflow(&mut term, &mut clock, |term| {
+                // Run output can land at the initial PTY width before the
+                // split is drawn. Reflow those completed lines as well.
+                if run_pane {
+                    term.resize(size);
+                } else {
+                    resize_term(term, size);
+                }
+            });
         drop(clock);
         self.backend.resize(cols, rows);
         drop(term);

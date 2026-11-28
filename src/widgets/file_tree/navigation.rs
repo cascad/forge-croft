@@ -168,6 +168,28 @@ impl FileTree {
         self.collapse(idx);
     }
 
+    /// Collapse the focused folder, or the nearest visible parent of a file
+    /// or a closed folder. Compact folder chains share one tree row.
+    pub fn collapse_selection_branch(&mut self) {
+        let selected = self.selected;
+        let Some(node) = self.nodes.get(selected) else {
+            return;
+        };
+        let folder = if node.is_dir && node.expanded {
+            selected
+        } else if let Some(parent) = self.nodes[..selected]
+            .iter()
+            .rposition(|ancestor| ancestor.depth < node.depth)
+        {
+            parent
+        } else {
+            return;
+        };
+        self.collapse(folder);
+        self.select_replace(folder);
+        self.make_selected_visible();
+    }
+
     /// Collapse every expanded directory except the workspace root, so the
     /// tree shows just the root's immediate children (VS Code's "Collapse
     /// Folders in Explorer" title action). Walking from the bottom up keeps
@@ -253,7 +275,7 @@ impl FileTree {
     }
 
     /// Locate the next visible node whose filename starts with `prefix`
-    /// (ASCII case-insensitive). The search begins at `start` and wraps
+    /// (case-insensitive). The search begins at `start` and wraps
     /// to 0 so a prefix that exists earlier in the list is still found
     /// when the caller is partway down. Returns `None` for an empty
     /// prefix, an empty tree, or no match.
@@ -261,12 +283,12 @@ impl FileTree {
         if prefix.is_empty() || self.nodes.is_empty() {
             return None;
         }
-        let needle = prefix.to_ascii_lowercase();
+        let needle = prefix.to_lowercase();
         let n = self.nodes.len();
         let start = start.min(n - 1);
         for off in 0..n {
             let idx = (start + off) % n;
-            let name = self.nodes[idx].label().to_ascii_lowercase();
+            let name = self.nodes[idx].label().to_lowercase();
             if name.starts_with(&needle) {
                 return Some(idx);
             }

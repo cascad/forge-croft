@@ -1577,6 +1577,8 @@ fn a_member_that_fails_to_start_is_not_counted_as_started() {
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let (setup, result) = std::sync::mpsc::channel();
+    app.python_debug_setup = Some(result);
 
     app.open_debug_config_picker();
     let row = app
@@ -1590,6 +1592,11 @@ fn a_member_that_fails_to_start_is_not_counted_as_started() {
     app.list_picker.as_mut().unwrap().selected = row;
     app.confirm_list_picker();
 
+    assert!(app.status.contains("0 of 2 started"), "{}", app.status);
+    setup
+        .send(Err(anyhow::anyhow!("adapter unavailable")))
+        .unwrap();
+    assert!(app.drain_python_debug_setup());
     let live = app.debug_sessions.names();
     assert!(
         !live.contains(&"Broken".to_string()),
@@ -1600,18 +1607,8 @@ fn a_member_that_fails_to_start_is_not_counted_as_started() {
         .feedback
         .clone()
         .unwrap_or_else(|| app.status.clone());
-    if live.is_empty() {
-        assert!(
-            reported.contains("started no sessions"),
-            "an empty set is reported as empty, never as live sessions: {reported}"
-        );
-    } else {
-        assert!(
-            reported.contains(&format!("{} of 2", live.len())),
-            "the count names the sessions that exist ({}), not the members attempted: {reported}",
-            live.len()
-        );
-    }
+    assert!(reported.contains("started no sessions"), "{reported}");
+    assert!(reported.contains("adapter unavailable"), "{reported}");
     assert!(
         !reported.contains("showing ?"),
         "no session is described that cannot be named: {reported}"
@@ -1649,6 +1646,8 @@ fn a_compound_member_skipped_for_its_own_task_is_named_in_the_feedback() {
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let (setup, result) = std::sync::mpsc::channel();
+    app.python_debug_setup = Some(result);
 
     app.open_debug_config_picker();
     let row = app
@@ -1687,6 +1686,15 @@ fn a_compound_member_skipped_for_its_own_task_is_named_in_the_feedback() {
         "the skipped member is not running: {:?}",
         app.debug_sessions.names()
     );
+    setup
+        .send(Err(anyhow::anyhow!("adapter unavailable")))
+        .unwrap();
+    assert!(app.drain_python_debug_setup());
+    assert!(
+        app.status.contains("Client needs its preLaunchTask"),
+        "{}",
+        app.status
+    );
 }
 
 /// #310 defers compounds that need SEVERAL debug sessions at once. A compound
@@ -1717,6 +1725,8 @@ fn a_single_member_compound_launches_rather_than_citing_the_multi_session_limit(
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let (setup, result) = std::sync::mpsc::channel();
+    app.python_debug_setup = Some(result);
 
     app.open_debug_config_picker();
     let idx = app
@@ -1774,6 +1784,14 @@ fn a_single_member_compound_launches_rather_than_citing_the_multi_session_limit(
         .expect("the two-member compound is listed");
     app.list_picker.as_mut().unwrap().selected = multi;
     app.confirm_list_picker();
+    // Complete the background setup with a local stand-in for the adapter.
+    // It keeps stdio open long enough to inspect the launched session set.
+    let adapter = tmp.path().join("debugpy");
+    std::fs::write(&adapter, "#!/bin/sh\nexec /bin/cat >/dev/null\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    setup.send(Ok(adapter)).unwrap();
+    assert!(app.drain_python_debug_setup());
     // Asserting the ABSENCE of the old message proves nothing - any refusal
     // omits it, and so does an empty status. Pin the OUTCOME: both members
     // are running, in file order, with the first focused.
@@ -5254,6 +5272,7 @@ fn debug_until_local(app: &mut App, local: &str, secs: u64) -> Option<String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while std::time::Instant::now() < deadline {
         app.drain_terminal_bells();
+        app.drain_python_debug_setup();
         app.poll_dap();
         if let Some(v) = app
             .debug_sessions
@@ -5443,6 +5462,11 @@ fn f5_names_a_project_python_older_than_3_14() {
     let mut app = App::new(root.clone()).unwrap();
     app.editor.open(&file).unwrap();
     app.debug_start_or_continue();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while app.python_debug_setup.is_some() && std::time::Instant::now() < deadline {
+        app.drain_python_debug_setup();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     let started = !app.debug_sessions.is_empty();
     let status = app.status.clone();
     let console = app.debug_console.clone();

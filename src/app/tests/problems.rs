@@ -705,6 +705,34 @@ fn build_scan_installs_problems_replaces_per_pane_and_merges_with_lsp() {
 }
 
 #[test]
+fn build_diagnostic_underlines_the_reported_character_and_clears_on_a_clean_build() {
+    use crate::lsp::manager::DiagnosticSeverity::Error;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "main.c", "💡ab\n");
+    app.build_column_unit = crate::build_matchers::ColumnUnit::Char;
+
+    assert!(app.apply_build_scan(
+        0,
+        Some(tmp.path()),
+        "make",
+        "main.c:1:2: error: build failure\n"
+    ));
+    assert_eq!(app.editor.diagnostic_spans_for_test()[0], [(1, 2, Error)]);
+    assert_eq!(
+        app.editor.diagnostics_at(0, 1, tmp.path()),
+        [(Error, String::from("build failure"))]
+    );
+    assert!(app.editor.diagnostics_in_line_range(0, 0).is_empty());
+
+    let other = tmp.path().join("other.c");
+    std::fs::write(&other, "int ok;\n").unwrap();
+    app.editor.open_pinned(&other).unwrap();
+    assert!(app.apply_build_scan(0, Some(tmp.path()), "make", "build clean\n"));
+    assert!(app.editor.select(0));
+    assert!(app.editor.diagnostic_spans_for_test().is_empty());
+}
+
+#[test]
 fn a_custom_matcher_from_matchers_json_feeds_problems() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();

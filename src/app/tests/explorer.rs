@@ -450,6 +450,54 @@ fn tree_typeahead_does_not_fire_when_modifier_held() {
 }
 
 #[test]
+fn explorer_vim_keys_collapse_branches_and_open_files_on_both_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let child = folder.join("child.txt");
+    std::fs::write(&child, "child\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.vim.enabled = true;
+
+    app.vim.set_command_keys(
+        [('α', 'j'), ('β', 'k'), ('γ', 'h'), ('δ', 'l')]
+            .into_iter()
+            .collect(),
+    );
+    for [down, up, collapse, expand] in [
+        ['j', 'k', 'h', 'l'],
+        ['о', 'л', 'р', 'д'],
+        ['α', 'β', 'γ', 'δ'],
+    ] {
+        for (letter, selected) in [
+            (down, folder.as_path()),
+            (expand, folder.as_path()),
+            (down, child.as_path()),
+            (up, folder.as_path()),
+            (down, child.as_path()),
+            (collapse, folder.as_path()),
+        ] {
+            app.handle_key(key(KeyCode::Char(letter), KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(app.tree.selected_path(), Some(selected), "{letter}");
+        }
+        assert!(!app.tree.nodes.iter().any(|node| node.path == child));
+
+        for letter in [expand, expand, down, expand] {
+            app.handle_key(key(KeyCode::Char(letter), KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert_eq!(app.editor.path.as_deref(), Some(child.as_path()));
+        assert!(matches!(app.focus, Pane::Editor));
+        app.focus_pane(Pane::Tree);
+        app.handle_key(key(KeyCode::Char(collapse), KeyModifiers::NONE))
+            .unwrap();
+        app.tree.home();
+    }
+}
+
+#[test]
 fn cmd_shift_n_in_explorer_pane_creates_a_new_folder() {
     // With Explorer focused, Cmd+Shift+N opens the New Folder prompt
     // (the user-requested binding, moved off Cmd+Shift+F so that chord

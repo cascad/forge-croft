@@ -20,6 +20,12 @@
 //! for every key, so the editor behaves exactly as before.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::BTreeMap;
+
+// Unambiguous ЙЦУКЕН characters on the corresponding US QWERTY keys.
+// ASCII punctuation shared by the layouts cannot identify a physical key.
+const RUSSIAN_KEYS: &str = "ёйцукенгшщзхъфывапролджэячсмитьбюЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ";
+const QWERTY_KEYS: &str = "`qwertyuiop[]asdfghjkl;'zxcvbnm,.~QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>";
 
 /// High-level mode shown in the status bar and used to decide whether keys
 /// reach the underlying editor (Insert) or are interpreted (everything else).
@@ -55,6 +61,12 @@ pub enum FindKind {
     CharBackward,
     /// `T` — land just after the previous occurrence to the left.
     TillBackward,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PendingLiteral {
+    Find(FindKind),
+    Replace,
 }
 
 /// A cursor movement. Distances default to one cell; counts are carried
@@ -159,6 +171,7 @@ pub enum VimAction {
         count: usize,
     },
     DeleteChar(usize),
+    ReplaceChar(char, usize),
     Insert(InsertAt),
     Paste(PasteAt, usize),
     Undo,
@@ -211,7 +224,8 @@ pub struct VimState {
     /// Count captured at the moment the operator was pressed.
     op_count: Option<usize>,
     /// `f`/`t`/`F`/`T` awaiting their target character.
-    pending_find: Option<FindKind>,
+    pending_literal: Option<PendingLiteral>,
+    command_keys: BTreeMap<char, char>,
     /// `q` pressed in Normal mode, awaiting the register letter. Set only
     /// when not already recording — a second `q` stops instead.
     pending_record: bool,
@@ -245,7 +259,8 @@ impl Default for VimState {
             count: None,
             pending_op: None,
             op_count: None,
-            pending_find: None,
+            pending_literal: None,
+            command_keys: BTreeMap::new(),
             pending_record: false,
             app_recording: false,
             pending_replay: false,
@@ -283,7 +298,7 @@ impl VimState {
     pub fn has_pending(&self) -> bool {
         self.count.is_some()
             || self.pending_op.is_some()
-            || self.pending_find.is_some()
+            || self.pending_literal.is_some()
             || self.pending_record
             || self.pending_replay
             || self.pending_textobj.is_some()
@@ -351,11 +366,11 @@ impl VimState {
         self.cmdline.clear();
     }
 
-    fn clear_pending(&mut self) {
+    pub(crate) fn clear_pending(&mut self) {
         self.count = None;
         self.pending_op = None;
         self.op_count = None;
-        self.pending_find = None;
+        self.pending_literal = None;
         self.pending_textobj = None;
         self.pending_g = false;
         self.pending_record = false;
@@ -407,6 +422,30 @@ impl VimState {
         }
     }
 
+    pub(crate) fn set_command_keys(&mut self, keys: BTreeMap<char, char>) {
+        self.command_keys = keys;
+    }
+
+    /// Translate a key at a command position. The caller owns the distinction
+    /// between commands and text input.
+    pub(crate) fn command_key(&self, mut key: KeyEvent) -> KeyEvent {
+        if let KeyCode::Char(c) = key.code
+            && (key.modifiers - (KeyModifiers::SHIFT | KeyModifiers::CONTROL)).is_empty()
+            && let Some(mapped) = self.command_keys.get(&c).copied().or_else(|| {
+                if c.is_ascii() {
+                    return None;
+                }
+                RUSSIAN_KEYS
+                    .chars()
+                    .zip(QWERTY_KEYS.chars())
+                    .find_map(|(russian, qwerty)| (russian == c).then_some(qwerty))
+            })
+        {
+            key.code = KeyCode::Char(mapped);
+        }
+        key
+    }
+
     fn on_key_insert(&mut self, key: KeyEvent) -> VimKeyResult {
         if key.code == KeyCode::Esc {
             self.mode = VimMode::Normal;
@@ -455,15 +494,20 @@ impl VimState {
     }
 
     fn on_key_normal_like(&mut self, key: KeyEvent) -> VimKeyResult {
-        // A pending f/t/F/T consumes the very next character as its target.
-        if let Some(kind) = self.pending_find {
-            self.pending_find = None;
-            if let Some(c) = plain_char(key) {
-                return self.resolve_motion(Motion::Find(kind, c));
-            }
-            self.clear_pending();
-            return VimKeyResult::Consumed(vec![]);
+        // Find and replace take the actual character typed in the current layout.
+        if let Some(pending) = self.pending_literal.take() {
+            let Some(c) = plain_char(key) else {
+                self.clear_pending();
+                return VimKeyResult::Consumed(vec![]);
+            };
+            return match pending {
+                PendingLiteral::Find(kind) => self.resolve_motion(Motion::Find(kind, c)),
+                PendingLiteral::Replace => {
+                    VimKeyResult::Consumed(vec![VimAction::ReplaceChar(c, self.take_count())])
+                }
+            };
         }
+        let key = self.command_key(key);
         // A pending text object (after operator + i/a) expects the object char.
         if let Some(inner) = self.pending_textobj {
             self.pending_textobj = None;
@@ -574,7 +618,7 @@ impl VimState {
                     self.mode = VimMode::VisualLine;
                     return VimKeyResult::Consumed(vec![]);
                 }
-                'i' | 'a' | 'I' | 'A' | 'o' | 'O' | 'p' | 'P' | 'u' | ':' => {
+                'i' | 'a' | 'I' | 'A' | 'o' | 'O' | 'p' | 'P' | 'u' | 'r' | ':' => {
                     return VimKeyResult::Consumed(vec![]);
                 }
                 _ => {}
@@ -730,6 +774,10 @@ impl VimState {
                 let count = self.take_count();
                 VimKeyResult::Consumed(vec![VimAction::DeleteChar(count)])
             }
+            'r' => {
+                self.pending_literal = Some(PendingLiteral::Replace);
+                VimKeyResult::Consumed(vec![])
+            }
             'd' => self.arm_operator(Op::Delete),
             'y' => self.arm_operator(Op::Yank),
             'c' => self.arm_operator(Op::Change),
@@ -816,7 +864,7 @@ impl VimState {
     }
 
     fn arm_find(&mut self, kind: FindKind) -> VimKeyResult {
-        self.pending_find = Some(kind);
+        self.pending_literal = Some(PendingLiteral::Find(kind));
         VimKeyResult::Consumed(vec![])
     }
 

@@ -214,7 +214,7 @@ fn cmd_shift_t_unhides_the_terminal_if_it_was_collapsed() {
     .unwrap();
     assert!(
         app.show_terminal,
-        "Cmd+Shift+T must un-hide the terminal if it was collapsed (Ctrl+J) — otherwise the focus jump lands in a zero-row pane"
+        "Cmd+Shift+T must un-hide the terminal if it was collapsed (Ctrl+T) — otherwise the focus jump lands in a zero-row pane"
     );
     assert!(matches!(app.focus, Pane::Terminal));
 }

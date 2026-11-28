@@ -99,7 +99,7 @@
 96 | ExpandLineSelection | expand_line_selection | Expand Line Selection |  | Cmd+L | Ctrl+L |
 97 | JumpToBracket | jump_to_bracket | Go to Bracket |  | Cmd+Shift+\ | Super+Shift+\ |
 98 | SelectToBracket | select_to_bracket | Select to Bracket |  | Cmd+Opt+\ | Super+Alt+\ |
-99 | TransposeCharacters | transpose_characters | Transpose Characters around the Cursor |  | Ctrl+T | Ctrl+T |
+99 | TransposeCharacters | transpose_characters | Transpose Characters around the Cursor |  |  |  |
 100 | IndentationToSpaces | indentation_to_spaces | Convert Indentation to Spaces |  | Cmd+Opt+Shift+S | Ctrl+Alt+Shift+S |
 101 | IndentationToTabs | indentation_to_tabs | Convert Indentation to Tabs |  | Cmd+Opt+Shift+T | Ctrl+Alt+Shift+T |
 102 | TrimFinalNewlines | trim_final_newlines | Trim Final Newlines |  | Cmd+Opt+Shift+N | Ctrl+Alt+Shift+N |
@@ -318,7 +318,7 @@
 315 | ToggleSecondarySideBar | toggle_secondary_side_bar | View: Toggle Secondary Side Bar | layout | Cmd+Opt+B | Ctrl+Alt+B | layout
 316 | ToggleZenMode | toggle_zen_mode | View: Toggle Zen Mode | layout | Cmd+K Z | Ctrl+K Z | layout
 317 | ToggleCenteredLayout | toggle_centered_layout | View: Toggle Centered Layout | layout |  |  | layout
-318 | ToggleTerminal | toggle_terminal | View: Toggle Terminal | layout | Ctrl+J | Ctrl+J | layout
+318 | ToggleTerminal | toggle_terminal | View: Toggle Terminal | layout | Ctrl+T | Ctrl+T | layout
 319 | ToggleActivityBar | toggle_activity_bar | View: Toggle Activity Bar Visibility | layout |  |  | layout
 320 | ToggleStatusBar | toggle_status_bar | View: Toggle Status Bar Visibility | layout |  |  | layout
 321 | ToggleSideBarPosition | toggle_side_bar_position | View: Toggle Primary Side Bar Position | layout |  |  | layout
@@ -465,6 +465,8 @@
 462 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
 463 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
 464 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
+465 | ToggleExplorerFocus | toggle_explorer_focus | View: Toggle Focus Between Explorer and Editor |  |  |  |
+466 | DebugCheckSetup | debug_check_setup | Debug: Check Setup |  |  |  |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

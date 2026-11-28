@@ -418,7 +418,7 @@ impl App {
                     ));
                 } else {
                     self.status =
-                        String::from("Cannot close the last terminal; press Ctrl+J to hide");
+                        String::from("Cannot close the last terminal; press Ctrl+T to hide");
                 }
             }
             Cmd::TerminalSplit => match self.split_terminal() {
@@ -569,7 +569,7 @@ impl App {
 
     /// Drop the terminal at `idx`. Returns false (and does nothing) when
     /// only one terminal is left or `idx` is out of range. Hiding the pane
-    /// is the user's job (Ctrl+J), not ours, so the last terminal stays.
+    /// is the user's job (Ctrl+T), not ours, so the last terminal stays.
     /// The active index shifts so the same logical terminal remains active
     /// when an inactive pane is closed; closing the active pane reseats the
     /// focus on the neighbour to the left (or the new last if we removed
@@ -700,7 +700,7 @@ impl App {
     ///
     /// Collapsing the LAST expanded pane is refused: folding every pane away
     /// leaves a row of strips with nothing in it, and croft already has
-    /// Ctrl+J for putting the panel away entirely (Ctrl+Shift+J is the
+    /// Ctrl+T for putting the panel away entirely (Ctrl+Shift+J is the
     /// opposite gesture, growing it over the editor). The refusal says so
     /// on the status line rather than swallowing the click, so the button
     /// never reads as broken.
@@ -1018,7 +1018,7 @@ impl App {
                 self.terminals.len()
             ));
         } else {
-            self.status = String::from("Cannot close the last terminal; press Ctrl+J to hide");
+            self.status = String::from("Cannot close the last terminal; press Ctrl+T to hide");
         }
     }
 

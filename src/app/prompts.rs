@@ -1367,6 +1367,7 @@ impl App {
     }
 
     pub(super) fn handle_list_picker_key(&mut self, key: KeyEvent) {
+        let key = self.picker_navigation_key(key);
         let Some(picker) = self.list_picker.as_mut() else {
             return;
         };

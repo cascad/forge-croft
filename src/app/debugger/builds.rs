@@ -160,7 +160,7 @@ impl App {
     /// and the executable-binary path so neither duplicates the launch plumbing.
     pub(in crate::app) fn launch_lldb(&mut self, binary: &Path, label_path: &Path) {
         let Some(adapter) = lldb_dap_path() else {
-            self.debug_error(lldb_dap_missing_message());
+            self.debug_setup_error(lldb_dap_missing_message());
             return;
         };
         let breakpoints = self.collect_editor_breakpoints();
@@ -186,6 +186,7 @@ impl App {
                 self.status =
                     format!("Debugging {name} via lldb-dap — F5 continue · Shift+F5 stop");
                 self.reveal_debug_view();
+                self.debug_console_push(format!("LLDB adapter: {adapter}"));
             }
             Err(e) => {
                 self.debug_error(format!("Failed to start lldb-dap: {e}"));

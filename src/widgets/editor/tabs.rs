@@ -1561,11 +1561,7 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
         icon.glyph.to_string(),
         Style::default().fg(icon_fg).bg(bg),
     );
-    let mut style = Style::default().fg(label_fg).bg(bg);
-    if ed.preview {
-        style = style.add_modifier(Modifier::ITALIC);
-    }
-    buf.set_string(label_x, y, label, style);
+    buf.set_string(label_x, y, label, Style::default().fg(label_fg).bg(bg));
     if is_active && has_keyboard {
         let width = Span::raw(label).width() as u16;
         for ux in label_x..label_x + width {
@@ -1847,9 +1843,6 @@ impl Widget for &mut EditorTabs {
             let mut modifiers = Modifier::empty();
             if is_active {
                 modifiers |= Modifier::BOLD;
-            }
-            if ed.preview {
-                modifiers |= Modifier::ITALIC;
             }
             let style = Style::default().fg(fg).bg(bg).add_modifier(modifiers);
             // The close cell shows a thumb-tack on a pinned tab (clicking it

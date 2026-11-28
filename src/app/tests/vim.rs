@@ -699,3 +699,73 @@ fn vim_mode_leaves_ctrl_n_to_the_side_bar() {
     let label = app.editor.tab_display_label(app.editor.active_index());
     assert_eq!(label, "Untitled-1");
 }
+
+#[test]
+fn vim_normal_tab_cycles_files_and_insert_tab_indents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "first.txt", "first\n");
+    let second = tmp.path().join("second.txt");
+    std::fs::write(&second, "second\n").unwrap();
+    app.editor.open_pinned(&second).unwrap();
+    app.vim.enabled = true;
+
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.active_index(), 0);
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(second.as_path()));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(
+        app.editor.path.as_deref().unwrap().file_name().unwrap(),
+        "first.txt"
+    );
+
+    app.vim.enter_insert_mode();
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.active_index(), 0);
+    assert_ne!(app.editor.lines[0], "first");
+}
+
+#[test]
+fn russian_vim_commands_preserve_literal_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "russian.txt", "alpha beta\nА ж з\n");
+    app.vim.enabled = true;
+
+    type_keys(&mut app, "вц"); // dw
+    assert_eq!(app.editor.lines[0], "beta");
+    type_keys(&mut app, "о0аж"); // j0fж
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
+
+    type_keys(&mut app, "кш"); // rш
+    assert_eq!(app.editor.lines[1], "А ш з");
+    type_keys(&mut app, "шПривет"); // i followed by literal text
+    assert_eq!(app.editor.lines[1], "А Приветш з");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+
+    type_keys(&mut app, "/Привет");
+    assert_eq!(app.vim.command_line().as_deref(), Some("/Привет"));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
+}
+
+#[test]
+fn vim_replace_count_edits_one_undo_step_and_stays_on_the_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "replace.txt", "abcd\nnext\n");
+    app.vim.enabled = true;
+
+    type_keys(&mut app, "2rж");
+    assert_eq!(app.editor.lines[0], "жжcd");
+    assert_eq!(app.editor.cursor_col, 1);
+    type_keys(&mut app, "9rш");
+    assert_eq!(app.editor.lines[0], "жжcd");
+    assert_eq!(app.editor.lines[1], "next");
+    type_keys(&mut app, "u");
+    assert_eq!(app.editor.lines[0], "abcd");
+}

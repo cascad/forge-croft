@@ -534,6 +534,7 @@ impl App {
     }
 
     pub(super) fn handle_command_palette_key(&mut self, key: KeyEvent) {
+        let key = self.picker_navigation_key(key);
         let Some(palette) = self.command_palette.as_mut() else {
             return;
         };
@@ -1490,6 +1491,14 @@ impl App {
                 ));
             }
             Cmd::ShowExplorer => self.set_sidebar_view(SidebarView::Explorer),
+            Cmd::ToggleExplorerFocus => {
+                if self.is_explorer_focused() {
+                    self.focus_pane(Pane::Editor);
+                } else {
+                    self.close_editor_find();
+                    self.set_sidebar_view(SidebarView::Explorer);
+                }
+            }
             Cmd::FocusBreadcrumbs => self.focus_breadcrumbs(),
             Cmd::ShowSearch => self.set_sidebar_view(SidebarView::Search),
             Cmd::ReplaceInFiles => self.open_replace_in_files(),
@@ -2224,6 +2233,7 @@ impl App {
             Cmd::OpenWorkspaceOnSshHost => self.open_workspace_on_ssh_host(),
             Cmd::ScrubHistory => self.scrub_history(),
             Cmd::DebugInstallDelve => self.install_delve(),
+            Cmd::DebugCheckSetup => self.check_debug_setup(),
             Cmd::DropToLocal => self.drop_to_local_if_remote(),
             Cmd::RemoteSyncConfigNow => {
                 self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(

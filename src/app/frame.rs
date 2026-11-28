@@ -2479,10 +2479,7 @@ impl App {
         let pane_caret =
             self.context_menu.is_none() && !self.popup_open() && self.cursor_visible_phase();
 
-        // Show the host terminal's hardware caret when the editor is focused.
-        // The DECSCUSR style is set to BlinkingBar at startup, so the
-        // terminal blinks a thin vertical line over the cursor cell without
-        // replacing its character.
+        // The host draws the editor caret, using the shape from sync_caret_style.
         if self.focus == Pane::Editor && pane_caret {
             let pos = if self.editor.diff.is_some() {
                 self.editor.diff_caret_screen_pos()

@@ -41,6 +41,7 @@ impl App {
 
     pub(in crate::app) fn debug_named_test_now(&mut self, name: String) {
         use std::collections::BTreeMap;
+        self.pending_python_debug.clear();
         let root = self.tree.root.clone();
         // #373: if the last run of this test failed and named a place in
         // the user's own code, break there — the whole point of "debug this
@@ -71,80 +72,75 @@ impl App {
                 let project_py =
                     debuggee_python(&test_dir, &root, std::env::var_os("PATH").as_deref());
                 let project_found = project_py.is_some();
-                let adapter_py = match crate::dap::install::ensure_debug_venv() {
-                    Ok(py) => py,
-                    Err(e) => {
-                        self.debug_error(format!("Debugger setup failed: {e}"));
-                        return;
-                    }
-                };
-                let project_py = project_py.unwrap_or_else(|| adapter_py.clone());
-                let mut request =
-                    crate::dap::session::pytest_debug_launch_request(&project_py, &root, &name);
-                // A launch.json config for debugging tests (#1398) brings
-                // its env, cwd, args and debugpy settings, as in VS Code.
-                let configs = crate::dap::configs::discover_configs(&root);
-                let test_config = crate::dap::configs::debug_test_config(&configs);
-                if let Some(cfg) = test_config {
-                    let ctx = crate::dap::configs::SubstCtx {
-                        workspace_folder: root.clone(),
-                        file: self.editor.path.clone(),
-                        inputs: cfg.answers.clone(),
-                        folders: self.workspace_folders(),
-                    };
-                    match crate::dap::configs::resolve(cfg, &ctx) {
-                        Ok(rc) => {
-                            request = crate::dap::configs::with_debug_test_config(request, &rc);
+                let source = self.editor.path.clone();
+                let folders = self.workspace_folders();
+                self.prepare_python_debug(move |app, adapter_py| {
+                    let project_py = project_py.unwrap_or_else(|| adapter_py.clone());
+                    let mut request =
+                        crate::dap::session::pytest_debug_launch_request(&project_py, &root, &name);
+                    // A launch.json config for debugging tests (#1398) brings
+                    // its env, cwd, args and debugpy settings, as in VS Code.
+                    let configs = crate::dap::configs::discover_configs(&root);
+                    let test_config = crate::dap::configs::debug_test_config(&configs);
+                    if let Some(cfg) = test_config {
+                        let ctx = crate::dap::configs::SubstCtx {
+                            workspace_folder: root.clone(),
+                            file: source,
+                            inputs: cfg.answers.clone(),
+                            folders,
+                        };
+                        match crate::dap::configs::resolve(cfg, &ctx) {
+                            Ok(rc) => {
+                                request = crate::dap::configs::with_debug_test_config(request, &rc);
+                            }
+                            Err(e) => {
+                                app.debug_error(e);
+                                return;
+                            }
                         }
-                        Err(e) => {
-                            self.disarm_failure_breakpoint();
-                            self.debug_error(e);
+                    }
+                    // Checked once the config has had its say, so a `python`
+                    // it names is the one validated (#1398).
+                    let note = match debug_test_python(&request, &root, &adapter_py, project_found)
+                        .as_deref()
+                        .map_or(Ok(None), debuggee_python_note)
+                    {
+                        Ok(note) => note,
+                        Err(refusal) => {
+                            app.debug_error(refusal);
                             return;
                         }
-                    }
-                }
-                // Checked once the config has had its say, so a `python`
-                // it names is the one validated (#1398).
-                let note = match debug_test_python(&request, &root, &adapter_py, project_found)
-                    .as_deref()
-                    .map_or(Ok(None), debuggee_python_note)
-                {
-                    Ok(note) => note,
-                    Err(refusal) => {
-                        self.disarm_failure_breakpoint();
-                        self.debug_error(refusal);
-                        return;
-                    }
-                };
-                let using = test_config
-                    .map(|c| format!(" with \"{}\"", c.name))
-                    .unwrap_or_default();
-                let adapter_args = vec![String::from("-m"), String::from("debugpy.adapter")];
-                match crate::dap::session::DapSession::launch_with(
-                    &adapter_py.to_string_lossy(),
-                    &adapter_args,
-                    &root,
-                    request,
-                    breakpoints,
-                ) {
-                    Ok(session) => {
-                        self.adopt_debug_session(name.clone(), session, LaunchSlot::Replace);
-                        self.run_debug.feedback = Some(format!("Debugging test {name}{using}"));
-                        self.run_debug.feedback_is_error = false;
-                        let lead = with_python_note(
-                            format!("Debugging test {name}{using}"),
-                            note.as_deref(),
-                        );
-                        self.status = self.with_failure_note(format!(
-                            "{lead} — F5 continue · F10 step over · Shift+F5 stop"
-                        ));
-                        self.reveal_debug_view();
-                        if note.is_some() {
-                            self.debug_console_push(lead);
+                    };
+                    let using = test_config
+                        .map(|c| format!(" with \"{}\"", c.name))
+                        .unwrap_or_default();
+                    let adapter_args = vec![String::from("-m"), String::from("debugpy.adapter")];
+                    match crate::dap::session::DapSession::launch_with(
+                        &adapter_py.to_string_lossy(),
+                        &adapter_args,
+                        &root,
+                        request,
+                        breakpoints,
+                    ) {
+                        Ok(session) => {
+                            app.adopt_debug_session(name.clone(), session, LaunchSlot::Replace);
+                            app.run_debug.feedback = Some(format!("Debugging test {name}{using}"));
+                            app.run_debug.feedback_is_error = false;
+                            let lead = with_python_note(
+                                format!("Debugging test {name}{using}"),
+                                note.as_deref(),
+                            );
+                            app.status = app.with_failure_note(format!(
+                                "{lead} — F5 continue · F10 step over · Shift+F5 stop"
+                            ));
+                            app.reveal_debug_view();
+                            if note.is_some() {
+                                app.debug_console_push(lead);
+                            }
                         }
+                        Err(e) => app.debug_error(format!("Failed to start debugger: {e}")),
                     }
-                    Err(e) => self.debug_error(format!("Failed to start debugger: {e}")),
-                }
+                });
             }
             Some(crate::testing::worker::Runner::Cargo) => {
                 if lldb_dap_path().is_none() {

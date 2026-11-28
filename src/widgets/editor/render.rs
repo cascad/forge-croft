@@ -1688,7 +1688,7 @@ impl Editor {
             }
         }
 
-        // LSP diagnostics: underline each problem span in its severity
+        // Diagnostics: underline each problem span in its severity
         // colour, clipped to the visible row window. VS Code draws a wavy
         // underline; the crossterm backend exposes only a straight one, so
         // a coloured straight underline carries the severity instead. The

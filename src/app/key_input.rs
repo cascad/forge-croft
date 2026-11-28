@@ -33,6 +33,17 @@ pub(super) fn cmd_k_miss_text(leader: &str, second: &str) -> String {
 }
 
 impl App {
+    pub(super) fn picker_navigation_key(&self, mut key: KeyEvent) -> KeyEvent {
+        if key.modifiers == KeyModifiers::CONTROL {
+            key.code = match self.vim.command_key(key).code {
+                KeyCode::Char('n' | 'N') => KeyCode::Down,
+                KeyCode::Char('p' | 'P') => KeyCode::Up,
+                _ => key.code,
+            };
+        }
+        key
+    }
+
     /// Leave `Cmd+K` chord mode once its wait is up, and take VS Code's "is
     /// not a command" note off the bar once it has shown its ten seconds,
     /// unless another message has replaced it since. True when either went,
@@ -1353,13 +1364,13 @@ impl App {
             self.save();
             return Ok(());
         }
-        // File: New Untitled Text File (#1580). Only from the editor or the
-        // side bar: a terminal's `Ctrl`+`N` is the shell's next-history, and
-        // in a vim-mode editor it is vim's own.
+        // The welcome screen advertises New File even with Vim enabled.
+        // An open Vim buffer and the shell keep their own Ctrl+N.
         if is_new_untitled_file_key(key)
             && matches!(self.focus, Pane::Editor | Pane::Tree)
             && !(self.vim.enabled
                 && self.focus == Pane::Editor
+                && (self.editor_layout.is_split() || !self.editor.is_blank_initial())
                 && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             self.new_untitled_file();
@@ -2387,20 +2398,10 @@ pub(super) fn is_minimap_toggle_key(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
 }
 
-/// Returns true if the given key event should toggle the terminal pane.
-/// VS Code uses `Ctrl+`` ` `` (backtick); we use `Ctrl+J` to match its
-/// "Toggle Terminal Panel" shortcut, which is more reliable to type on
-/// non-US keyboards. Case-insensitive on the letter. SHIFT must NOT be
-/// held — Ctrl+Shift+J is reserved for the maximize-terminal chord and
-/// must not double-fire as a toggle.
+/// Ctrl+T toggles the bottom panel, including from the focused terminal.
 pub(super) fn is_terminal_toggle_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'j') {
-        return false;
-    }
-    key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::SHIFT)
+    matches!(key.code, KeyCode::Char('t' | 'T' | 'е' | 'Е'))
+        && key.modifiers == KeyModifiers::CONTROL
 }
 
 /// `Ctrl+Shift+J`: toggle "maximize terminal" — the editor / welcome pane
@@ -2535,23 +2536,6 @@ pub(super) fn is_navigate_forward_key(key: KeyEvent) -> bool {
         && key.modifiers.contains(KeyModifiers::SHIFT)
         && !key.modifiers.contains(KeyModifiers::SUPER)
         && !key.modifiers.contains(KeyModifiers::ALT)
-}
-
-/// `Ctrl+T`: Transpose Characters around the Cursor (VS Code's
-/// `editor.action.transpose`). A raw control byte, so it needs no iTerm2 /
-/// Ghostty forwarder; the editor intercepts it only when focused, leaving the
-/// shell's own `Ctrl+T` intact when the terminal is focused.
-pub(super) fn is_transpose_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'t') {
-        return false;
-    }
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SUPER)
-        && !key.modifiers.contains(KeyModifiers::ALT)
-        && !key.modifiers.contains(KeyModifiers::SHIFT)
 }
 
 /// `Cmd+Opt+Shift+S`: Convert Indentation to Spaces
@@ -2763,7 +2747,7 @@ pub(super) fn is_focus_group_right_key(key: KeyEvent) -> bool {
 }
 
 /// `Cmd+Shift+T` (Mac SUPER+SHIFT+T): focus the Terminal pane from any
-/// pane, un-hiding it if it was collapsed via Ctrl+J and bringing its
+/// pane, un-hiding it if it was collapsed via Ctrl+T and bringing its
 /// TERMINAL tab forward over PROBLEMS / OUTPUT / PORTS / CAPTURES (#852).
 /// SUPER-only so the cross-platform `Ctrl+Shift+T` (split-terminal) chord
 /// keeps its historical meaning - the two chords share the same letter but

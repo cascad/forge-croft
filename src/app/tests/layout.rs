@@ -193,9 +193,9 @@ fn a_panel_open_still_replaces_the_preview_tab() {
 
 #[test]
 fn ctrl_j_clears_maximize_when_hiding_terminal() {
-    // Mental contract: Ctrl+J means "give me my normal layout back."
+    // Mental contract: Ctrl+T means "give me my normal layout back."
     // Hiding the terminal must clear the maximize flag so the next
-    // Ctrl+J reopen restores the editor+terminal split, not a stuck
+    // Ctrl+T reopen restores the editor+terminal split, not a stuck
     // maximized terminal.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -203,17 +203,17 @@ fn ctrl_j_clears_maximize_when_hiding_terminal() {
         KeyCode::Char('J'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     );
-    let toggle_chord = key(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    let toggle_chord = key(KeyCode::Char('t'), KeyModifiers::CONTROL);
     app.handle_key(max_chord).unwrap();
     assert!(app.terminal_maximized);
     app.handle_key(toggle_chord).unwrap();
-    assert!(!app.show_terminal, "Ctrl+J hides the terminal");
+    assert!(!app.show_terminal, "Ctrl+T hides the terminal");
     assert!(
         !app.terminal_maximized,
         "hiding the terminal also clears maximize"
     );
     app.handle_key(toggle_chord).unwrap();
-    assert!(app.show_terminal, "Ctrl+J reshows the terminal");
+    assert!(app.show_terminal, "Ctrl+T reshows the terminal");
     assert!(
         !app.terminal_maximized,
         "reopened terminal stays in normal split, not maximized"

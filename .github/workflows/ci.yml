@@ -153,8 +153,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The suite's terminal tests drive /bin/zsh (the shim they exist to
       # cover) and the PDF tests rasterise through poppler's pdftoppm - the
-      # same binaries croft needs at runtime on a Linux box. The runner
-      # ships neither.
+      # same binaries croft needs at runtime on a Linux box. The Forge smoke
+      # scenarios also use a separate tmux server as their terminal.
       - name: Install suite runtime dependencies
         # The chmod keeps compinit's "insecure directories" interactive
         # prompt from wedging every spawned zsh before its first prompt
@@ -170,7 +170,7 @@ jobs:
           # PDF rasteriser" on a PR that touches no PDF code.
           #
           # A partial index failure must not decide whether the install runs:
-          # apt resolves these two packages from the indexes it did fetch.
+          # apt resolves the packages from the indexes it did fetch.
           # A transient mirror hiccup is what set #549 off in the first
           # place, and the install below is what actually gates the step, so
           # retry before giving up on the index refresh.
@@ -179,7 +179,7 @@ jobs:
             echo "::warning::apt-get update failed (attempt $attempt)"
             sleep 5
           done
-          sudo apt-get install -y --no-install-recommends zsh poppler-utils
+          sudo apt-get install -y --no-install-recommends zsh poppler-utils tmux
           # Without this the step can only report that it RAN, not that it
           # worked, and those are the same colour.
           #
@@ -243,6 +243,8 @@ jobs:
         run: cargo test --locked
         env:
           RUST_TEST_THREADS: 4
+      - name: Forge workbench smoke tests
+        run: python3 -B forge/smoke.py target/debug/croft
       - name: Tests of the patched async-lsp (vendor/async-lsp/PATCHED.md)
         # `cargo test` above runs croft's own tests only, not those of a
         # dependency built from vendor/, which pin the patched message decode.

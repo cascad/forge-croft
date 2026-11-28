@@ -709,6 +709,7 @@ impl App {
             ));
         }
         self.build_diag_files_by_pane.insert(pane, touched);
+        self.sync_build_diagnostic_overlays(true);
         self.rebuild_problems();
         true
     }
@@ -754,6 +755,7 @@ impl App {
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.sync_build_diagnostic_overlays(true);
         self.rebuild_problems();
         self.status = format!(
             "Cleared {n} build diagnostic{}",
@@ -867,7 +869,31 @@ impl App {
                 updates.push(u);
             }
         }
-        self.apply_diagnostics_updates(updates)
+        let language_changed = self.apply_diagnostics_updates(updates);
+        self.sync_build_diagnostic_overlays(false) || language_changed
+    }
+
+    /// Refresh all open tabs when a build changes the store. Otherwise only
+    /// check the visible tabs for files opened or replaced since the last tick.
+    pub(super) fn sync_build_diagnostic_overlays(&mut self, refresh_open_tabs: bool) -> bool {
+        let mut changed = false;
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            let tabs = if refresh_open_tabs {
+                group.editors.as_mut_slice()
+            } else {
+                std::slice::from_mut(&mut **group)
+            };
+            for tab in tabs {
+                let path = tab.path.as_deref();
+                if refresh_open_tabs || tab.build_diagnostics_path() != path {
+                    let items = path
+                        .and_then(|path| self.build_diagnostics.get(path))
+                        .map_or(&[][..], Vec::as_slice);
+                    changed |= tab.apply_build_diagnostics(items);
+                }
+            }
+        }
+        changed
     }
 
     /// Store a batch of servers' diagnostics and repaint what they touch:
@@ -937,7 +963,7 @@ impl App {
         self.show_terminal = !self.show_terminal;
         // Hiding the terminal must also clear the maximize flag, otherwise
         // the next time the user reopens the terminal it would still hide
-        // the editor — which is surprising because Ctrl+J is the user's
+        // the editor — which is surprising because Ctrl+T is the user's
         // mental "show my normal layout again" key.
         if !self.show_terminal {
             self.terminal_maximized = false;

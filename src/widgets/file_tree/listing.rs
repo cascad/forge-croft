@@ -20,7 +20,7 @@ impl FileTree {
                     .unwrap_or_else(|_| p.is_dir());
                 (p, is_dir)
             })
-            .filter(|(p, _)| !self.exclude.excludes(&self.root, p))
+            .filter(|(p, _)| self.show_excluded || !self.exclude.excludes(&self.root, p))
             .collect()
     }
 
@@ -168,6 +168,18 @@ impl FileTree {
             self.anchor = self.nodes.len().saturating_sub(1);
         }
         self.prune_marks();
+    }
+
+    pub fn refresh_roots(&mut self) {
+        let roots: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, node)| (node.depth == 0 && node.is_dir).then_some(idx))
+            .collect();
+        for idx in roots.into_iter().rev() {
+            self.refresh_children(idx);
+        }
     }
 
     /// Index of the directory node whose path equals `path`, comparing both

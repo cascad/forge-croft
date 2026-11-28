@@ -23,6 +23,10 @@ if [[ ! -x $binary ]]; then
     exit 1
 fi
 
+if [[ ${1:-} == --smoke ]]; then
+    exec python3 -B "$root/forge/smoke.py" "$binary"
+fi
+
 open_file=()
 case ${1:-} in
     --windows-project) project=$(wslpath -a -u "$2") ;;
@@ -41,4 +45,14 @@ for file in config.json keybindings.json; do
         cp -n -- "$root/forge/profile/$file" "$config/$file"
     fi
 done
+
+# The Windows WezTerm config uses this pane variable to forward Ctrl+Shift+P
+# and Ctrl+Shift+M as explicit CSI-u keys, so ConPTY preserves Shift.
+if [[ -t 1 && ${TERM_PROGRAM:-} == WezTerm ]]; then
+    printf '\033]1337;SetUserVar=FORGE_CROFT=MQ==\a'
+    trap 'printf "\033]1337;SetUserVar=FORGE_CROFT=\a"' EXIT
+    "$binary" . "${open_file[@]}"
+    exit
+fi
+
 exec "$binary" . "${open_file[@]}"

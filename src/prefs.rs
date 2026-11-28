@@ -364,6 +364,9 @@ pub struct Prefs {
     /// only while the `vim` extension is enabled.
     #[serde(default)]
     pub vim_mode: bool,
+    /// Extra character-to-command mappings shared by Vim mode and Explorer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vim_command_keys: BTreeMap<char, char>,
     /// Whitespace rendering mode (#133): "selection" (VS Code's default,
     /// also what the empty string an older config deserializes to means),
     /// "all", or "none". Parsed by `WhitespaceMode::from_pref`.

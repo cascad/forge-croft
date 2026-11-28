@@ -28,7 +28,8 @@ Per platform:
 | `Shift+F8` | Screencast Mode (`Developer: Toggle Screencast Mode`): show each key, the command it ran, and clicks. Password and shell input are never shown |
 | `Ctrl+b` / `Cmd+b` | Toggle the primary side bar (left pane) |
 | `Opt+Ctrl+b` / `Opt+Cmd+b` | Toggle the secondary side bar (the active file's Outline) |
-| `Ctrl+j` | Toggle the terminal pane |
+| `Ctrl+t` | Toggle the terminal pane |
+| `Tab` / `Shift+Tab` in Vim Normal mode | Cycle forward / backward through the focused editor group's tabs |
 | `Ctrl+Shift+j` | Maximize the terminal pane; press again to restore. The up chevron in the panel's tab row does the same |
 | `Cmd+\` | Split the editor into two side-by-side columns, each with its own tabs. Closing a column's last tab collapses the split |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move the active tab left / right (palette: "View: Move Editor Left" / "View: Move Editor Right"). Pinned tabs stay ahead of the others |
@@ -405,6 +406,10 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `→` | Preview a file without leaving the tree; on a folder, expand it |
 | Click a file | Open it in the preview tab and focus the editor; double-click pins the tab. Clicking a folder expands it and keeps focus in the tree |
 | `←` | Collapse a folder |
+| `j` / `k` with Vim mode on | Move down / up |
+| `h` with Vim mode on | Collapse the selected open folder or the visible parent of the selected file or closed folder |
+| `l` with Vim mode on | Expand a folder or open a file and focus the editor |
+| `о` / `л` / `р` / `д` with Vim mode on | Same physical keys as `j` / `k` / `h` / `l` on the Russian layout |
 | `Shift`+`↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Extend multi-selection from the anchor row |
 | `Shift`+click | Extend multi-selection across a range |
 | `Alt`/`Option`+click or `Ctrl`+click | Toggle a single row in or out of the selection |
@@ -581,7 +586,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Cmd`/`Ctrl`+`Shift`+`V` | Markdown: Toggle Preview: switch the active Markdown tab between source and rendered view; arrows / PgUp / PgDn / Home / End / wheel scroll it |
 | `Cmd`+`Shift`+`\` | Go to Bracket: jump to the matching bracket; from inside a pair, to the enclosing close. Brackets in strings and comments are skipped |
 | `Cmd`+`Opt`+`\` | Select to Bracket: select the region between the matching brackets, including the brackets themselves |
-| `Ctrl`+`T` | Transpose Characters: swap the characters before and after the cursor and step right. Several cursors swap in one undo step |
+| Palette: **Transpose Characters around the Cursor** | Swap the characters before and after the cursor and step right. Several cursors swap in one undo step |
 | `Cmd`+`Opt`+`Shift`+`S` | Convert Indentation to Spaces: replace each tab in leading indentation with one tab width of spaces (4, or 2 in YAML) |
 | `Cmd`+`Opt`+`Shift`+`T` | Convert Indentation to Tabs: replace each leading run of one tab width of spaces with a tab, leaving any remainder |
 | `Cmd`+`Opt`+`Shift`+`N` | Trim Final Newlines: drop trailing blank lines at the end of the file (always keeping at least one line) |
@@ -781,6 +786,8 @@ The toggle works from any pane and stays on as you switch files. It is saved as 
 
 A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL` purple) and the active `:`/`/` line show in the status bar. `Cmd`/`Ctrl` shortcuts keep working in Normal mode.
 
+The editor and Explorer share a Russian ЙЦУКЕН command map. With Vim mode on, `ролд` works as `hjkl` and `вц` as `dw`. Insert, search queries, and the character after `f`, `t`, or `r` use the typed character. The optional `vim_command_keys` object in `config.json` overrides individual command mappings. Each key and value is a single character, for example `"vim_command_keys": {"α": "a"}`.
+
 | Keys | Action |
 |------|--------|
 | `i` `a` `I` `A` `o` `O` | Enter Insert mode (at cursor, after, first non-blank, end of line, open below, open above) |
@@ -792,6 +799,7 @@ A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL` purple) and the active `:`/
 | `f`/`t`/`F`/`T` `{char}`, `;` `,` | Find char on the line, repeat / repeat-reversed |
 | `{n}` prefix | Count for the next motion or operator (`3j`, `2dw`, `5G`) |
 | `x` | Delete `{count}` chars under the cursor |
+| `r{char}` | Replace `{count}` chars with the typed character in one undo step |
 | `d` `y` `c` + motion / text object | Delete / yank / change over a motion (`dw`, `d$`, `dfx`) or text object (`diw`, `ciw`, `daw`). `cw` on a word keeps the space after it |
 | `dd` `yy` `cc` | Linewise delete / yank / change |
 | `p` `P` | Paste after / before |
@@ -1135,7 +1143,7 @@ Disabling takes effect immediately: a disabled PDF/CSV viewer opens that file ty
 | Progress reports (no chord) | A program reporting progress (OSC `9;4;state;percent`) fills the pane's bottom border as a gauge: blue normal, red on error, yellow paused, a sweeping segment while indeterminate |
 | `Cmd+C` / `Ctrl+Shift+c` | Copy the terminal's selection (on a remote session, to the clipboard of the machine you are typing at). In a program that tracks the mouse, **Shift+drag** selects |
 | `Cmd+T` / `Ctrl+Shift+t` | Open another terminal beside the current one (each has its own PTY, scrollback, selection) |
-| `Cmd+W` / `Ctrl+Shift+w` | Close the active terminal (no-op when one is left; `Ctrl+J` hides the pane) |
+| `Cmd+W` / `Ctrl+Shift+w` | Close the active terminal (no-op when one is left; `Ctrl+T` hides the pane) |
 | `Cmd+]` / `Cmd+[` | Cycle to the next / previous terminal (or click one). Palette: "Terminal: Focus Next Terminal" / "Terminal: Focus Previous Terminal", from any pane |
 | Click the `⌄` caret (beside `+`) | Open the terminal profile menu: pick a shell (from `/etc/shells` + `$SHELL`) to launch a new pane |
 | `Cmd+K` `R` | Rename the active terminal pane (a blank name clears it, restoring the auto label) |
@@ -1146,7 +1154,7 @@ Disabling takes effect immediately: a disabled PDF/CSV viewer opens that file ty
 | Click the `‹` button (left of `-`) | Collapse that pane to a one-column strip. The pane keeps running, and `-` still closes |
 | Click a collapsed strip | Give that pane its width back |
 | Right-click a collapsed strip | Open the pane menu on the folded pane, which has **Expand Terminal** |
-| `Cmd+K` `[` | Collapse the active terminal pane. Collapsing the last expanded pane is refused; `Ctrl+J` hides the whole panel |
+| `Cmd+K` `[` | Collapse the active terminal pane. Collapsing the last expanded pane is refused; `Ctrl+T` hides the whole panel |
 | `Cmd+K` `]` | Give every collapsed pane its width back |
 | Click a rail row | While maximized: make that terminal the maximized pane |
 | Wheel over the rail | Scroll the rail when there are more terminals than it has rows |

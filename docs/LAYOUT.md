@@ -133,6 +133,7 @@ The aggregated workspace diagnostics view. The tab carries an orange count badge
   * A plain hint is marked under its first two characters instead of underlined.
 * **Problem matchers:** finished terminal commands feed the same list (see [MATCHERS.md](MATCHERS.md)).
   * Built-ins for rustc, tsc, gcc/clang, Python tracebacks, and eslint need zero configuration.
+  * The linked file also shows the diagnostic at its reported position, using the editor's severity underline. A clean run clears that build's marks.
   * Add your own regexes in `matchers.json`. tasks.json `problemMatcher` declarations are honoured.
   * Watch tasks (`tsc --watch`) republish on every recompile cycle without exiting.
 
