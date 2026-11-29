@@ -272,6 +272,29 @@ impl Editor {
         if from_rows > 0 { from_rows } else { 20 }
     }
 
+    /// Shift the viewport and caret together by half the visible height.
+    pub fn scroll_half_page(&mut self, down: bool) {
+        let rows = (self.page_size() / 2).max(1);
+        let col = self.cursor_col;
+        if down {
+            for _ in 0..rows {
+                self.move_down();
+            }
+            self.scroll_down(rows);
+        } else {
+            for _ in 0..rows {
+                self.move_up();
+            }
+            self.scroll_up(rows);
+        }
+        if !self.wrap_enabled()
+            && let Some(line) = self.lines.get(self.cursor_row)
+        {
+            self.cursor_col = floor_grapheme_col(line, col);
+        }
+        self.ensure_cursor_col_visible();
+    }
+
     /// Move the viewport down by exactly one screen so the first
     /// previously-unseen row becomes the new top of the viewport, and place
     /// the cursor on that new top row.  Clamps at end of file.

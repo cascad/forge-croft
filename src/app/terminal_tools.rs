@@ -626,6 +626,9 @@ impl App {
             self.handle_terminal_find_key(key);
             return;
         }
+        if self.handle_bottom_panel_tab_key(key) {
+            return;
+        }
         // Ctrl+Shift+Space (WezTerm's quick-select): label every URL / path /
         // hash / IP on screen; typing a label copies it, UPPERCASE pastes.
         if is_quick_select_key(key) {
@@ -1695,6 +1698,12 @@ impl App {
     }
 
     pub(super) fn handle_terminal_copy_mode_key(&mut self, key: KeyEvent) {
+        let key = self.vim.command_key(key);
+        let code = if is_terminal_copy_key(key) {
+            KeyCode::Enter
+        } else {
+            key.code
+        };
         let Some(mut st) = self.terminal_copy_mode.take() else {
             return;
         };
@@ -1731,7 +1740,7 @@ impl App {
         let page = (rows as i32 - 1).max(1);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let word = crate::widgets::terminal::is_terminal_word_char;
-        match key.code {
+        match code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.terminal_copy_mode = Some(st);
                 self.close_terminal_copy_mode();

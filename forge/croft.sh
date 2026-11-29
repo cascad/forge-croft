@@ -46,9 +46,10 @@ for file in config.json keybindings.json; do
     fi
 done
 
-# The Windows WezTerm config uses this pane variable to forward Ctrl+Shift+P
-# and Ctrl+Shift+M as explicit CSI-u keys, so ConPTY preserves Shift.
+# The Windows WezTerm config forwards shifted Ctrl chords as CSI-u while
+# the pane runs Croft, so ConPTY preserves Shift.
 if [[ -t 1 && ${TERM_PROGRAM:-} == WezTerm ]]; then
+    export CROFT_CLIPBOARD=${CROFT_CLIPBOARD:-osc52}
     printf '\033]1337;SetUserVar=FORGE_CROFT=MQ==\a'
     trap 'printf "\033]1337;SetUserVar=FORGE_CROFT=\a"' EXIT
     "$binary" . "${open_file[@]}"

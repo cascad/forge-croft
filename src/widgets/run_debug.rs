@@ -941,6 +941,13 @@ impl RunDebugPanel {
 
     /// Paint one wrapped console row at (`x`, `y`), at most `width` columns,
     /// each run in `base` overlaid with its own colours.
+    fn put_console_divider(&self, buf: &mut Buffer, inner: Rect, y: u16) {
+        let color = crate::widgets::surface::tones(self.theme)
+            .map_or_else(|| self.theme.ui(DBG_CHEV), |tones| tones.rim());
+        let rule = "─".repeat(inner.width.saturating_sub(2) as usize);
+        buf.set_string(inner.x + 1, y, rule, Style::default().fg(color));
+    }
+
     fn put_console_row(
         &self,
         buf: &mut Buffer,
@@ -1036,7 +1043,8 @@ impl RunDebugPanel {
         let console_rows = self.console_rows(console_w as usize, console_avail.min(6) as usize);
         let console_h = console_rows.len() as u16;
         let rows_bottom = bottom.saturating_sub(input_h + console_h);
-        let rows_area_h = rows_bottom.saturating_sub(y) as usize;
+        let divider = !self.debug_rows.is_empty() && rows_bottom.saturating_sub(y) > 1;
+        let rows_area_h = rows_bottom.saturating_sub(y + u16::from(divider)) as usize;
         self.last_debug_row_y0 = y;
         self.last_debug_scroll = self.debug_scroll;
         self.replaced_debug_rows = None;
@@ -1339,6 +1347,9 @@ impl RunDebugPanel {
 
         // Console: program output + REPL echoes, above the label.
         let console_y0 = label_y.saturating_sub(console_h);
+        if divider {
+            self.put_console_divider(buf, inner, console_y0 - 1);
+        }
         for (i, (row, echo)) in console_rows.iter().enumerate() {
             let style = if *echo {
                 Style::default().fg(self.theme.ui(DBG_ACCENT))
@@ -1709,6 +1720,9 @@ impl Widget for &mut RunDebugPanel {
         // Retained console from the just-ended session: program output / errors
         // stay readable after the run instead of being wiped to the Run button.
         if show_ended_console && next_y + 1 < inner.y + inner.height {
+            if !self.breakpoints.is_empty() {
+                self.put_console_divider(buf, inner, next_y);
+            }
             next_y = next_y.saturating_add(1);
             buf.set_string(
                 inner.x + 1,

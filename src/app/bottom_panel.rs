@@ -1273,6 +1273,26 @@ impl App {
         self.focus_pane(Pane::Terminal);
     }
 
+    pub(super) fn handle_bottom_panel_tab_key(&mut self, key: KeyEvent) -> bool {
+        let previous = match (key.code, key.modifiers) {
+            (KeyCode::PageUp, KeyModifiers::ALT) => Some(true),
+            (KeyCode::PageDown, KeyModifiers::ALT) => Some(false),
+            _ if self.bottom_panel_tab != BottomPanelTab::Terminal => tab_cycle_direction(key),
+            _ => None,
+        };
+        let Some(previous) = previous else {
+            return false;
+        };
+        let tabs = BottomPanelTab::ALL;
+        let index = tabs
+            .iter()
+            .position(|&tab| tab == self.bottom_panel_tab)
+            .expect("the active tab is in the panel strip");
+        let offset = if previous { tabs.len() - 1 } else { 1 };
+        self.set_bottom_panel_tab(tabs[(index + offset) % tabs.len()]);
+        true
+    }
+
     /// The OUTPUT tab on the Messages channel (#1609): every status message
     /// croft has shown, in full, newest last.
     pub(super) fn show_status_messages(&mut self) {

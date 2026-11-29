@@ -1,5 +1,9 @@
 [
   { "key": "f8", "command": "run_build_task" },
   { "key": "ctrl+e", "command": "toggle_explorer_focus" },
-  { "key": "ctrl+у", "command": "toggle_explorer_focus" }
+  { "key": "ctrl+у", "command": "toggle_explorer_focus" },
+  { "key": "alt+f5", "command": "select_debug_config" },
+  { "key": "alt+[", "command": "navigate_back", "when": "editor" },
+  { "key": "alt+]", "command": "navigate_forward", "when": "editor" },
+  { "key": "alt+j", "command": "go_to_definition_or_references", "when": "editor" }
 ]

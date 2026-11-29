@@ -22,6 +22,13 @@ const MAX_WIDTH: u16 = 80;
 /// rows it hides.
 const MAX_HEIGHT: u16 = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HoverKeyboard {
+    Pointer,
+    Preview,
+    Focused,
+}
+
 pub struct HoverPopup {
     pub lines: Vec<String>,
     pub anchor: (u16, u16),
@@ -33,6 +40,7 @@ pub struct HoverPopup {
     pub compact: bool,
     /// Wrapped rows scrolled off the top (#1254).
     pub scroll: u16,
+    pub keyboard: HoverKeyboard,
     /// Where the popup last painted, so the mouse can tell it is over it.
     pub last_area: Rect,
     /// Whether the hover's last section is a language server's account of
@@ -55,11 +63,19 @@ impl HoverPopup {
             theme: crate::theme::Theme::default(),
             compact: false,
             scroll: 0,
+            keyboard: HoverKeyboard::Pointer,
             last_area: Rect::default(),
             symbol: false,
             lang: None,
             card: OnceCell::new(),
         }
+    }
+
+    pub fn at_caret(mut self, at_caret: bool) -> Self {
+        if at_caret {
+            self.keyboard = HoverKeyboard::Preview;
+        }
+        self
     }
 
     /// Mark the hover's last section (all of it, or what follows a
@@ -175,8 +191,23 @@ impl Widget for &HoverPopup {
             } else {
                 self.render_card(area, buf, t);
             }
-            return;
+        } else {
+            self.render_box(area, buf);
         }
+        if self.keyboard == HoverKeyboard::Focused && area.width > 2 && area.height > 0 {
+            buf.set_stringn(
+                area.x + 1,
+                area.y,
+                " Hover focused ",
+                usize::from(area.width - 2).min(15),
+                Style::default().add_modifier(ratatui::style::Modifier::BOLD),
+            );
+        }
+    }
+}
+
+impl HoverPopup {
+    fn render_box(&self, area: Rect, buf: &mut Buffer) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff))))
@@ -203,11 +234,7 @@ impl Widget for &HoverPopup {
             paint_border_note(buf, area, y, '↓', max - scroll, marker);
         }
     }
-}
-
-impl HoverPopup {
-    /// The hover as a `surfaces` theme draws it: a quiet card (a hover never
-    /// takes the keyboard, so its edge carries no accent lip) on the raised
+    /// The hover as a `surfaces` theme draws it: a quiet card on the raised
     /// tone, with a type ramp instead of one grey (see [`CardLine`]), and
     /// the section divider a rule in the rim across the whole card. One
     /// styled line per text line, so the wrapping `area_for` measures is

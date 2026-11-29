@@ -2,6 +2,7 @@
 //! stale popups on a click.
 
 use super::*;
+use crate::widgets::hover_popup::{HoverKeyboard, HoverPopup};
 use crate::widgets::source_control::KeyStop;
 
 impl App {
@@ -214,11 +215,9 @@ impl App {
 
     pub(super) fn on_mouse_moved(&mut self, col: u16, row: u16, in_editor: bool) {
         // Crossing onto the hover keeps it, so the wheel can reach it.
-        if self
-            .hover_popup
-            .as_ref()
-            .is_some_and(|p| rect_contains(p.last_area, col, row))
-        {
+        if self.hover_popup.as_ref().is_some_and(|p| {
+            p.keyboard == HoverKeyboard::Focused || rect_contains(p.last_area, col, row)
+        }) {
             self.hover.clear();
             return;
         }
@@ -392,6 +391,59 @@ impl App {
         }
     }
 
+    pub(super) fn show_vim_hover(&mut self) {
+        if let Some(popup) = self.hover_popup.as_mut()
+            && popup.keyboard == HoverKeyboard::Preview
+        {
+            popup.keyboard = HoverKeyboard::Focused;
+            return;
+        }
+        let diagnostics = self
+            .editor
+            .diagnostics_on_line(self.editor.cursor_row, self.workspace_root());
+        if let Some(text) = format_diagnostics(&diagnostics)
+            && let Some(anchor) = self.editor.cursor_screen_pos()
+        {
+            self.hover.clear();
+            self.hover_popup = Some(HoverPopup::new(text, anchor).at_caret(true));
+        } else {
+            self.show_hover_at_caret();
+        }
+    }
+
+    pub(super) fn handle_focused_hover_key(&mut self, key: KeyEvent) -> bool {
+        let Some(popup) = self
+            .hover_popup
+            .as_mut()
+            .filter(|p| p.keyboard == HoverKeyboard::Focused && self.focus == Pane::Editor)
+        else {
+            return false;
+        };
+        let key = self.vim.command_key(key);
+        let page = i32::from(popup.last_area.height.saturating_sub(2)).max(1);
+        let delta = match (key.code, key.modifiers) {
+            (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE) => {
+                self.hover_popup = None;
+                return true;
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                let text = popup.lines.join("\n");
+                let landing = self.copy_where_pasted(&text);
+                self.status = format!("Copied hover{}", landing.note());
+                return true;
+            }
+            (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) => -1,
+            (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE) => 1,
+            (KeyCode::PageUp, KeyModifiers::NONE) => -page,
+            (KeyCode::PageDown, KeyModifiers::NONE) => page,
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => -(page / 2).max(1),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL) => (page / 2).max(1),
+            _ => return false,
+        };
+        popup.scroll_by(delta);
+        true
+    }
+
     /// The buffer point Show Hover describes: the caret, or the word ending
     /// at it, as in VS Code, so a hover after typing a name or a word-right
     /// move shows that word.
@@ -426,10 +478,7 @@ impl App {
         if let Some(text) = self.debug_hover_value(line, c) {
             self.hover_request_id = None;
             self.hover_diagnostic = None;
-            self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-                text,
-                (col, row),
-            ));
+            self.hover_popup = Some(HoverPopup::new(text, (col, row)).at_caret(at_caret));
             return;
         }
         // Server diagnostics are already in the editor, so capture the
@@ -452,7 +501,7 @@ impl App {
             _ => {
                 self.hover_request_id = None;
                 self.hover_popup = compose_hover(self.hover_diagnostic.as_deref(), None)
-                    .map(|text| crate::widgets::hover_popup::HoverPopup::new(text, (col, row)));
+                    .map(|text| HoverPopup::new(text, (col, row)).at_caret(at_caret));
             }
         }
     }
@@ -518,17 +567,18 @@ impl App {
             // which a `surfaces` card lays out as path, signature and docs.
             let lang = self.editor.language();
             let symbol = result.text.is_some();
-            self.hover_popup =
-                compose_hover(self.hover_diagnostic.as_deref(), result.text.as_deref()).map(
-                    |text| {
-                        let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
-                        if symbol {
-                            popup.about_symbol(lang)
-                        } else {
-                            popup
-                        }
-                    },
-                );
+            self.hover_popup = compose_hover(
+                self.hover_diagnostic.as_deref(),
+                result.text.as_deref(),
+            )
+            .map(|text| {
+                let popup = HoverPopup::new(text, anchor).at_caret(self.hover_at_caret.is_some());
+                if symbol {
+                    popup.about_symbol(lang)
+                } else {
+                    popup
+                }
+            });
             if self.hover_popup.is_none() && self.hover_at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }

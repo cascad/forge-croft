@@ -22,7 +22,11 @@ impl App {
             });
             self.python_debug_setup = Some(rx);
         }
+        let keep_editor_focus = self.focus == Pane::Editor;
         self.show_debug_setup(String::from("Preparing Python debugger (debugpy)…"), false);
+        if keep_editor_focus {
+            self.focus_pane(Pane::Editor);
+        }
     }
 
     pub(in crate::app) fn drain_python_debug_setup(&mut self) -> bool {

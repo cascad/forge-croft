@@ -359,10 +359,7 @@ impl App {
                 let target = self.active_terminal + 1;
                 self.terminals.insert(target, term);
                 self.active_terminal = target;
-                if !self.show_terminal {
-                    self.show_terminal = true;
-                }
-                self.focus_pane(Pane::Terminal);
+                self.set_bottom_panel_tab(BottomPanelTab::Terminal);
                 self.run_debug.feedback = Some(format!(
                     "Running {}",
                     path.file_name()

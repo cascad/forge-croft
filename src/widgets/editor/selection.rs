@@ -3,10 +3,8 @@
 
 use super::*;
 
-/// Inclusive char-indexed range `(row, col)` anchor and head, where head
-/// follows the cursor as the user drags / shift-arrows.  `normalised()` returns
-/// the pair in row-major order so callers don't have to care which end came
-/// first.
+/// Char-indexed `(row, col)` boundaries, with the head on the moving end.
+/// `normalised()` returns a half-open range in row-major order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditorSelection {
     pub anchor: (usize, usize),
@@ -73,6 +71,34 @@ impl Editor {
         } else {
             self.start_selection_at_cursor();
         }
+    }
+
+    /// Vim's characterwise selection includes the graphemes at both ends.
+    pub(crate) fn select_through_cursor(&mut self, anchor: (usize, usize)) {
+        let char_pos = |(row, col): (usize, usize)| {
+            let row = row.min(self.lines.len() - 1);
+            let line = &self.lines[row];
+            let col = floor_grapheme_col(line, col.min(line.chars().count().saturating_sub(1)));
+            (row, col)
+        };
+        let anchor = char_pos(anchor);
+        let cursor = char_pos((self.cursor_row, self.cursor_col));
+        if self.cursor_col >= self.line_char_len(self.cursor_row) {
+            self.cursor_col = cursor.1;
+            self.ensure_cursor_col_visible();
+        }
+        let after = |(row, col): (usize, usize)| (row, next_grapheme_col(&self.lines[row], col));
+        self.selection = Some(if anchor <= cursor {
+            EditorSelection {
+                anchor,
+                head: after(cursor),
+            }
+        } else {
+            EditorSelection {
+                anchor: after(anchor),
+                head: cursor,
+            }
+        });
     }
 
     /// An editor `(row, char col)` as an LSP UTF-16 `(line, character)`.

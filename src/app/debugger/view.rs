@@ -3,6 +3,19 @@
 //! revealing the view, and how a launch failure shows.
 
 use super::*;
+use crate::widgets::run_debug::{DebugRow, DebugRowKind};
+
+fn branch_open(row: &DebugRow) -> Option<bool> {
+    match row.kind {
+        DebugRowKind::Variable {
+            expandable: true,
+            expanded,
+            ..
+        } => Some(expanded),
+        DebugRowKind::Scope { open, .. } => open,
+        _ => None,
+    }
+}
 
 /// Append variable rows to the debug tree, recursing into any expanded
 /// (`variablesReference` in `expanded`) container whose children are loaded.
@@ -15,7 +28,6 @@ pub(in crate::app) fn push_variable_rows(
     vars: &[crate::dap::session::Variable],
     indent: u8,
 ) {
-    use crate::widgets::run_debug::{DebugRow, DebugRowKind};
     for v in vars {
         let expandable = v.variables_ref > 0;
         let is_open = expandable && expanded.contains(&v.variables_ref);
@@ -84,7 +96,6 @@ impl App {
     /// breakpoint. Tab, Shift+Tab and Esc give the prompt the keys back, and
     /// typing, Backspace included, goes to the prompt.
     fn handle_debug_rows_key(&mut self, key: KeyEvent) {
-        use crate::widgets::run_debug::DebugRowKind;
         let Some(idx) = self.run_debug.row_cursor else {
             return;
         };
@@ -92,16 +103,15 @@ impl App {
             return;
         };
         let page = self.run_debug.row_page();
-        let open = match &row.kind {
-            DebugRowKind::Variable {
-                expandable: true,
-                expanded,
-                ..
-            } => Some(*expanded),
-            DebugRowKind::Scope { open, .. } => *open,
-            _ => None,
+        let open = branch_open(&row);
+        let vim_code =
+            (self.vim.enabled && key.modifiers.is_empty()).then(|| self.vim.command_key(key).code);
+        let code = match vim_code {
+            Some(KeyCode::Char('j')) => KeyCode::Down,
+            Some(KeyCode::Char('k')) => KeyCode::Up,
+            _ => key.code,
         };
-        match key.code {
+        match code {
             KeyCode::Up => self.run_debug.move_row_cursor(-1),
             KeyCode::Down => self.run_debug.move_row_cursor(1),
             KeyCode::PageUp => self.run_debug.move_row_cursor(-page),
@@ -111,6 +121,14 @@ impl App {
             }
             KeyCode::End => {
                 self.run_debug.enter_rows(true);
+            }
+            _ if vim_code == Some(KeyCode::Char('h')) => {
+                self.collapse_debug_branch(idx, &row);
+            }
+            _ if vim_code == Some(KeyCode::Char('l')) => {
+                if open == Some(false) {
+                    self.debug_panel_click(idx);
+                }
             }
             // Open a closed variable or scope; on an open one, step to its
             // first child, as a VS Code tree does.
@@ -172,6 +190,28 @@ impl App {
             _ => {}
         }
         self.run_debug.settle_row_cursor();
+    }
+
+    /// Like Explorer's `h`, close this branch or its nearest open ancestor.
+    /// Skip siblings while walking back through the flat list of visible rows.
+    fn collapse_debug_branch(&mut self, idx: usize, row: &DebugRow) {
+        let branch = if branch_open(row) == Some(true) {
+            Some(idx)
+        } else {
+            let mut depth = row.indent;
+            (0..idx).rev().find(|&i| {
+                let candidate = &self.run_debug.debug_rows[i];
+                if candidate.indent >= depth {
+                    return false;
+                }
+                depth = candidate.indent;
+                branch_open(candidate) == Some(true)
+            })
+        };
+        if let Some(branch) = branch {
+            self.run_debug.put_row_cursor(branch);
+            self.debug_panel_click(branch);
+        }
     }
 
     pub(in crate::app) fn refresh_run_debug(&mut self) {
@@ -281,7 +321,6 @@ impl App {
         &self,
     ) -> (bool, String, Vec<crate::widgets::run_debug::DebugRow>) {
         use crate::dap::session::SessionPhase;
-        use crate::widgets::run_debug::{DebugRow, DebugRowKind};
         let Some(session) = self.debug_sessions.focused() else {
             return (false, String::new(), Vec::new());
         };
@@ -415,7 +454,6 @@ impl App {
     /// Act on a click of debug-panel row `idx`: select a call-stack frame (load
     /// its scopes/variables) or toggle an expandable variable open/closed.
     pub(in crate::app) fn debug_panel_click(&mut self, idx: usize) {
-        use crate::widgets::run_debug::DebugRowKind;
         let Some(row) = self.run_debug.debug_rows.get(idx) else {
             return;
         };
@@ -578,10 +616,9 @@ impl App {
         }
     }
 
-    /// Open and focus the Run and Debug view so the call stack, variables,
-    /// console, and REPL are visible the instant a session starts (VS Code
-    /// reveals its debug view on launch the same way).
+    /// Reveal the debug controls and the wide console when a session starts.
     pub(in crate::app) fn reveal_debug_view(&mut self) {
+        let keep_editor_focus = self.focus == Pane::Editor;
         // A fresh session: drop the previous run's retained console + stop
         // tracking so the "exited without hitting a breakpoint" hint and the
         // console reflect only this run.
@@ -591,7 +628,24 @@ impl App {
         self.run_debug.session_ended = false;
         self.show_tree = true;
         self.set_sidebar_view(SidebarView::RunDebug);
-        self.focus_pane(Pane::Tree);
+
+        let channel = crate::output::CHANNEL_DEBUG_CONSOLE;
+        let name = self
+            .debug_sessions
+            .focused_name()
+            .unwrap_or("debug session");
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("Started {name}"),
+        );
+        self.output.sync();
+        self.output.select_by_name(channel);
+        self.bottom_panel_tab = BottomPanelTab::Output;
+        self.show_terminal = true;
+        if keep_editor_focus {
+            self.focus_pane(Pane::Editor);
+        }
     }
 
     /// Surface a debug-start failure on BOTH the styled Run/Debug panel

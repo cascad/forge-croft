@@ -100,13 +100,47 @@ pub enum Motion {
     RepeatFindRev,
 }
 
-/// The two text objects in scope, selected by `iw` / `aw`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextObject {
-    /// `iw` — the word under the cursor, no surrounding whitespace.
-    InnerWord,
-    /// `aw` — the word under the cursor plus trailing whitespace.
-    AWord,
+pub enum TextObjectKind {
+    Word,
+    BigWord,
+    Pair(char, char),
+    Quote(char),
+    Tag,
+    Sentence,
+    Paragraph,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextObjectScope {
+    Inner,
+    Around,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextObject {
+    pub kind: TextObjectKind,
+    pub scope: TextObjectScope,
+}
+
+impl TextObject {
+    fn from_key(key: char, scope: TextObjectScope) -> Option<Self> {
+        use TextObjectKind::*;
+        let kind = match key {
+            'w' => Word,
+            'W' => BigWord,
+            '(' | ')' | 'b' => Pair('(', ')'),
+            '[' | ']' => Pair('[', ']'),
+            '{' | '}' | 'B' => Pair('{', '}'),
+            '<' | '>' => Pair('<', '>'),
+            '"' | '\'' | '`' => Quote(key),
+            't' => Tag,
+            's' => Sentence,
+            'p' => Paragraph,
+            _ => return None,
+        };
+        Some(Self { kind, scope })
+    }
 }
 
 /// What an operator acts on.
@@ -115,6 +149,7 @@ pub enum Target {
     Motion(Motion),
     /// The doubled-operator linewise form (`dd`, `yy`, `cc`).
     Lines,
+    Characters,
     Object(TextObject),
 }
 
@@ -165,6 +200,10 @@ impl SearchDir {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VimAction {
     Move(Motion, usize),
+    ScrollHalfPage {
+        down: bool,
+    },
+    ShowHover,
     Operate {
         op: Op,
         target: Target,
@@ -180,6 +219,7 @@ pub enum VimAction {
         line: bool,
     },
     ExitVisual,
+    SelectObject(TextObject, usize),
     /// Apply an operator to the active visual selection, then leave Visual.
     VisualOperate(Op),
     /// Leave Insert mode; the app clamps the caret one cell left (vim style).
@@ -236,9 +276,10 @@ pub struct VimState {
     app_recording: bool,
     /// `@` pressed, awaiting the register letter (or a second `@`).
     pending_replay: bool,
-    /// After an operator, `i`/`a` was pressed and we await the object char.
-    /// `Some(true)` = inner (`i`), `Some(false)` = around (`a`).
-    pending_textobj: Option<bool>,
+    /// `i`/`a` after an operator or in Visual awaits a text-object key.
+    pending_textobj: Option<TextObjectScope>,
+    /// Distinguishes a selected one-character object from a bare `v`.
+    pub(crate) visual_object_selected: bool,
     /// `g` was pressed and we await a second `g` (for `gg`).
     pending_g: bool,
     /// Buffer for the `:` / `/` / `?` line currently being typed.
@@ -265,6 +306,7 @@ impl Default for VimState {
             app_recording: false,
             pending_replay: false,
             pending_textobj: None,
+            visual_object_selected: false,
             pending_g: false,
             cmdline: String::new(),
             search_dir: SearchDir::Forward,
@@ -293,6 +335,14 @@ impl VimState {
         self.visual_anchor = Some((row, col));
     }
 
+    pub(crate) fn set_visual_linewise(&mut self, linewise: bool) {
+        self.mode = if linewise {
+            VimMode::VisualLine
+        } else {
+            VimMode::Visual
+        };
+    }
+
     /// A count, operator, or other prefix awaits its next key (an Esc in
     /// Normal mode cancels it).
     pub fn has_pending(&self) -> bool {
@@ -303,6 +353,17 @@ impl VimState {
             || self.pending_replay
             || self.pending_textobj.is_some()
             || self.pending_g
+    }
+
+    /// A keyboard hover stays visible while Normal mode reads another `gl`.
+    pub(crate) fn continues_hover_chord(&self, key: KeyEvent) -> bool {
+        self.enabled
+            && self.mode == VimMode::Normal
+            && if self.pending_g && self.pending_op.is_none() {
+                plain_char(self.command_key(key)) == Some('l')
+            } else {
+                !self.has_pending() && plain_char(self.command_key(key)) == Some('g')
+            }
     }
 
     /// Short uppercase label for the status bar, or `None` while typing a
@@ -494,6 +555,15 @@ impl VimState {
     }
 
     fn on_key_normal_like(&mut self, key: KeyEvent) -> VimKeyResult {
+        if self.mode == VimMode::Normal
+            && key.modifiers == KeyModifiers::CONTROL
+            && let KeyCode::Char(c @ ('u' | 'U' | 'd' | 'D')) = self.command_key(key).code
+        {
+            self.clear_pending();
+            return VimKeyResult::Consumed(vec![VimAction::ScrollHalfPage {
+                down: matches!(c, 'd' | 'D'),
+            }]);
+        }
         // Find and replace take the actual character typed in the current layout.
         if let Some(pending) = self.pending_literal.take() {
             let Some(c) = plain_char(key) else {
@@ -508,20 +578,18 @@ impl VimState {
             };
         }
         let key = self.command_key(key);
-        // A pending text object (after operator + i/a) expects the object char.
-        if let Some(inner) = self.pending_textobj {
-            self.pending_textobj = None;
-            if let (KeyCode::Char('w'), Some(op)) = (key.code, self.pending_op.take()) {
-                let obj = if inner {
-                    TextObject::InnerWord
+        if let Some(scope) = self.pending_textobj.take()
+            && key.code != KeyCode::Esc
+        {
+            if let Some(obj) = plain_char(key).and_then(|c| TextObject::from_key(c, scope)) {
+                return VimKeyResult::Consumed(vec![if let Some(op) = self.pending_op.take() {
+                    VimAction::Operate {
+                        op,
+                        target: Target::Object(obj),
+                        count: self.operator_eff(),
+                    }
                 } else {
-                    TextObject::AWord
-                };
-                let count = self.operator_eff();
-                return VimKeyResult::Consumed(vec![VimAction::Operate {
-                    op,
-                    target: Target::Object(obj),
-                    count,
+                    VimAction::SelectObject(obj, self.take_count())
                 }]);
             }
             self.clear_pending();
@@ -576,7 +644,7 @@ impl VimState {
             return VimKeyResult::PassThrough;
         };
 
-        // Second `g` of a `gg`, honoured under a pending operator too.
+        // `gg` is a motion, while `gl` opens the hover only in Normal mode.
         if self.pending_g {
             self.pending_g = false;
             if c == 'g' {
@@ -585,6 +653,10 @@ impl VimState {
                     None => Motion::FileStart,
                 };
                 return self.resolve_motion(m);
+            }
+            if c == 'l' && self.mode == VimMode::Normal && self.pending_op.is_none() {
+                self.clear_pending();
+                return VimKeyResult::Consumed(vec![VimAction::ShowHover]);
             }
             self.clear_pending();
             return VimKeyResult::Consumed(vec![]);
@@ -610,15 +682,18 @@ impl VimState {
                     self.mode = VimMode::Insert;
                     return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::Change)]);
                 }
-                'v' => {
-                    self.exit_visual();
-                    return VimKeyResult::Consumed(vec![VimAction::ExitVisual]);
+                'v' | 'V' => {
+                    let line = c == 'V';
+                    if line == (self.mode == VimMode::VisualLine) {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![VimAction::ExitVisual]);
+                    }
+                    self.clear_pending();
+                    self.set_visual_linewise(line);
+                    return VimKeyResult::Consumed(vec![VimAction::EnterVisual { line }]);
                 }
-                'V' => {
-                    self.mode = VimMode::VisualLine;
-                    return VimKeyResult::Consumed(vec![]);
-                }
-                'i' | 'a' | 'I' | 'A' | 'o' | 'O' | 'p' | 'P' | 'u' | 'r' | ':' => {
+                'i' | 'a' => return self.arm_text_object(c),
+                'I' | 'A' | 'o' | 'O' | 'p' | 'P' | 'u' | 'r' | ':' => {
                     return VimKeyResult::Consumed(vec![]);
                 }
                 _ => {}
@@ -650,14 +725,7 @@ impl VimState {
             }]);
         }
         match c {
-            'i' => {
-                self.pending_textobj = Some(true);
-                VimKeyResult::Consumed(vec![])
-            }
-            'a' => {
-                self.pending_textobj = Some(false);
-                VimKeyResult::Consumed(vec![])
-            }
+            'i' | 'a' => self.arm_text_object(c),
             'g' => {
                 self.pending_g = true;
                 VimKeyResult::Consumed(vec![])
@@ -683,6 +751,15 @@ impl VimState {
                 VimKeyResult::Consumed(vec![])
             }
         }
+    }
+
+    fn arm_text_object(&mut self, key: char) -> VimKeyResult {
+        self.pending_textobj = Some(if key == 'i' {
+            TextObjectScope::Inner
+        } else {
+            TextObjectScope::Around
+        });
+        VimKeyResult::Consumed(vec![])
     }
 
     fn on_normal_char(&mut self, c: char) -> VimKeyResult {
@@ -774,6 +851,11 @@ impl VimState {
                 let count = self.take_count();
                 VimKeyResult::Consumed(vec![VimAction::DeleteChar(count)])
             }
+            's' => VimKeyResult::Consumed(vec![VimAction::Operate {
+                op: Op::Change,
+                target: Target::Characters,
+                count: self.take_count(),
+            }]),
             'r' => {
                 self.pending_literal = Some(PendingLiteral::Replace);
                 VimKeyResult::Consumed(vec![])
@@ -1211,7 +1293,10 @@ mod tests {
             last_actions(&mut v, "diw"),
             vec![VimAction::Operate {
                 op: Op::Delete,
-                target: Target::Object(TextObject::InnerWord),
+                target: Target::Object(TextObject {
+                    kind: TextObjectKind::Word,
+                    scope: TextObjectScope::Inner
+                }),
                 count: 1
             }]
         );
@@ -1220,7 +1305,10 @@ mod tests {
             last_actions(&mut v, "ciw"),
             vec![VimAction::Operate {
                 op: Op::Change,
-                target: Target::Object(TextObject::InnerWord),
+                target: Target::Object(TextObject {
+                    kind: TextObjectKind::Word,
+                    scope: TextObjectScope::Inner
+                }),
                 count: 1
             }]
         );
@@ -1229,7 +1317,10 @@ mod tests {
             last_actions(&mut v, "daw"),
             vec![VimAction::Operate {
                 op: Op::Delete,
-                target: Target::Object(TextObject::AWord),
+                target: Target::Object(TextObject {
+                    kind: TextObjectKind::Word,
+                    scope: TextObjectScope::Around
+                }),
                 count: 1
             }]
         );

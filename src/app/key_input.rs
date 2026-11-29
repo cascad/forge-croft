@@ -847,9 +847,20 @@ impl App {
             }
             return Ok(());
         }
-        self.hover_popup = None;
-        self.hover_diagnostic = None;
-        self.hover_request_id = None;
+        if self.handle_focused_hover_key(key) {
+            return Ok(());
+        }
+        let focusing_hover = self.focus == Pane::Editor
+            && self
+                .hover_popup
+                .as_ref()
+                .is_some_and(|p| p.keyboard == crate::widgets::hover_popup::HoverKeyboard::Preview)
+            && self.vim.continues_hover_chord(key);
+        if !focusing_hover {
+            self.hover_popup = None;
+            self.hover_diagnostic = None;
+            self.hover_request_id = None;
+        }
         // `Cmd+K` leader: if armed, this keystroke is the second half of a
         // `Cmd+K`-prefixed chord, as in VS Code. A key that only goes down,
         // a modifier on its way to `Shift+X` (the kitty protocol reports
@@ -1606,6 +1617,13 @@ impl App {
                 return Ok(());
             }
             _ => {}
+        }
+
+        if self.focus == Pane::Terminal
+            && self.bottom_panel_tab != BottomPanelTab::Terminal
+            && self.handle_bottom_panel_tab_key(key)
+        {
+            return Ok(());
         }
 
         match self.focus {
@@ -3017,6 +3035,16 @@ pub(super) fn quoted_titles(cmds: &[crate::widgets::command_palette::Command]) -
     match quoted.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => quoted.concat(),
+    }
+}
+
+/// The direction of an unmodified Tab or Shift+Tab used to cycle tabs.
+pub(super) fn tab_cycle_direction(key: KeyEvent) -> Option<bool> {
+    match (key.code, key.modifiers) {
+        (KeyCode::Tab, KeyModifiers::NONE) => Some(false),
+        (KeyCode::BackTab, KeyModifiers::NONE | KeyModifiers::SHIFT)
+        | (KeyCode::Tab, KeyModifiers::SHIFT) => Some(true),
+        _ => None,
     }
 }
 

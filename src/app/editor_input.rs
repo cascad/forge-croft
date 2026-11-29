@@ -309,13 +309,7 @@ impl App {
             return;
         }
         // Forge's Normal-mode buffer navigation, including read-only tabs.
-        let previous_tab = match (key.code, key.modifiers) {
-            (KeyCode::Tab, KeyModifiers::NONE) => Some(false),
-            (KeyCode::BackTab, KeyModifiers::NONE | KeyModifiers::SHIFT)
-            | (KeyCode::Tab, KeyModifiers::SHIFT) => Some(true),
-            _ => None,
-        };
-        if let Some(previous) = previous_tab
+        if let Some(previous) = tab_cycle_direction(key)
             && self.vim.enabled
             && self.vim.mode() == crate::vim::VimMode::Normal
             && self.completion_popup.is_none()
@@ -517,7 +511,12 @@ impl App {
             self.start_change_all_occurrences();
             return;
         }
-        if is_select_next_occurrence_key(key) {
+        if is_select_next_occurrence_key(key)
+            && !(self.vim.enabled
+                && self.vim.mode() == crate::vim::VimMode::Normal
+                && !self.editor.has_non_text_view()
+                && key.modifiers == KeyModifiers::CONTROL)
+        {
             self.start_select_next_occurrence();
             return;
         }
@@ -1325,12 +1324,20 @@ impl App {
         }
         match action {
             VimAction::Move(motion, count) => {
+                self.vim.visual_object_selected = false;
                 self.vim_apply_motion(motion, count);
                 self.vim_sync_visual_selection();
             }
+            VimAction::ScrollHalfPage { down } => self.editor.scroll_half_page(down),
+            VimAction::ShowHover => self.show_vim_hover(),
             VimAction::Operate { op, target, count } => match target {
                 Target::Lines => self.vim_operate_lines(op, self.editor.cursor_row, count),
-                Target::Object(obj) => self.vim_operate_textobject(op, obj),
+                Target::Characters => {
+                    let span = self.editor.vim_character_span(count);
+                    self.editor.selection = Some(span);
+                    self.vim_apply_operator_to_selection(op, span.anchor);
+                }
+                Target::Object(obj) => self.vim_operate_textobject(op, obj, count),
                 Target::Motion(m) => self.vim_operate_motion(op, m, count),
             },
             VimAction::DeleteChar(count) => self.vim_delete_chars(count),
@@ -1372,10 +1379,13 @@ impl App {
             }
             VimAction::EnterVisual { line } => {
                 self.editor.break_undo_coalescing();
+                self.vim.visual_object_selected = false;
                 self.vim_visual_line = line;
-                self.vim
-                    .set_visual_anchor(self.editor.cursor_row, self.editor.cursor_col);
-                self.editor.start_selection_at_cursor();
+                if self.vim.visual_anchor().is_none() {
+                    self.vim
+                        .set_visual_anchor(self.editor.cursor_row, self.editor.cursor_col);
+                }
+                self.vim_sync_visual_selection();
                 self.status = String::from(if line {
                     "-- VISUAL LINE --"
                 } else {
@@ -1387,6 +1397,7 @@ impl App {
                 self.vim_visual_line = false;
                 self.status.clear();
             }
+            VimAction::SelectObject(object, count) => self.vim_select_text_object(object, count),
             VimAction::VisualOperate(op) => self.vim_visual_operate(op),
             VimAction::ExitInsert => {
                 if self.editor.cursor_col > 0 {
@@ -1753,25 +1764,69 @@ impl App {
         &mut self,
         op: crate::vim::Op,
         obj: crate::vim::TextObject,
+        count: usize,
     ) {
-        use crate::vim::TextObject;
-        let row = self.editor.cursor_row;
-        let Some((start, mut end)) = self.editor.word_at(row, self.editor.cursor_col) else {
+        use crate::vim::{Op, TextObjectKind, TextObjectScope};
+        let Some(mut span) = self.editor.vim_text_object(obj, count, None) else {
             return;
         };
-        if obj == TextObject::AWord
-            && let Some(line) = self.editor.lines.get(row)
+        if obj.kind == TextObjectKind::Paragraph {
+            self.vim_operate_lines(op, span.anchor.0, span.head.0 + 1 - span.anchor.0);
+            return;
+        }
+        if matches!(obj.kind, TextObjectKind::Pair(..))
+            && obj.scope == TextObjectScope::Inner
+            && span.head.0 > span.anchor.0
+            && span.head.1 == 0
         {
-            let chars: Vec<char> = line.chars().collect();
-            while end < chars.len() && chars[end].is_whitespace() {
-                end += 1;
+            if op == Op::Change && span.anchor.1 == 0 {
+                self.vim_operate_lines(op, span.anchor.0, span.head.0 - span.anchor.0);
+                return;
+            }
+            if span.anchor.1 != 0 {
+                span.head = self.editor.vim_visual_end(span.anchor, span.head);
             }
         }
-        self.editor.selection = Some(crate::widgets::editor::EditorSelection {
-            anchor: (row, start),
-            head: (row, end),
+        self.editor.selection = Some(span);
+        self.vim_apply_operator_to_selection(op, span.anchor);
+    }
+
+    fn vim_select_text_object(&mut self, object: crate::vim::TextObject, count: usize) {
+        let linewise = object.kind == crate::vim::TextObjectKind::Paragraph;
+        let previous = self.editor.selection.filter(|span| {
+            (linewise || !self.vim_visual_line)
+                && (self.vim.visual_object_selected
+                    || span.normalised() != self.editor.vim_character_span(1).normalised())
         });
-        self.vim_apply_operator_to_selection(op, (row, start));
+        let Some(mut span) = self.editor.vim_text_object(object, count, previous) else {
+            return;
+        };
+        span.anchor = self.clamp_to_symbol_clip(span.anchor);
+        span.head = self.clamp_to_symbol_clip(span.head);
+        self.vim.visual_object_selected = true;
+        self.vim_visual_line = linewise;
+        self.vim.set_visual_linewise(linewise);
+        self.status = if linewise {
+            "-- VISUAL LINE --"
+        } else {
+            "-- VISUAL --"
+        }
+        .into();
+        let end = self.editor.vim_visual_end(span.anchor, span.head);
+        let reverse = self
+            .editor
+            .selection
+            .is_some_and(|sel| sel.head < sel.anchor);
+        let (anchor, head) = if reverse {
+            std::mem::swap(&mut span.anchor, &mut span.head);
+            (end, span.head)
+        } else {
+            (span.anchor, end)
+        };
+        self.vim.set_visual_anchor(anchor.0, anchor.1);
+        (self.editor.cursor_row, self.editor.cursor_col) = head;
+        self.editor.selection = Some(span);
+        self.editor.ensure_cursor_col_visible();
     }
 
     /// Delete / yank / change whatever the editor selection currently spans,
@@ -1792,7 +1847,9 @@ impl App {
             });
         }
         let text = self.editor.selection_text();
-        self.copy_where_pasted(&text);
+        if !text.is_empty() {
+            self.copy_where_pasted(&text);
+        }
         match op {
             Op::Yank => {
                 self.editor.clear_selection();
@@ -1803,7 +1860,9 @@ impl App {
                 self.editor.delete_selection();
             }
             Op::Change => {
-                self.editor.delete_selection();
+                if !self.editor.delete_selection() {
+                    (self.editor.cursor_row, self.editor.cursor_col) = start;
+                }
                 self.vim.enter_insert_mode();
                 self.status = String::from("-- INSERT --");
             }
@@ -1926,20 +1985,12 @@ impl App {
         let Some(sel) = self.editor.selection else {
             return;
         };
+        let ((sr, sc), (er, _)) = sel.normalised();
         if self.vim_visual_line {
-            let ((sr, _), (er, _)) = sel.normalised();
             self.vim_operate_lines(op, sr, er + 1 - sr);
             self.vim_visual_line = false;
             return;
         }
-        // Charwise visual is inclusive of the cell under the cursor, so extend
-        // the high end one char before operating.
-        let ((sr, sc), (er, ec)) = sel.normalised();
-        let len = self.vim_line_len(er);
-        self.editor.selection = Some(crate::widgets::editor::EditorSelection {
-            anchor: (sr, sc),
-            head: (er, (ec + 1).min(len)),
-        });
         self.vim_apply_operator_to_selection(op, (sr, sc));
         self.vim_visual_line = false;
         if !matches!(op, Op::Change) {
@@ -2045,10 +2096,18 @@ impl App {
             return;
         }
         if let Some(anchor) = self.vim.visual_anchor() {
-            self.editor.selection = Some(crate::widgets::editor::EditorSelection {
-                anchor,
-                head: (self.editor.cursor_row, self.editor.cursor_col),
-            });
+            if self.vim_visual_line {
+                let row = self.editor.cursor_row;
+                let (anchor, head) = if anchor.0 <= row {
+                    ((anchor.0, 0), (row, self.vim_line_len(row)))
+                } else {
+                    ((anchor.0, self.vim_line_len(anchor.0)), (row, 0))
+                };
+                self.editor.selection =
+                    Some(crate::widgets::editor::EditorSelection { anchor, head });
+            } else {
+                self.editor.select_through_cursor(anchor);
+            }
         }
     }
 }
@@ -2094,11 +2153,9 @@ impl App {
     /// box's clipboard instead put the text somewhere nothing could reach, and
     /// an SSH session usually has no clipboard tool to write to at all.
     ///
-    /// Everywhere else it is this machine's clipboard, with the OSC 52
-    /// fallback [`Self::copy_where_pasted`] keeps for a host terminal that
-    /// honours it. That fallback is reported HONESTLY: whether the sequence is
-    /// acted on is the host terminal's choice, not something croft can see, so
-    /// claiming a copy landed would be a claim croft cannot make.
+    /// Otherwise, [`Self::copy_where_pasted`] can write to this machine's
+    /// clipboard or send OSC 52. The host terminal decides whether to apply
+    /// the sequence, so the status only says it was sent.
     pub(super) fn deliver_copied_text(&mut self, text: &str) {
         let n = text.chars().count();
         self.status = self.copy_where_pasted(text).status(&format!("{n} chars"));
@@ -2111,7 +2168,10 @@ impl App {
     /// and the rest (#2070), all writing the remote box's clipboard on a
     /// relay session, where pasting at home found the old text.
     ///
-    /// Off a relay session, the order of attempts:
+    /// Off a relay session, `CROFT_CLIPBOARD=osc52` sends clipboard writes
+    /// directly to the terminal. This avoids waiting on guest OS clipboard
+    /// helpers when the terminal owns the clipboard, as in WSL with WezTerm.
+    /// Other sessions use the order below:
     ///   1. **This machine's clipboard** — `clipboard::write_string` posts
     ///      directly to `NSPasteboard.generalPasteboard` on macOS (with
     ///      `pbcopy` as a fall-back inside the same helper), the only path
@@ -2140,7 +2200,7 @@ impl App {
                 started_at: std::time::Instant::now(),
             });
             CopyLanding::Local
-        } else if crate::clipboard::write_string(text) {
+        } else if !self.clipboard_via_terminal && crate::clipboard::write_string(text) {
             CopyLanding::Clipboard
         } else {
             crate::clipboard::send_osc52(text);
@@ -2220,7 +2280,7 @@ impl App {
     /// no Cmd+V in it, and a status line quoting a key the user never pressed
     /// reads as a bug report about the wrong thing.
     pub(super) fn paste_clipboard_into_terminal(&mut self) {
-        let text = crate::clipboard::read_string();
+        let text = self.native_clipboard_text();
         if text.is_none() && self.drop_relay_active() {
             self.request_remote_clipboard();
             return;
@@ -2363,16 +2423,22 @@ impl App {
     /// on a Linux host with no clipboard tool, where copies go out only by
     /// OSC 52.
     ///
-    /// On a relay session croft's last copy comes FIRST. Every copy there
-    /// goes home to the clipboard of the machine the user types at and
-    /// leaves this box's alone (#2070), so this box's clipboard holds
-    /// nothing copied in croft: reading it first made a Cut then Paste, or
-    /// vim's `d` then `p`, put back whatever was on it before.
+    /// When the terminal owns the clipboard, use croft's last copy and let
+    /// the terminal deliver external text as a paste event. On a relay
+    /// session croft's last copy also comes first (#2070).
     pub(super) fn clipboard_text(&self) -> Option<String> {
         if self.is_relay_session {
-            return crate::clipboard::last_copy().or_else(self.clipboard_reader);
+            return crate::clipboard::last_copy().or_else(|| self.native_clipboard_text());
         }
-        (self.clipboard_reader)().or_else(crate::clipboard::last_copy)
+        self.native_clipboard_text()
+            .or_else(crate::clipboard::last_copy)
+    }
+
+    fn native_clipboard_text(&self) -> Option<String> {
+        if self.clipboard_via_terminal {
+            return None;
+        }
+        (self.clipboard_reader)()
     }
 
     /// A terminal paste. While a macro records, a paste into the editor is a
@@ -2871,7 +2937,13 @@ impl App {
     pub(super) fn editor_caret_is_block(&self) -> bool {
         self.focus == Pane::Editor
             && (self.overwrite_mode
-                || (self.vim.enabled && self.vim.mode() == crate::vim::VimMode::Normal))
+                || (self.vim.enabled
+                    && matches!(
+                        self.vim.mode(),
+                        crate::vim::VimMode::Normal
+                            | crate::vim::VimMode::Visual
+                            | crate::vim::VimMode::VisualLine
+                    )))
             && self.context_menu.is_none()
             && !self.popup_open()
     }

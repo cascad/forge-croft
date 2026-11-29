@@ -1520,6 +1520,7 @@ impl App {
                     self.paint_panel_view_top(frame, content);
                 }
                 BottomPanelTab::Output => {
+                    self.output.sync();
                     // Same hidden-terminal reset as PROBLEMS: the OUTPUT view
                     // covers the panes, so their hit rects must not linger.
                     self.terminal_add_buttons.clear();
@@ -2496,7 +2497,12 @@ impl App {
             self.context_menu.is_none() && !self.popup_open() && self.cursor_visible_phase();
 
         // The host draws the editor caret, using the shape from sync_caret_style.
-        if self.focus == Pane::Editor && pane_caret {
+        if self.focus == Pane::Editor
+            && pane_caret
+            && !self.hover_popup.as_ref().is_some_and(|popup| {
+                popup.keyboard == crate::widgets::hover_popup::HoverKeyboard::Focused
+            })
+        {
             let pos = if self.editor.diff.is_some() {
                 self.editor.diff_caret_screen_pos()
             } else {

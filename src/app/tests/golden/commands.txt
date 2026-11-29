@@ -488,6 +488,7 @@
 485 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 486 | ToggleExplorerFocus | toggle_explorer_focus | View: Toggle Focus Between Explorer and Editor |  |  |  |
 487 | DebugCheckSetup | debug_check_setup | Debug: Check Setup |  |  |  |
+488 | GoToDefinitionOrReferences | go_to_definition_or_references | Go to Definition or References |  |  |  |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

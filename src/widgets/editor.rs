@@ -43,6 +43,7 @@ mod transforms;
 mod typing;
 mod undo;
 mod viewers;
+mod vim_objects;
 mod wrap;
 use brackets::*;
 use comments::*;

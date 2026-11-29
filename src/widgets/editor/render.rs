@@ -2589,12 +2589,16 @@ pub(super) fn paint_diagnostic_underline(
     theme: crate::theme::Theme,
 ) {
     use crate::lsp::manager::DiagnosticSeverity;
-    let color = match severity {
-        DiagnosticSeverity::Error => theme.ui(Color::Rgb(0xf1, 0x4c, 0x4c)),
-        DiagnosticSeverity::Warning => theme.ui(Color::Rgb(0xcc, 0xa7, 0x00)),
-        DiagnosticSeverity::Information => theme.ui(Color::Rgb(0x3b, 0x9e, 0xff)),
-        DiagnosticSeverity::Hint => theme.ui(Color::Rgb(0x80, 0x80, 0x80)),
+    let (r, g, b) = match severity {
+        DiagnosticSeverity::Error => (0xf1, 0x4c, 0x4c),
+        DiagnosticSeverity::Warning => (0xcc, 0xa7, 0x00),
+        DiagnosticSeverity::Information => (0x3b, 0x9e, 0xff),
+        DiagnosticSeverity::Hint => (0x80, 0x80, 0x80),
     };
+    let color = theme.ui(Color::Rgb(r, g, b));
+    // Keep errors visible even through terminals that drop underline styles.
+    let error_bg =
+        (severity == DiagnosticSeverity::Error).then(|| theme.blend_over_bg((r, g, b), 0.26));
     let s = start_char.min(text_width as usize);
     let e = end_char.min(text_width as usize);
     if e <= s {
@@ -2603,11 +2607,14 @@ pub(super) fn paint_diagnostic_underline(
     for col in s..e {
         let x = text_x + col as u16;
         let cell = &mut buf[(x, y)];
-        cell.set_style(
-            cell.style()
-                .add_modifier(Modifier::UNDERLINED)
-                .underline_color(color),
-        );
+        let mut style = cell
+            .style()
+            .add_modifier(Modifier::UNDERLINED)
+            .underline_color(color);
+        if let Some(bg) = error_bg {
+            style = style.bg(bg);
+        }
+        cell.set_style(style);
     }
 }
 

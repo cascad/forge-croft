@@ -2130,6 +2130,9 @@ pub struct App {
     /// Clipboard read entrypoint. Production uses the host clipboard; tests
     /// can swap in a deterministic reader for Cmd+V routing assertions.
     clipboard_reader: fn() -> Option<String>,
+    /// The launcher owns clipboard integration through the terminal. Writes
+    /// use OSC 52 and external pastes arrive as terminal paste events.
+    clipboard_via_terminal: bool,
     /// Whether this croft is a relay session: a `croft remote` child whose
     /// LOCAL launcher runs the drop pump, so the clipboard the user pastes
     /// from lives on the other machine (#538).
@@ -2846,6 +2849,8 @@ pub struct App {
     /// above text, so they hold back wherever the card is (#1958).
     update_card_rect: Option<Rect>,
     definition_request_id: Option<u64>,
+    /// Request id, origin and edit sequence for the definition-or-references jump.
+    symbol_navigation_request: Option<(u64, NavLoc, u64)>,
     /// In-flight Peek Definition request (#115): same LSP request as the
     /// jump, different consumer — the response opens the peek popup at the
     /// caret instead of moving it.
@@ -4543,6 +4548,8 @@ impl App {
             chrome_seen: std::collections::HashSet::new(),
             minimap_drag: false,
             clipboard_reader: read_system_clipboard,
+            clipboard_via_terminal: !cfg!(test)
+                && std::env::var("CROFT_CLIPBOARD").as_deref() == Ok("osc52"),
             is_relay_session: !cfg!(test) && std::env::var_os("CROFT_RELAY_KEY").is_some(),
             remote_launch: None,
             pending_remote_launch_host: None,
@@ -5078,6 +5085,7 @@ impl App {
             ui_tooltip_area: None,
             update_card_rect: None,
             definition_request_id: None,
+            symbol_navigation_request: None,
             peek_definition_request_id: None,
             peek_popup: None,
             peek_target: None,

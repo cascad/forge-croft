@@ -39,54 +39,52 @@ impl App {
     }
 
     pub fn drain_lsp_definition(&mut self) -> bool {
-        let mut target = None;
+        let Some(lsp) = self.lsp.as_ref() else {
+            return false;
+        };
         let mut peek = None;
-        let mut empty_reply = false;
-        {
-            let Some(lsp) = self.lsp.as_ref() else {
-                return false;
-            };
-            let mut peek_replied = false;
-            let mut replied = false;
-            while let Some(result) = lsp.drain_definition() {
-                if Some(result.request_id) == self.peek_definition_request_id {
-                    peek_replied = true;
-                    peek = result.target;
-                    continue;
-                }
-                if Some(result.request_id) != self.definition_request_id {
-                    continue;
-                }
-                replied = true;
-                target = result.target;
+        let mut jump = None;
+        while let Some(result) = lsp.drain_definition() {
+            if Some(result.request_id) == self.peek_definition_request_id {
+                peek = Some(result.target);
+            } else if Some(result.request_id) == self.definition_request_id {
+                jump = Some(result);
             }
-            if peek_replied && peek.is_none() {
-                // The reply arrived empty: without this the "Peeking
-                // definition" status hung forever with no popup.
-                self.peek_definition_request_id = None;
+        }
+        let mut changed = false;
+        if let Some(target) = peek {
+            self.peek_definition_request_id = None;
+            if let Some((path, line, col)) = target {
+                self.open_peek_popup(path, line, col);
+            } else {
                 self.status = String::from("No definition found");
             }
-            if replied {
-                self.definition_request_id = None;
-                // An empty F12 reply said nothing (#1302): a slow server, a
-                // missing one and "nothing here" all looked alike.
-                if target.is_none() {
-                    self.status = String::from("No definition found");
-                    empty_reply = true;
-                }
+            changed = true;
+        }
+        let Some(jump) = jump else {
+            return changed;
+        };
+        self.definition_request_id = None;
+        let symbol_jump = self.take_symbol_navigation_reply(jump.request_id);
+        if symbol_jump == Some(false) {
+            return changed;
+        }
+        if symbol_jump == Some(true)
+            && jump
+                .target
+                .as_ref()
+                .is_none_or(|target| self.is_symbol_at_caret(target))
+        {
+            self.request_references_at_cursor();
+            if let Some(id) = self.references_request_id {
+                self.track_symbol_navigation(id);
             }
-        }
-        let mut changed = empty_reply;
-        if let Some((path, line, col)) = peek {
-            self.peek_definition_request_id = None;
-            self.open_peek_popup(path, line, col);
-            changed = true;
-        }
-        if let Some((path, line, col)) = target {
+        } else if let Some((path, line, col)) = jump.target {
             self.go_to_definition(path, line, col);
-            changed = true;
+        } else {
+            self.status = String::from("No definition found");
         }
-        changed
+        true
     }
 
     pub fn drain_lsp_declaration(&mut self) -> bool {
@@ -191,29 +189,34 @@ impl App {
     }
 
     pub fn drain_lsp_references(&mut self) -> bool {
-        let mut targets: Vec<(PathBuf, u32, u32)> = Vec::new();
-        let mut unsupported = false;
-        let mut responded = false;
-        {
-            let Some(lsp) = self.lsp.as_ref() else {
-                return false;
-            };
-            while let Some(result) = lsp.drain_references() {
-                if Some(result.request_id) != self.references_request_id {
-                    continue;
-                }
-                targets = result.targets;
-                unsupported = result.unsupported;
-                responded = true;
-            }
-        }
-        if !responded {
+        let Some(lsp) = self.lsp.as_ref() else {
+            return false;
+        };
+        let Some(reply) = take_reply(
+            &mut self.references_request_id,
+            || lsp.drain_references(),
+            |r| r.request_id,
+        ) else {
+            return false;
+        };
+        let mut targets = reply.targets;
+        let peek = std::mem::take(&mut self.references_want_peek);
+        let symbol_jump = self.take_symbol_navigation_reply(reply.request_id);
+        if symbol_jump == Some(false) {
             return false;
         }
-        let peek = std::mem::take(&mut self.references_want_peek);
-        if unsupported {
+        if reply.unsupported {
             self.status =
                 String::from("Go to References: not supported by this file's language server");
+            return true;
+        }
+        if symbol_jump == Some(true) {
+            targets.retain(|target| !self.is_symbol_at_caret(target));
+            if targets.is_empty() {
+                self.status = String::from("No references found");
+            } else {
+                self.open_location_picker(targets, "references");
+            }
             return true;
         }
         if peek && !targets.is_empty() {
@@ -341,6 +344,53 @@ impl App {
         if let Some(id) = self.request_at_cursor(crate::lsp::LspManager::request_definition) {
             self.definition_request_id = Some(id);
         }
+    }
+
+    pub(in crate::app) fn request_definition_or_references(&mut self) {
+        if let Some((id, _, _)) = self.symbol_navigation_request.take()
+            && self.references_request_id == Some(id)
+        {
+            self.references_request_id = None;
+        }
+        if let Some(id) = self.request_at_cursor(crate::lsp::LspManager::request_definition) {
+            self.definition_request_id = Some(id);
+            self.track_symbol_navigation(id);
+        } else {
+            self.status = String::from("Symbol navigation needs a file and a language server");
+        }
+    }
+
+    fn track_symbol_navigation(&mut self, id: u64) {
+        self.symbol_navigation_request = self
+            .current_nav_loc()
+            .map(|loc| (id, loc, self.editor.edit_seq));
+    }
+
+    fn take_symbol_navigation_reply(&mut self, id: u64) -> Option<bool> {
+        let (_, origin, edit_seq) = self
+            .symbol_navigation_request
+            .take_if(|(pending, _, _)| *pending == id)?;
+        Some(
+            self.focus == Pane::Editor
+                && !self.popup_open()
+                && self.context_menu.is_none()
+                && self.editor.edit_seq == edit_seq
+                && self.current_nav_loc().as_ref() == Some(&origin),
+        )
+    }
+
+    fn is_symbol_at_caret(&self, (path, line, col): &(PathBuf, u32, u32)) -> bool {
+        let (row, caret) = (self.editor.cursor_row, self.editor.cursor_col);
+        if self.editor.path.as_ref() != Some(path) || row != *line as usize {
+            return false;
+        }
+        let (start, end) = self
+            .editor
+            .word_at(row, caret)
+            .unwrap_or((caret, caret + 1));
+        let start = self.editor.pos_to_utf16(row, start).1;
+        let end = self.editor.pos_to_utf16(row, end).1;
+        *col == start || (start..end).contains(col)
     }
 
     /// Send `request` for the symbol at the editor caret, as the UTF-16

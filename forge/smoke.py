@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections.abc import Callable
 import json
 import os
@@ -92,6 +93,28 @@ def has_style(demo: Demo, row: str, text: str, style: int) -> bool | None:
     return None if styles is None else style in styles
 
 
+def text_backgrounds(demo: Demo, text: str) -> tuple[str, ...]:
+    for line in demo.capture_text(styles=True).splitlines():
+        start = SGR.sub("", line).find(text)
+        if start < 0:
+            continue
+        chars, *runs = SGR.split(line)
+        background = ""
+        cells = [background] * len(chars)
+        for params, chars in zip(runs[::2], runs[1::2]):
+            if params.startswith(("48;", "48:")):
+                background = params
+            elif not params.startswith(("38;", "38:", "58;", "58:")):
+                for code in params.split(";"):
+                    if code in {"", "0", "49"}:
+                        background = ""
+                    elif re.fullmatch(r"4[0-7]|10[0-7]", code):
+                        background = code
+            cells.extend([background] * len(chars))
+        return tuple(cells[start:start + len(text)])
+    return ()
+
+
 def check_welcome(demo: Demo) -> None:
     on_screen(demo, "Go to File")
     demo.key("C-p")
@@ -125,6 +148,8 @@ def check_explorer_and_vim(demo: Demo) -> None:
     on_screen(demo, "alpha beta")
     wait_for(lambda: has_style(demo, "Untitled-1", "notes.txt", 3) is False,
              "preview tab title should be upright")
+    demo.key("C-e")
+    demo.send_text(f"\x1b[{ord('у')};5u")
     demo.send_text("вц")
     on_screen(demo, "alpha beta", visible=False)
 
@@ -155,11 +180,82 @@ def check_explorer_and_vim(demo: Demo) -> None:
              "saved file should contain the edited text and literal Cyrillic")
 
 
+def check_visual_selection(demo: Demo) -> None:
+    def cursor() -> tuple[int, int]:
+        x, y = demo._tmux("display-message", "-p", "-t", "demo", "#{cursor_x} #{cursor_y}").split()
+        return int(x), int(y)
+
+    demo.send_text("gg0")
+    on_screen(demo, "Ln 1, Col 1")
+    x, y = cursor()
+    normal = text_backgrounds(demo, "beta")
+    log = demo.home / "tty.log"
+    offset = log.stat().st_size
+    demo.send_text("v")
+
+    def first_char_selected() -> bool:
+        colors = text_backgrounds(demo, "beta")
+        return bool(colors) and colors[0] not in {normal[0], colors[1]}
+
+    wait_for(first_char_selected, "v should highlight the character under the cursor")
+    selection_color, _, _, unselected_color = text_backgrounds(demo, "beta")
+    demo.send_text("ll")
+    wait_for(lambda: text_backgrounds(demo, "beta") == (selection_color,) * 3 + (unselected_color,),
+             "Visual motion should highlight through the cursor")
+    demo.send_text("$")
+    wait_for(lambda: text_backgrounds(demo, "beta") == (selection_color,) * 4
+             and cursor() == (x + 3, y), "Visual $ should put the cursor on the last character")
+    if STEADY_BAR in log.read_bytes()[offset:]:
+        raise RuntimeError("Visual should keep the block cursor")
+    demo.key("Escape")
+    demo.send_text("v0")
+    wait_for(lambda: text_backgrounds(demo, "beta") == (selection_color,) * 4
+             and cursor() == (x, y), "backwards Visual selection should include both ends")
+    demo.send_text("d")
+    on_screen(demo, "beta", visible=False)
+    on_screen(demo, "А дш з")
+    demo.send_text("u")
+    on_screen(demo, "beta")
+
+
 def check_tabs_terminal_and_task(demo: Demo) -> None:
     demo.key("C-t")
     on_screen(demo, "TERMINAL", visible=False)
     demo.key("C-t")
     on_screen(demo, "TERMINAL")
+    for keys, expected in (
+        ("\x1b[6;3~", ("PORTS", "CAPTURES", "PROBLEMS", "OUTPUT", "TERMINAL")),
+        ("\x1b[5;3~", ("OUTPUT", "PROBLEMS", "CAPTURES", "PORTS", "TERMINAL")),
+    ):
+        for tab in expected:
+            demo.send_text(keys)
+            wait_for(lambda: has_style(demo, "PROBLEMS", tab, 4) is True,
+                     f"Alt+PageUp/Down should activate {tab} in the bottom panel")
+    demo.send_text("\x1b[5;3~")
+    wait_for(lambda: has_style(demo, "PROBLEMS", "OUTPUT", 4) is True,
+             "Alt+PageUp should leave the shell for Output")
+    demo.key("BTab")
+    wait_for(lambda: has_style(demo, "PROBLEMS", "PROBLEMS", 4) is True,
+             "Shift+Tab can cycle from Output to Problems")
+    demo.key("Tab")
+    wait_for(lambda: has_style(demo, "PROBLEMS", "OUTPUT", 4) is True,
+             "Tab can cycle from Problems to Output")
+    demo.send_text("\x1b[6;3~")
+    wait_for(lambda: has_style(demo, "PROBLEMS", "TERMINAL", 4) is True,
+             "Alt+PageDown should return to the shell")
+
+    # The shell keeps Tab, Shift+Tab and the physical Ctrl+U / Ctrl+D bindings.
+    demo.send_text(
+        "python3 -c 'import sys,termios,tty; previous=termios.tcgetattr(0); tty.setraw(0); "
+        'print("FORGE_TAB_" + "READY", end="\\r\\n", flush=True); '
+        "data=sys.stdin.buffer.read(6); termios.tcsetattr(0,termios.TCSANOW,previous); "
+        'print("FORGE_TAB_BYTES", data.hex())\''
+    )
+    demo.key("Enter")
+    on_screen(demo, "FORGE_TAB_READY")
+    demo.key("Tab", "BTab")
+    demo.send_text("\x1b[117;5u\x1b[100;5u")
+    on_screen(demo, "FORGE_TAB_BYTES 091b5b5a1504")
     demo.key("S-F6", "Tab")
     on_screen(demo, "Tab 1")
     demo.key("BTab")
@@ -168,6 +264,290 @@ def check_tabs_terminal_and_task(demo: Demo) -> None:
     on_screen(demo, "TERMINAL", visible=False)
     demo.key("F8")
     on_screen(demo, "FORGE_SMOKE_TASK_OK")
+
+
+OBJECT_LINES = (
+    "wrap((ё) + value)",
+    'str("a\\"b", \'old\', `raw`)',
+    "angle <old> [stash] keep",
+    "<box><item>name</item></box>",
+    "marker {",
+    "  setup",
+    "}",
+    "empty()",
+    "",
+    "One. Two!",
+    "",
+    "First paragraph.",
+    "Last line.",
+    "",
+    "Next paragraph.",
+)
+
+
+def check_vim_text_objects(demo: Demo) -> None:
+    demo.key("C-p")
+    on_screen(demo, "Search files by name")
+    demo.send_text("vim-objects.txt")
+    demo.key("Enter")
+    pair_line = OBJECT_LINES[0]
+    on_screen(demo, pair_line)
+    demo.send_text("gg0fёvi(")
+    middle = pair_line.index("ё")
+
+    def inner_selected() -> bool:
+        colors = text_backgrounds(demo, pair_line)
+        return bool(colors) and colors[middle] != colors[middle - 1] == colors[middle + 1]
+
+    wait_for(inner_selected, "vi( should highlight only the inner character")
+    selection_color = text_backgrounds(demo, pair_line)[middle]
+    demo.send_text("i(")
+    highlighted_line = pair_line.replace(" ", "·")
+    wait_for(lambda: text_backgrounds(demo, highlighted_line)[5:-1] == (selection_color,) * (len(pair_line) - 6),
+             "repeating i( should select the enclosing pair's contents")
+    log = demo.home / "tty.log"
+    offset = log.stat().st_size
+    expected = b"\x1b]52;c;" + base64.b64encode(pair_line[5:-1].encode()) + b"\x07"
+    demo.send_text("y")
+    wait_for(lambda: expected in log.read_bytes()[offset:], "Visual yank should copy the selected object")
+    demo.send_text("gg0fёvi(ld")
+    on_screen(demo, "wrap(( + value)")
+    demo.send_text("u")
+    on_screen(demo, pair_line)
+    demo.send_text("gg0fёмф(в")
+    on_screen(demo, "wrap( + value)")
+    demo.send_text("u")
+    on_screen(demo, pair_line)
+
+    demo.send_text("2G0fa" + 'ci"Z')
+    demo.key("Escape")
+    on_screen(demo, 'str("Z", \'old\', `raw`)')
+    demo.send_text("u")
+    on_screen(demo, OBJECT_LINES[1])
+    demo.send_text("3G0fodi>")
+    on_screen(demo, "angle <> [stash] keep")
+    demo.send_text("0fsdi]")
+    on_screen(demo, "angle <> [] keep")
+    demo.send_text("4G0fndat")
+    on_screen(demo, "<box></box>")
+
+    demo.send_text("6G0ci}patched")
+    demo.key("Escape")
+    on_screen(demo, "patched")
+    on_screen(demo, "setup", visible=False)
+    demo.send_text("u")
+    on_screen(demo, "setup")
+    demo.send_text("8G0f(ci(inside")
+    demo.key("Escape")
+    on_screen(demo, "empty(inside)")
+    demo.send_text("u")
+    on_screen(demo, "empty()")
+    demo.send_text("8G02sE")
+    demo.key("Escape")
+    on_screen(demo, "Epty()")
+    demo.send_text("u")
+    on_screen(demo, "empty()")
+
+    demo.send_text("10G0cisFresh")
+    demo.key("Escape")
+    on_screen(demo, "Fresh Two!")
+    demo.send_text("13G0dip")
+    on_screen(demo, "First paragraph.", visible=False)
+    on_screen(demo, "Next paragraph.")
+
+
+def check_vim_clipboard(demo: Demo) -> None:
+    # Simulate Linux clipboard tools that would stall or return stale guest
+    # clipboard contents if the editor tried to use them under WezTerm.
+    for name in ("wl-copy", "wl-paste"):
+        helper = demo.home / "bin" / name
+        helper.write_text('#!/bin/sh\ntouch "$HOME/guest-clipboard-used"\n/bin/sleep 1\necho stale\n')
+        helper.chmod(0o755)
+
+    demo.key("C-p")
+    on_screen(demo, "Search files by name")
+    demo.send_text("cut-paste.txt")
+    demo.key("Enter")
+    cut = "FORGE_DD_строка"
+    on_screen(demo, cut)
+    log = demo.home / "tty.log"
+    offset = log.stat().st_size
+    demo.send_text("gg0dd")
+    on_screen(demo, cut, visible=False)
+    packet = b"\x1b]52;c;" + base64.b64encode((cut + "\n").encode()) + b"\x07"
+    wait_for(lambda: packet in log.read_bytes()[offset:], "dd should copy the whole line to the host")
+    demo.send_text("p")
+    wait_for(lambda: re.search(r"FORGE_DD_KEEP[^\n]*\n[^\n]*" + cut, demo.capture_text()) is not None,
+             "p should restore the cut text as a line below the cursor")
+    if (demo.home / "guest-clipboard-used").exists():
+        raise RuntimeError("dd and p should avoid Linux clipboard tools in terminal mode")
+
+
+def check_auto_save(demo: Demo) -> None:
+    demo.key("C-p")
+    on_screen(demo, "Search files by name")
+    demo.send_text("autosave.txt")
+    demo.key("Enter")
+    on_screen(demo, "FORGE_AUTOSAVE")
+    demo.send_text("A saved")
+    on_screen(demo, "FORGE_AUTOSAVE saved")
+    path = demo.project / "autosave.txt"
+    wait_for(lambda: path.read_text(encoding="utf-8") == "FORGE_AUTOSAVE saved\n",
+             "auto-save should write the edit while the file still has focus")
+    demo.key("Escape")
+
+
+def check_navigation_history(demo: Demo) -> None:
+    for file, marker in (("nav-origin.txt", "FORGE_NAV_ORIGIN"), ("nav-target.txt", "FORGE_NAV_TARGET")):
+        demo.key("C-p")
+        on_screen(demo, "Search files by name")
+        demo.send_text(file)
+        demo.key("Enter")
+        on_screen(demo, marker)
+        if file == "nav-origin.txt":
+            demo.send_text("0ll")
+            on_screen(demo, "Ln 1, Col 3")
+    demo.send_text("\x1b[91;3u")
+    on_screen(demo, "FORGE_NAV_ORIGIN")
+    on_screen(demo, "Ln 1, Col 3")
+    demo.send_text("\x1b[93;3u")
+    on_screen(demo, "FORGE_NAV_TARGET")
+
+
+def check_save_on_quit(demo: Demo) -> None:
+    demo.key("C-p")
+    on_screen(demo, "Search files by name")
+    demo.send_text("quit-save.txt")
+    demo.key("Enter")
+    on_screen(demo, "FORGE_QUIT")
+    # Send both before the debounce can save the edit in the background.
+    demo.send_text("A saved on quit\x1b[113;5u")
+    on_screen(demo, "UNSAVED CHANGES")
+    on_screen(demo, "[S]ave all and quit")
+    demo.key("s")
+
+    def quit_and_saved() -> bool:
+        session = subprocess.run(
+            ["tmux", "-L", demo.socket, "has-session", "-t", "demo"], capture_output=True,
+        )
+        path = demo.project / "quit-save.txt"
+        return session.returncode != 0 and path.read_text(encoding="utf-8") == "FORGE_QUIT saved on quit\n"
+
+    wait_for(quit_and_saved, "the quit dialog should write the edited file and exit")
+
+
+def check_symbol_navigation(demo: Demo) -> None:
+    demo.key("C-p")
+    on_screen(demo, "Search files by name")
+    demo.send_text("symbol-nav.rs")
+    demo.key("Enter")
+    on_screen(demo, "FORGE_SYMBOL_NAV")
+    wait_for(lambda: (demo.home / "symbol-lsp-open").exists(),
+             "the language server should open the navigation fixture")
+
+    alt_j = "\x1b[106;3u"
+    demo.send_text("3G0l")
+    on_screen(demo, "Ln 3, Col 2")
+    demo.send_text(alt_j)
+    on_screen(demo, "Ln 1, Col 4")
+
+    demo.send_text("ll")
+    demo.send_text(alt_j)
+    on_screen(demo, "2 references")
+    on_screen(demo, "symbol-nav.rs:2")
+    on_screen(demo, "symbol-nav.rs:3")
+    on_screen(demo, "symbol-nav.rs:1", visible=False)
+    demo.key("Down")
+    demo.key("Enter")
+    on_screen(demo, "Ln 3, Col 1")
+    demo.send_text("\x1b[91;3u")
+    on_screen(demo, "Ln 1, Col 6")
+
+    demo.send_text("4G0")
+    on_screen(demo, "Ln 4, Col 1")
+    demo.send_text(alt_j)
+    on_screen(demo, "1 references")
+    on_screen(demo, "symbol-nav.rs:2")
+    demo.key("Enter")
+    on_screen(demo, "Ln 2, Col 1")
+    demo.send_text("5G0")
+    demo.send_text(alt_j)
+    on_screen(demo, "No references found")
+    on_screen(demo, "Ln 5, Col 1")
+
+
+def check_vim_half_page(demo: Demo) -> None:
+    demo.key("C-p")
+    on_screen(demo, "Search files by name")
+    demo.send_text("half-page.txt")
+    demo.key("Enter")
+    on_screen(demo, "SCROLL_LINE_001")
+    demo.send_text("6G0ll")
+    on_screen(demo, "Ln 6, Col 3")
+    visible = len(re.findall(r"SCROLL_LINE_\d{3}", demo.capture_text()))
+    if visible < 10:
+        raise RuntimeError("the fixture should fill the editor viewport")
+    demo.send_text("\x1b[100;5u")
+    on_screen(demo, f"Ln {6 + visible // 2}, Col 3")
+    on_screen(demo, "SCROLL_LINE_001", visible=False)
+    demo.send_text("\x1b[117;5u")
+    on_screen(demo, "Ln 6, Col 3")
+    on_screen(demo, "SCROLL_LINE_001")
+    demo.send_text("0i")
+    demo.key("C-d")
+    demo.key("C-d")
+    on_screen(demo, "Selected 2 occurrences")
+    demo.key("Escape")
+    demo.key("Escape")
+    on_screen(demo, "NORMAL")
+
+
+def check_vim_hover(demo: Demo) -> None:
+    demo.key("C-p")
+    on_screen(demo, "Search files by name")
+    demo.send_text("hover-nav.rs")
+    demo.key("Enter")
+    on_screen(demo, "hover_sample")
+    demo.ctrl_shift("m")
+    on_screen(demo, "FORGE_HOVER_START")
+    demo.key("Escape")
+    on_screen(demo, "Ln 1, Col 1")
+
+    demo.send_text("gl")
+    on_screen(demo, "Error: FORGE_HOVER_START")
+    demo.send_text("пд")
+    on_screen(demo, "Hover focused")
+    demo.send_text("о")
+    on_screen(demo, "Error: FORGE_HOVER_START", visible=False)
+    demo.send_text("л")
+    on_screen(demo, "Error: FORGE_HOVER_START")
+    demo.key("PageDown")
+    demo.key("PageDown")
+    on_screen(demo, "FORGE_HOVER_END")
+
+    log = demo.home / "tty.log"
+    offset = log.stat().st_size
+    demo.send_text("н")
+    message = "\n".join(["Error: FORGE_HOVER_START", *[f"detail {i}" for i in range(39)],
+                         "FORGE_HOVER_END"])
+    payload = base64.b64encode(message.encode())
+    wait_for(lambda: payload in log.read_bytes()[offset:], "y copies the entire hover with OSC 52")
+    demo.send_text("й")
+    on_screen(demo, "Hover focused", visible=False)
+    on_screen(demo, "Ln 1, Col 1")
+
+    demo.send_text("пд")
+    on_screen(demo, "Error: FORGE_HOVER_START")
+    demo.send_text("l")
+    on_screen(demo, "Error: FORGE_HOVER_START", visible=False)
+    on_screen(demo, "Ln 1, Col 2")
+
+    demo.send_text("2G0fwgl")
+    on_screen(demo, "Forge symbol documentation")
+    demo.send_text("gl")
+    on_screen(demo, "Hover focused")
+    demo.key("Escape")
+    on_screen(demo, "Forge symbol documentation", visible=False)
 
 
 def check_problems(demo: Demo) -> None:
@@ -187,17 +567,63 @@ def check_problems(demo: Demo) -> None:
     demo.key("F8")
     wait_for(lambda: has_style(demo, "А дш з", "д", 4) is True,
              "the build error should underline the reported character")
+    def error_background_present() -> bool:
+        backgrounds = text_backgrounds(demo, "А дш з")
+        return bool(backgrounds) and backgrounds[1] != backgrounds[2] != backgrounds[3]
+
+    wait_for(error_background_present, "the error span should also have a distinct background")
     demo.ctrl_shift("m")
     on_screen(demo, "forge-smoke diagnostic")
     on_screen(demo, "box/notes.txt:2:3: error:", visible=False)
+    demo.ctrl_shift("p")
+    demo.send_text("Go to Next Problem")
+    on_screen(demo, "Go to Next Problem")
+    demo.key("Enter")
+    on_screen(demo, "Ln 2, Col 3")
 
     flag.unlink()
-    focus_editor()
     demo.key("F8")
     wait_for(lambda: has_style(demo, "А дш з", "д", 4) is False,
              "a clean build should clear its underline")
+    wait_for(lambda: not error_background_present(), "a clean build should clear the error background")
     demo.ctrl_shift("m")
     on_screen(demo, empty)
+
+
+def check_terminal_copy(demo: Demo) -> None:
+    marker = "FORGE_COPY_пример"
+    demo.ctrl_shift("p")
+    demo.send_text("Terminal: Focus Terminal")
+    on_screen(demo, "Terminal: Focus Terminal")
+    demo.key("Enter")
+    demo.send_text("printf '%s%s\\n' 'FORGE_COPY_' 'пример'")
+    demo.key("Enter")
+    on_screen(demo, marker)
+    log = demo.home / "tty.log"
+
+    def wait_for_clipboard(offset: int) -> None:
+        def sent_copy() -> bool:
+            packets = re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", log.read_bytes()[offset:])
+            return any(base64.b64decode(packet).decode().strip() == marker for packet in packets)
+
+        wait_for(sent_copy, "the selected terminal text should be sent to the host clipboard")
+
+    offset = log.stat().st_size
+    demo.ctrl_shift("y")
+    on_screen(demo, "Copy mode:")
+    demo.key("Up")
+    demo.send_text("Мн")  # Shift+V / y on ЙЦУКЕН.
+    wait_for_clipboard(offset)
+
+    offset = log.stat().st_size
+    row, line = next((i, line) for i, line in enumerate(demo.capture_text().splitlines())
+                     if marker in line)
+    start = line.index(marker) + 1
+    end = start + len(marker) - 1
+    demo.send_text(f"\x1b[<0;{start};{row + 1}M\x1b[<32;{end};{row + 1}M"
+                   f"\x1b[<0;{end};{row + 1}m")
+    demo.ctrl_shift("c")
+    wait_for_clipboard(offset)
 
 
 def check_explorer_file_commands(demo: Demo) -> None:
@@ -303,11 +729,10 @@ def check_debugger_setup(demo: Demo) -> None:
     demo.send_text("smoke_debug.py")
     demo.key("Enter")
     on_screen(demo, "smoke_value")
-    demo.ctrl_shift("p")
-    demo.send_text("Debug: Select and Start Debugging")
-    on_screen(demo, "Debug: Select and Start Debugging")
-    demo.key("Enter")
+    demo.key("F9")
+    demo.key("M-F5")
     on_screen(demo, "Debug Configuration")
+    on_screen(demo, "Debug active file")
     on_screen(demo, "Other Python")
     demo.key("C-n")
     demo.send_text(f"\x1b[{ord('т')};5u")
@@ -317,9 +742,68 @@ def check_debugger_setup(demo: Demo) -> None:
     wait_for((demo.home / "debugpy-launched").is_file,
              "F5 should retry importing debugpy and start the adapter")
     on_screen(demo, "Debugging Smoke Python")
+    on_screen(demo, "info Started Smoke Python")
+    on_screen(demo, "info Forge live debug output")
     if (demo.home / "debug-venv-created").read_text() != "created\n":
         raise RuntimeError("retry recreated the venv instead of repairing debugpy")
-    demo.key("S-F5")
+    (demo.home / "debugpy-finish").touch()
+    on_screen(demo, "info Forge debug console")
+    on_screen(demo, "DEBUG CONSOLE")
+    rows = demo.capture_text().splitlines()
+    console = next(i for i, row in enumerate(rows) if "DEBUG CONSOLE" in row)
+    if "─" not in rows[console - 1] or not any("BREAKPOINTS" in row for row in rows[:console]):
+        raise RuntimeError("the completed session needs a divider below its breakpoints")
+
+    (demo.home / "debugpy-finish").unlink()
+    demo.key("C-p")
+    demo.send_text("active-debug.py")
+    demo.key("Enter")
+    on_screen(demo, "forge_active_file_target")
+    demo.key("C-t")
+    on_screen(demo, "Debug Console", visible=False)
+    demo.key("M-F5")
+    on_screen(demo, "Debug Configuration")
+    on_screen(demo, "Smoke Python")
+    demo.key("Enter")
+    on_screen(demo, "info Started active-debug.py")
+    demo.send_text("l")
+    on_screen(demo, "Ln 1, Col 2")
+    (demo.home / "debugpy-finish").touch()
+    on_screen(demo, "Forge debug console")
+
+
+def check_debug_tree_navigation(demo: Demo) -> None:
+    on_screen(demo, "Program exited without hitting a breakpoint")
+    (demo.home / "debug-tree-smoke").touch()
+    demo.key("F5")
+    demo.ctrl_shift("d")
+    on_screen(demo, "tree_payload")
+    on_screen(demo, "tree_neighbor")
+    neighbor_bg = text_backgrounds(demo, "tree_neighbor")
+    demo.key("Tab")
+    demo.send_text("jjо")
+    wait_for(lambda: text_backgrounds(demo, "tree_neighbor") != neighbor_bg,
+             "j and о should move the row cursor down to the next variable")
+    demo.send_text("лд")
+    on_screen(demo, "tree_leaf")
+    demo.send_text("ljдр")  # l on the open branch and д on its leaf keep the row focus.
+    on_screen(demo, "tree_leaf", visible=False)
+    demo.send_text("l")
+    on_screen(demo, "tree_leaf")
+    demo.send_text("h")
+    on_screen(demo, "tree_leaf", visible=False)
+
+    demo.key("Tab")
+    demo.send_text("hjkl ролд")
+    on_screen(demo, "hjkl ролд")
+    demo.key("Escape")
+    on_screen(demo, "EXPLORER")
+    demo.ctrl_shift("p")
+    demo.send_text("Debug: Stop Debugging")
+    on_screen(demo, "Debug: Stop Debugging")
+    demo.key("Enter")
+    on_screen(demo, "Debug session stopped")
+    (demo.home / "debug-tree-smoke").unlink()
 
 
 RUN_LINE = "FORGE_WRAP_START " + "x" * 43 + " FORGE_WRAP_END"
@@ -328,12 +812,7 @@ RUN_LINE = "FORGE_WRAP_START " + "x" * 43 + " FORGE_WRAP_END"
 def check_run_terminal_wrap(demo: Demo) -> None:
     # A completed line from a wide split must stay readable when narrowed.
     demo._tmux("resize-window", "-t", "demo", "-x", "300")
-    demo.ctrl_shift("p")
-    demo.send_text("Terminal: Focus Terminal")
-    on_screen(demo, "Terminal: Focus Terminal")
-    demo.key("Enter")
-    on_screen(demo, "TERMINAL")
-    demo.key("S-F6", "C-p")
+    demo.key("C-p")
     demo.send_text("smoke_")
     on_screen(demo, "2 matches")
     demo.key("C-n")
@@ -344,10 +823,9 @@ def check_run_terminal_wrap(demo: Demo) -> None:
              "Ctrl+P should select the previous file in Quick Open")
     demo.key("Enter")
     on_screen(demo, "FORGE_WRAP_")
-    demo.ctrl_shift("p")
-    demo.send_text("View: Show Run and Debug")
-    on_screen(demo, "View: Show Run and Debug")
-    demo.key("Enter")
+    demo.key("C-e")
+    on_screen(demo, "EXPLORER")
+    demo.ctrl_shift("d")
     on_screen(demo, "RUN AND DEBUG")
     demo.key("Enter")
     on_screen(demo, "[Process exited]")
@@ -373,7 +851,7 @@ def check_run_terminal_wrap(demo: Demo) -> None:
         raise RuntimeError(f"{error}\n" + "\n".join(rows[start:start + 6])) from error
 
 
-def fake_debugger_tools(home: Path) -> Path:
+def fake_tools(home: Path) -> Path:
     tools = {
         ".croft/servers/uv-dist/uv": """#!/bin/sh
 case "$1:$5" in
@@ -395,12 +873,121 @@ esac
 case "$1:$2" in
     -I:--version) exit 0 ;;
     -I:-c) test -f "$HOME/debugpy-installed" ;;
-    -m:debugpy.adapter) touch "$HOME/debugpy-launched"; exec cat > /dev/null ;;
+    -m:debugpy.adapter)
+        touch "$HOME/debugpy-launched"
+        if [ -f "$HOME/debug-tree-smoke" ]; then
+            exec python3 "$HOME/debug-tree.py"
+        fi
+        event='{"seq":1,"type":"event","event":"output","body":{"category":"stdout","output":"Forge live debug output\\n"}}'
+        printf 'Content-Length: %s\r\n\r\n%s' "${#event}" "$event"
+        while [ ! -f "$HOME/debugpy-finish" ]; do /bin/sleep .02; done
+        for event in '{"seq":2,"type":"event","event":"output","body":{"category":"stdout","output":"Forge debug console\\n"}}' '{"seq":3,"type":"event","event":"terminated"}'; do
+            printf 'Content-Length: %s\\r\\n\\r\\n%s' "${#event}" "$event"
+        done ;;
     *) exit 1 ;;
 esac
 """,
+        "debug-tree.py": r"""
+import itertools
+import json
+from pathlib import Path
+import sys
+
+seq = itertools.count(1)
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+
+def send(**message):
+    body = json.dumps({"seq": next(seq), **message}).encode()
+    stdout.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    stdout.flush()
+
+def variable(name, value, reference=0):
+    return {"name": name, "value": value, "variablesReference": reference}
+
+while header := stdin.readline():
+    length = int(header.split(b":", 1)[1])
+    while stdin.readline().strip():
+        pass
+    request = json.loads(stdin.read(length))
+    command = request["command"]
+    body = {}
+    if command == "threads":
+        body = {"threads": [{"id": 1, "name": "MainThread"}]}
+    elif command == "stackTrace":
+        body = {"stackFrames": [{"id": 1, "name": "tree_frame", "line": 1, "column": 1,
+                                "source": {"path": str(Path.cwd() / "active-debug.py")}}]}
+    elif command == "scopes":
+        body = {"scopes": [{"name": "Locals", "variablesReference": 1, "expensive": False}]}
+    elif command == "variables":
+        reference = request["arguments"]["variablesReference"]
+        body = {"variables": [variable("tree_payload", "dict", 2), variable("tree_neighbor", "2")]
+                if reference == 1 else [variable("tree_leaf", "3")]}
+    send(type="response", request_seq=request["seq"], success=True, command=command, body=body)
+    if command == "initialize":
+        send(type="event", event="initialized")
+    elif command == "configurationDone":
+        send(type="event", event="stopped", body={"reason": "breakpoint", "threadId": 1})
+    elif command == "disconnect":
+        send(type="event", event="terminated")
+        break
+""",
         "bin/lldb-dap": "#!/bin/sh\nexit 1\n",
         "bin/rustc": "#!/bin/sh\necho 'smoke rust build' >&2\nexit 1\n",
+        "bin/rust-analyzer": r"""#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+
+def send(message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+    stdout.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    stdout.flush()
+
+while header := stdin.readline():
+    length = int(header.split(b":", 1)[1])
+    while stdin.readline().strip():
+        pass
+    request = json.loads(stdin.read(length))
+    method = request["method"]
+    params = request.get("params", {})
+    uri = params.get("textDocument", {}).get("uri", "")
+    if method == "textDocument/didOpen" and uri.endswith("/symbol-nav.rs"):
+        (Path.home() / "symbol-lsp-open").touch()
+    if method == "textDocument/didOpen" and uri.endswith("/hover-nav.rs"):
+        message = "\n".join(["FORGE_HOVER_START", *[f"detail {i}" for i in range(39)],
+                             "FORGE_HOVER_END"])
+        send({"method": "textDocument/publishDiagnostics", "params": {"uri": uri,
+              "diagnostics": [{"range": {"start": {"line": 0, "character": 3},
+                                         "end": {"line": 0, "character": 15}},
+                               "severity": 1, "message": message}]}})
+    if "id" not in request:
+        continue
+
+    def location(line, col):
+        pos = {"line": line, "character": col}
+        return {"uri": uri, "range": {"start": pos, "end": pos}}
+
+    result = None
+    if method == "initialize":
+        result = {"capabilities": {"definitionProvider": True, "referencesProvider": True,
+                                   "hoverProvider": True, "textDocumentSync": 1}}
+    if uri.endswith("/hover-nav.rs") and method == "textDocument/hover":
+        result = {"contents": {"kind": "markdown", "value": "Forge symbol documentation"}}
+    if uri.endswith("/symbol-nav.rs"):
+        if method == "textDocument/definition" and params["position"]["line"] < 3:
+            result = location(0, 3)
+        if method == "textDocument/references":
+            line = params["position"]["line"]
+            if line < 3:
+                result = [location(0, 3), location(1, 0), location(2, 0)]
+            else:
+                result = [location(1, 0)] if line == 3 else []
+    send({"id": request["id"], "result": result})
+""",
         ".croft/servers/go/dlv": "#!/bin/sh\nexit 1\n",
     }
     for name, text in tools.items():
@@ -409,8 +996,7 @@ esac
         file.write_text(text)
         file.chmod(0o755)
     bin_dir = home / "bin"
-    # The fixture must exercise Croft's managed uv path even on CI hosts
-    # that already have uv, Delve, or a different LLDB on PATH.
+    # Use these adapters and the fixture language server even if the host has its own.
     for name in ("bash", "cat", "cp", "env", "git", "mkdir", "python3", "sh", "tmux", "touch"):
         if program := shutil.which(name):
             (bin_dir / name).symlink_to(program)
@@ -427,6 +1013,7 @@ def main() -> int:
         parser.error("tmux is required (sudo apt install tmux in Ubuntu)")
 
     os.environ["CROFT_DEMO_TERMINAL"] = "xterm"
+    os.environ["CROFT_CLIPBOARD"] = "osc52"
     os.environ["SHELL"] = "/bin/bash"
     if sys.platform == "linux":
         os.environ["LC_ALL"] = "C.UTF-8"
@@ -439,8 +1026,19 @@ def main() -> int:
         "box/notes.txt": "alpha beta\nА ж з\n",
         "box/sibling.txt": "sibling\n",
         "root.txt": "root\n",
+        "cut-paste.txt": "FORGE_DD_строка\nFORGE_DD_KEEP\n",
+        "autosave.txt": "FORGE_AUTOSAVE\n",
+        "quit-save.txt": "FORGE_QUIT\n",
+        "nav-origin.txt": "FORGE_NAV_ORIGIN\n",
+        "nav-target.txt": "FORGE_NAV_TARGET\n",
+        "symbol-nav.rs": ("fn forge_symbol() {} // FORGE_SYMBOL_NAV\n"
+                          "forge_symbol();\nforge_symbol();\nunknown();\nunreferenced();\n"),
+        "half-page.txt": "".join(f"repeat SCROLL_LINE_{i:03}\n" for i in range(1, 101)),
+        "hover-nav.rs": "fn hover_sample() {}\nfn without_diagnostic() {}\n",
+        "vim-objects.txt": "\n".join(OBJECT_LINES) + "\n",
         "run-source.rs": "fn main() { let forge_debug_rust_source = 42; }\n",
         "smoke_debug.py": "smoke_value = 1\nprint(smoke_value)\n",
+        "active-debug.py": "forge_active_file_target = 1\n",
         "smoke_wrap.sh": f"printf '%s%s\\n' '{RUN_LINE[:11]}' '{RUN_LINE[11:]}'\n",
         ".smoke-hidden": "",
         ".vscode/launch.json": json.dumps({"configurations": [
@@ -454,18 +1052,29 @@ def main() -> int:
     checks = (
         ("Welcome, Quick Open and Command Palette navigation", check_welcome),
         ("Explorer focus, branch navigation and Vim input", check_explorer_and_vim),
-        ("Tabs, terminal focus and F8 build task", check_tabs_terminal_and_task),
+        ("Visual selection and cursor include both endpoints", check_visual_selection),
+        ("Editor and panel tabs, shell Tab forwarding and F8 build task", check_tabs_terminal_and_task),
+        ("Terminal keyboard and mouse copy send OSC 52", check_terminal_copy),
         ("Problems shortcut and inline build diagnostics", check_problems),
         ("Explorer file commands on QWERTY and ЙЦУКЕН", check_explorer_file_commands),
         ("Executable Rust source reaches the debugger build", check_rust_source_debug_target),
-        ("Debug picker navigation and Python installation retry", check_debugger_setup),
-        ("Run terminal output wraps in a narrower split", check_run_terminal_wrap),
+        ("Debug picker, Python installation retry and automatic Debug Console", check_debugger_setup),
+        ("Run and Debug tree navigation on QWERTY and ЙЦУКЕН", check_debug_tree_navigation),
+        ("Run and Debug shortcut, focus and split terminal wrapping", check_run_terminal_wrap),
+        ("Vim text objects, nested selections and substitute", check_vim_text_objects),
+        ("Vim dd and p use the terminal clipboard without Linux helpers", check_vim_clipboard),
+        ("Auto Save writes edits after a pause", check_auto_save),
+        ("Alt bracket keys navigate back and forward in code", check_navigation_history),
+        ("Alt+J jumps to a definition or offers references", check_symbol_navigation),
+        ("Vim Ctrl+D and Ctrl+U scroll the editor by half a screen", check_vim_half_page),
+        ("Vim gl shows line diagnostics and focuses their scrollable hover", check_vim_hover),
+        ("Save All and Quit writes edits made before Auto Save", check_save_on_quit),
     )
     with Demo(binary, cols=132, rows=45, user_config=config, files=files) as demo:
         (demo.project / "run-source.rs").chmod(0o755)
         shutil.copyfile(PROFILE / "keybindings.json", demo.home / ".config/croft/keybindings.json")
         (demo.home / ".hushlogin").touch()
-        fake_bin = fake_debugger_tools(demo.home)
+        fake_bin = fake_tools(demo.home)
         inherited_path = os.environ["PATH"]
         os.environ["PATH"] = str(fake_bin)
         try:

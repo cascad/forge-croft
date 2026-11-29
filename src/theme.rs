@@ -773,7 +773,7 @@ impl Theme {
     /// returning an opaque color. Terminal cells can't render real
     /// transparency, so we pre-blend against the known per-theme background —
     /// the trick that reproduces VS Code's translucent scrollbar slider.
-    fn blend_over_bg(self, fg: (u8, u8, u8), alpha: f32) -> Color {
+    pub(crate) fn blend_over_bg(self, fg: (u8, u8, u8), alpha: f32) -> Color {
         let (br, bgc, bb) = self.bg;
         let mix = |f: u8, b: u8| (f as f32 * alpha + b as f32 * (1.0 - alpha)).round() as u8;
         Color::Rgb(mix(fg.0, br), mix(fg.1, bgc), mix(fg.2, bb))

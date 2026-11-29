@@ -235,6 +235,26 @@ impl Editor {
         ch: usize,
         root: &Path,
     ) -> Vec<(crate::lsp::manager::DiagnosticSeverity, String)> {
+        self.diagnostics_on_row(line, Some(ch), root)
+    }
+
+    pub fn diagnostics_on_line(
+        &self,
+        line: usize,
+        root: &Path,
+    ) -> Vec<(crate::lsp::manager::DiagnosticSeverity, String)> {
+        self.diagnostics_on_row(line, None, root)
+    }
+
+    fn diagnostics_on_row(
+        &self,
+        line: usize,
+        ch: Option<usize>,
+        root: &Path,
+    ) -> Vec<(crate::lsp::manager::DiagnosticSeverity, String)> {
+        let Some(line_text) = self.lines.get(line) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for d in self.visible_diagnostics() {
             let (start_line, start_char) = self.diagnostic_row(d.start_line, d.start_char);
@@ -242,28 +262,27 @@ impl Editor {
             if line < start_line || line > end_line {
                 continue;
             }
-            let Some(text) = self.lines.get(line) else {
-                continue;
-            };
-            let from = if line == start_line {
-                utf16_to_char_col(text, start_char)
-            } else {
-                0
-            };
-            let to = if line == end_line {
-                utf16_to_char_col(text, end_char)
-            } else {
-                text.chars().count()
-            };
-            let to = to.max(from + 1);
-            if ch >= from && ch < to {
-                let mut text = message_with_code(d);
-                for related in d.related() {
-                    text.push('\n');
-                    text.push_str(&related.label(root));
+            if let Some(ch) = ch {
+                let from = if line == start_line {
+                    utf16_to_char_col(line_text, start_char)
+                } else {
+                    0
+                };
+                let to = if line == end_line {
+                    utf16_to_char_col(line_text, end_char)
+                } else {
+                    line_text.chars().count()
+                };
+                if ch < from || ch >= to.max(from + 1) {
+                    continue;
                 }
-                out.push((d.severity, text));
             }
+            let mut text = message_with_code(d);
+            for related in d.related() {
+                text.push('\n');
+                text.push_str(&related.label(root));
+            }
+            out.push((d.severity, text));
         }
         out
     }

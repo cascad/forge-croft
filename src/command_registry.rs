@@ -2841,6 +2841,11 @@ commands! {
         title: "Debug: Check Setup",
         hint: "",
     }
+    GoToDefinitionOrReferences {
+        id: "go_to_definition_or_references",
+        title: "Go to Definition or References",
+        hint: "",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

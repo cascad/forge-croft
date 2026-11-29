@@ -1169,6 +1169,7 @@ impl App {
             // chords make. A palette run or a rebound chord on a non-text
             // view says why nothing happened instead of staying silent.
             Cmd::GoToDefinition
+            | Cmd::GoToDefinitionOrReferences
             | Cmd::GoToReferences
             | Cmd::GoToDeclaration
             | Cmd::GoToTypeDefinition
@@ -1182,6 +1183,7 @@ impl App {
                 self.status = format!("{} needs a text file", cmd.title());
             }
             Cmd::GoToDefinition => self.request_definition_at_cursor(),
+            Cmd::GoToDefinitionOrReferences => self.request_definition_or_references(),
             Cmd::GoToReferences => self.request_references_at_cursor(),
             Cmd::GoToDeclaration => self.request_declaration_at_cursor(),
             Cmd::GoToTypeDefinition => self.request_type_definition_at_cursor(),
