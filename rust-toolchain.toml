@@ -5,4 +5,5 @@
 # absence let croft go un-built on Linux for a while. Bump deliberately.
 [toolchain]
 channel = "1.97.1"
+profile = "minimal"
 components = ["rustfmt", "clippy", "rust-src", "rust-analyzer"]

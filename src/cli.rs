@@ -60,6 +60,10 @@ pub struct Cli {
     #[arg(long)]
     pub build_info: bool,
 
+    /// Internal read-only profile check for the Forge Croft launcher.
+    #[arg(long, hide = true, value_name = "DIRECTORY")]
+    pub check_forge_profile: Option<PathBuf>,
+
     /// Open this file in the editor on launch (the workspace stays rooted at
     /// PATH). Used by "Move/Copy into New Window", and handy on its own:
     /// `croft ~/project --open-file ~/project/src/main.rs`.

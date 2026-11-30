@@ -639,7 +639,6 @@ impl Keymap {
     /// override rather than refusing it, on the mouse surface as well as the
     /// key one.
     pub(crate) fn resolve(json: &str) -> (Self, Vec<String>) {
-        let mut warnings = Vec::new();
         // A malformed file is the worst of the silent cases and the likeliest:
         // this is hand-edited JSON with no schema. It is read as JSONC, as VS
         // Code reads it, so comments and trailing commas are fine (#1191);
@@ -647,15 +646,29 @@ impl Keymap {
         // rather than swallowed - an empty file legitimately means no
         // bindings, but a broken one means bindings the user wrote that
         // vanished, and the two must not look alike.
-        let rows: Vec<Binding> = match serde_json::from_str(&crate::jsonc::strip_jsonc(json)) {
-            Ok(rows) => rows,
-            Err(e) => {
-                warnings.push(format!(
+        match serde_json::from_str(&crate::jsonc::strip_jsonc(json)) {
+            Ok(rows) => Self::resolve_rows(rows),
+            Err(e) => (
+                Self::default(),
+                vec![format!(
                     "the file does not parse ({e}); NO keybindings were loaded from it"
-                ));
-                Vec::new()
-            }
-        };
+                )],
+            ),
+        }
+    }
+
+    /// Check the same JSONC and bindings as the editor, preserving row warnings.
+    pub(crate) fn check_file(path: &Path) -> anyhow::Result<Vec<String>> {
+        use anyhow::Context;
+        let json =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let rows = serde_json::from_str(&crate::jsonc::strip_jsonc(&json))
+            .with_context(|| format!("parsing {}", path.display()))?;
+        Ok(Self::resolve_rows(rows).1)
+    }
+
+    fn resolve_rows(rows: Vec<Binding>) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
         let mut bindings: HashMap<Chord, Command> = HashMap::new();
         let mut mouse: HashMap<(Gesture, MouseContext), Command> = HashMap::new();
         // What each binding was last claimed by, so an override can name the

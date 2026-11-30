@@ -13,6 +13,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1003,13 +1005,131 @@ while header := stdin.readline():
     return bin_dir
 
 
+def check_installation(binary: Path, *, with_terminal: bool) -> None:
+    toolchain = ROOT / "rust-toolchain.toml"
+    if not re.search(r'^profile\s*=\s*"minimal"\s*$', toolchain.read_text(), re.MULTILINE):
+        raise RuntimeError("the project must override rustup profiles that request unavailable components")
+    with tempfile.TemporaryDirectory(prefix="forge-install-", dir="/tmp") as temporary:
+        parent = Path(temporary)
+        prefix = parent / "Forge Data"
+        command_dir = parent / "command bin"
+        installer = ["bash", str(ROOT / "install.sh"), "--prefix", str(prefix),
+                     "--command-dir", str(command_dir)]
+
+        def install(candidate: Path, option: str, *, expect_success: bool = True) -> None:
+            result = subprocess.run([*installer, "--binary", str(candidate), option],
+                                    capture_output=True, text=True, timeout=20)
+            if (result.returncode == 0) != expect_success:
+                raise RuntimeError(result.stdout + result.stderr)
+
+        install(binary, "--check")
+        if prefix.exists() or command_dir.exists():
+            raise RuntimeError("the installer check changed the installation directories")
+
+        install(binary, "--yes")
+        if (prefix / "demo/rust-toolchain.toml").read_bytes() != toolchain.read_bytes():
+            raise RuntimeError("the installed demo must use the project's pinned toolchain and profile")
+        launcher = command_dir / "forge-croft"
+        version = subprocess.check_output([binary, "--version"])
+        if subprocess.check_output([launcher, "--version"]) != version:
+            raise RuntimeError("the installed command did not launch the packaged binary")
+
+        def doctor(status: int, expected: str) -> None:
+            result = subprocess.run([launcher, "doctor"], capture_output=True, text=True, timeout=20)
+            output = result.stdout + result.stderr
+            if result.returncode != status or expected not in output:
+                raise RuntimeError(f"expected doctor status {status} and {expected!r}\n{output}")
+
+        doctor(0, "[OK]   Core installation is ready.")
+        current = prefix / "current"
+        release = current.read_text()
+        config_file = prefix / "config/croft/config.json"
+        settings = json.loads(config_file.read_text())
+        config_file.write_text("{bad configuration\n")
+        doctor(1, "[FAIL] Preferences")
+        settings["auto_save"] = False
+        # The editor accepts JSONC comments and trailing commas.
+        custom_config = "// Local settings\n" + json.dumps(settings)[:-1] + ",\n}\n"
+        config_file.write_text(custom_config)
+        doctor(0, "[OK]   Preferences")
+        keybindings = prefix / "config/croft/keybindings.json"
+        original_bindings = keybindings.read_text()
+        keybindings.write_text('[{"key":"f8"}]\n')
+        doctor(1, "[FAIL] Keybindings")
+        keybindings.write_text('[{"key":"f8","command":"unknown_forge_command"}]\n')
+        doctor(0, "unknown command id")
+        keybindings.write_text(original_bindings)
+        current.write_text("broken release\n")
+        doctor(1, "Missing or invalid release pointer")
+        if current.read_text() != "broken release\n":
+            raise RuntimeError("doctor changed the release pointer")
+        current.write_text(release)
+
+        demo_file = prefix / "demo/src/main.rs"
+        demo_file.write_text("fn main() { println!(\"Local demo edit\"); }\n")
+
+        # Exercise the downloaded entry point without depending on the branch
+        # on GitHub. The archive carries just the assets the installer needs.
+        archive = parent / "source.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            for name in ("Cargo.toml", "rust-toolchain.toml", "forge/croft.sh", "forge/wezterm.lua",
+                         "forge/installed-launcher.sh", "forge/installer-doctor.sh",
+                         "forge/windows-launch.ps1", "forge/fonts",
+                         "forge/profile", "forge/demo/Cargo.toml", "forge/demo/Cargo.lock",
+                         "forge/demo/.vscode", "forge/demo/src/main.rs"):
+                bundle.add(ROOT / name, arcname=f"forge-croft-test/{name}")
+        bootstrap = parent / "setup.sh"
+        shutil.copyfile(ROOT / "install.sh", bootstrap)
+        mock_bin = parent / "download-tools"
+        mock_bin.mkdir()
+        downloader = mock_bin / "curl"
+        downloader.write_text(
+            '#!/bin/sh\ncase "$*" in *https://codeload.github.com/cascad/forge-croft/tar.gz/forge-test*) ;;'
+            ' *) exit 2;; esac\nfor output do :; done\ncp "$FORGE_SMOKE_ARCHIVE" "$output"\n'
+        )
+        downloader.chmod(0o755)
+        env = {**os.environ, "PATH": f"{mock_bin}:{os.environ['PATH']}", "FORGE_SMOKE_ARCHIVE": str(archive)}
+        result = subprocess.run(["bash", str(bootstrap), *installer[2:], "--ref", "forge-test",
+                                 "--binary", str(binary), "--yes"],
+                                env=env, capture_output=True, text=True, timeout=20)
+        if result.returncode:
+            raise RuntimeError(result.stdout + result.stderr)
+        if current.read_text() != release or len(list((prefix / "releases").iterdir())) != 1:
+            raise RuntimeError("reinstalling the same bundle created a new release")
+        if config_file.read_text() != custom_config or "Local demo edit" not in demo_file.read_text():
+            raise RuntimeError("reinstall overwrote user settings or the demo")
+
+        broken = parent / "broken"
+        broken.write_text("#!/bin/sh\nexit 7\n")
+        broken.chmod(0o755)
+        install(broken, "--yes", expect_success=False)
+        if current.read_text() != release or subprocess.check_output([launcher, "--version"]) != version:
+            raise RuntimeError("a failed update replaced the active install")
+
+        doctor(0, "[OK]   Core installation is ready.")
+        if not with_terminal:
+            return
+        with Demo(launcher, files={"installed.txt": "FORGE_INSTALLED_PROJECT\n"}) as demo:
+            demo.start(settle=0)
+            on_screen(demo, "Go to File")
+            demo.key("C-p")
+            on_screen(demo, "Search files by name")
+            demo.send_text("installed.txt")
+            demo.key("Enter")
+            on_screen(demo, "FORGE_INSTALLED_PROJECT")
+            on_screen(demo, "NORMAL")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", type=Path, default=ROOT / ".forge/bin/croft")
-    binary = parser.parse_args().binary.resolve()
+    parser.add_argument("--install-only", action="store_true",
+                        help="test installation and doctor without requiring tmux")
+    options = parser.parse_args()
+    binary = options.binary.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"executable not found: {binary}. Build Forge Croft first")
-    if not shutil.which("tmux"):
+    if not options.install_only and not shutil.which("tmux"):
         parser.error("tmux is required (sudo apt install tmux in Ubuntu)")
 
     os.environ["CROFT_DEMO_TERMINAL"] = "xterm"
@@ -1021,6 +1141,15 @@ def main() -> int:
         os.environ.pop(name, None)
 
     started = time.monotonic()
+    try:
+        check_installation(binary, with_terminal=not options.install_only)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        print(f"FAIL Installer and installed command. {error}", file=sys.stderr)
+        return 1
+    print("OK   Installer, doctor, installed command, reinstall and failed update", flush=True)
+    if options.install_only:
+        print(f"Forge installation tests passed in {time.monotonic() - started:.1f}s")
+        return 0
     config = json.loads((PROFILE / "config.json").read_text(encoding="utf-8"))
     files = {
         "box/notes.txt": "alpha beta\nА ж з\n",
@@ -1096,7 +1225,7 @@ def main() -> int:
                     pass
                 return 1
             print(f"OK   {name}", flush=True)
-    print(f"{len(checks)} smoke scenarios passed in {time.monotonic() - started:.1f}s")
+    print(f"{len(checks) + 1} smoke scenarios passed in {time.monotonic() - started:.1f}s")
     return 0
 
 

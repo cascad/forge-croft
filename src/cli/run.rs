@@ -14,6 +14,9 @@ impl Cli {
             );
             return Ok(());
         }
+        if let Some(dir) = self.check_forge_profile.as_deref() {
+            return check_forge_profile(dir);
+        }
         // Pure liveness probes answer before anything else runs: the remote
         // launch script fires them over SSH on every connect, and a remote
         // host handing SSH sessions a stripped PATH (macOS does) must not
@@ -522,6 +525,35 @@ impl Cli {
             }
         }
     }
+}
+
+fn check_forge_profile(dir: &Path) -> Result<()> {
+    let mut valid = true;
+    let config = dir.join("config.json");
+    match crate::prefs::Prefs::load(&config) {
+        Ok(_) => println!("[OK]   Preferences {}", config.display()),
+        Err(error) => {
+            eprintln!("[FAIL] Preferences {error:#}");
+            valid = false;
+        }
+    }
+    let bindings = dir.join("keybindings.json");
+    match crate::keymap::Keymap::check_file(&bindings) {
+        Ok(warnings) => {
+            if warnings.is_empty() {
+                println!("[OK]   Keybindings {}", bindings.display());
+            }
+            for warning in warnings {
+                println!("[WARN] Keybindings {} — {warning}", bindings.display());
+            }
+        }
+        Err(error) => {
+            eprintln!("[FAIL] Keybindings {error:#}");
+            valid = false;
+        }
+    }
+    anyhow::ensure!(valid, "Forge Croft profile needs attention");
+    Ok(())
 }
 
 /// Let a closed stdout end this process the way it ends `ls | head`, for a

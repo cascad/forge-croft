@@ -4,7 +4,7 @@
 
 # croft
 
-[Forge Croft — запуск, клавиши и перенос настроек](forge/README.md)
+[Forge Croft — установка на Linux, Windows с WSL и macOS, запуск и клавиши](forge/README.md)
 
 A VS Code style three pane workspace that runs entirely inside your terminal. Written in Rust, shipped as a single static binary. The goal is a complete VS Code replacement: everything VS Code does, without leaving the TUI.
 
