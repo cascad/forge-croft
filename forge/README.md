@@ -299,6 +299,22 @@ Smoke запускает Croft в отдельной сессии tmux с вре
 
 Чтобы проверить цепочку целиком, удалите в редакторе строку с кириллицей через `dd` (`вв` на ЙЦУКЕН), вставьте её в Windows-приложение, затем в Croft нажмите `p` (`з`) и проверьте, что строка встала целиком ниже курсора. Smoke проверяет OSC 52 и `dd` → `p` в изолированной сессии с имитацией медленных Linux-утилит.
 
+### WezTerm на macOS
+
+Профиль Forge по умолчанию отключает тень окна WezTerm на macOS. При ручном прогоне на Tahoe окно замирало при удержании клавиши, хотя Croft продолжал отправлять кадры. После отключения тени движение стало плавным. Заголовок окна и возможность менять размер сохранены. [Отчёт WezTerm #7275](https://github.com/wezterm/wezterm/issues/7275) · [Флаги оформления окна](https://wezterm.org/config/lua/config/window_decorations.html)
+
+`forge-croft --wezterm` загружает копию профиля из установленного выпуска. Чтобы обновить профиль из клона с уже собранным бинарником, выполните `bash ./install.sh --binary .forge/bin/croft`. Для проверки запустите из корня клона `forge-croft --wezterm .`, откройте длинный файл и удерживайте `j` около десяти секунд.
+
+Чтобы проверить эффект с повседневным профилем, откройте отдельный экземпляр WezTerm с параметром для этого запуска. Команда использует исполняемый файл стандартной установки из `/Applications`.
+
+```bash
+/Applications/WezTerm.app/Contents/MacOS/wezterm \
+  --config 'window_decorations="TITLE|RESIZE|MACOS_FORCE_DISABLE_SHADOW"' \
+  start --always-new-process
+```
+
+Для постоянной настройки в личном профиле WezTerm добавьте `MACOS_FORCE_DISABLE_SHADOW` к своему значению `window_decorations`.
+
 ### Вход в Ubuntu WSL
 
 В PowerShell выполните `wsl -l -v`, чтобы увидеть установленные дистрибутивы, и `wsl -d Ubuntu`, чтобы открыть Bash в Ubuntu. Нижний терминал Forge Croft уже работает в этой Ubuntu. `pwd` показывает текущий каталог, `cd /mnt/f/repo/forge_croft` открывает этот репозиторий, а `exit` в отдельной сессии возвращает в PowerShell. [Команды WSL](https://learn.microsoft.com/windows/wsl/basic-commands)

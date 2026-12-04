@@ -2,6 +2,11 @@ local wezterm = require("wezterm")
 local act = wezterm.action
 local config = wezterm.config_builder()
 
+-- A window shadow can stall redraws on macOS Tahoe (wezterm/wezterm#7275).
+if wezterm.target_triple:find("apple-darwin", 1, true) then
+  config.window_decorations = "TITLE|RESIZE|MACOS_FORCE_DISABLE_SHADOW"
+end
+
 -- WezTerm's bundled Nerd Font lacks some newer Codicons used by Croft.
 config.font_dirs = { "fonts" }
 config.font = wezterm.font_with_fallback {
