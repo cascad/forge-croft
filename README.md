@@ -49,6 +49,28 @@ Building from source needs a Rust toolchain; see [INSTALL.md](docs/INSTALL.md#bu
 
 ## Install
 
+### Forge Croft
+
+**Разработка из клона.** В корне репозитория запустите `bash forge/croft.sh --dev .` (macOS, Linux, WSL) или `.\forge-croft.cmd --dev .` (PowerShell). Команда собирает текущие исходники и сразу открывает этот проект. Вместо точки можно указать другую папку. Без пути откроется демо.
+
+**Установка готовой IDE.** После публикации первого Forge Release однострочник скачивает бинарник для вашей ОС и архитектуры вместе с профилями и шрифтами. Для запуска Rust и Cargo не требуются.
+
+В терминале macOS или Linux выполните
+
+```bash
+curl -fsSL https://github.com/cascad/forge-croft/releases/latest/download/install.sh | bash -s -- --yes
+```
+
+Для Windows с Ubuntu WSL2 выполните в PowerShell
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod https://github.com/cascad/forge-croft/releases/latest/download/install.ps1))) -Yes -AddToPath
+```
+
+После установки откройте проект командой `forge-croft .`. Для отдельного окна WezTerm с профилем Forge выполните `forge-croft --wezterm .` (на Windows — из PowerShell). [Установка и диагностика Forge Croft](forge/README.md#установка)
+
+### Upstream Croft
+
 To build and install croft from the latest source on `main`:
 
 ```bash

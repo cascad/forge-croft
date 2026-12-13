@@ -82,6 +82,7 @@ forge_doctor() {
     fi
     for tool in git cargo zoxide; do
         if file=$(command -v "$tool"); then printf '[OK]   %s %s\n' "$tool" "$file"
+        elif [[ $tool == zoxide ]]; then printf '[WARN] zoxide was not found. It is optional for jumping to recent directories.\n'
         else printf '[WARN] %s was not found.\n' "$tool"; fi
     done
     if [[ ${FORGE_CROFT_WINDOWS_HOST:-0} != 1 ]]; then
@@ -100,6 +101,11 @@ forge_doctor() {
             fi
         elif [[ $(uname -s) == Darwin ]]; then
             printf '[WARN] WezTerm missing. macOS window shadow could not be checked.\n'
+        elif [[ -n ${WSL_DISTRO_NAME:-} || -n ${WSL_INTEROP:-} || $(uname -r) == *[Mm]icrosoft* ]]; then
+            if wezterm=$(command -v wezterm.exe); then
+                printf '[OK]   Windows WezTerm executable visible from WSL: %s\n' "$wezterm"
+            fi
+            printf '[INFO] After Windows Setup, run forge-croft.cmd doctor . in PowerShell to check the Windows WezTerm profile.\n'
         else
             printf '[WARN] WezTerm was not found. The current terminal can run Croft.\n'
         fi

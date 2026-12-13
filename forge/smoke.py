@@ -1148,6 +1148,25 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
 
         doctor(0, "[OK]   Core installation is ready.")
         current = prefix / "current"
+        if sys.platform == "linux":
+            # A direct guest launch must distinguish a Windows executable on
+            # PATH from a native WezTerm and from a validated Windows profile.
+            guest_path = parent / "WSL tools"
+            guest_path.mkdir()
+            for tool in ("bash", "uname"):
+                (guest_path / tool).symlink_to(shutil.which(tool))
+            env = {**os.environ, "PATH": str(guest_path), "CARGO_HOME": str(parent / "empty-cargo"),
+                   "WSL_DISTRO_NAME": "Ubuntu"}
+            env.pop("FORGE_CROFT_WINDOWS_HOST", None)
+            for visible in (False, True):
+                if visible:
+                    (guest_path / "wezterm.exe").symlink_to(shutil.which("false"))
+                output = subprocess.check_output([launcher, "doctor", "."], env=env, text=True)
+                if ("forge-croft.cmd doctor . in PowerShell" not in output
+                        or "WezTerm was not found" in output
+                        or ("Windows WezTerm executable visible from WSL" in output) != visible
+                        or "optional for jumping to recent directories" not in output):
+                    raise RuntimeError(output)
         release = current.read_text()
         config_file = prefix / "config/croft/config.json"
         settings = json.loads(config_file.read_text())
