@@ -9,17 +9,39 @@ param(
     [string]$GuestCommandDir = '',
     [string]$GuestBinary = '',
     [switch]$Check,
+    [switch]$Uninstall,
     [switch]$Yes,
     [switch]$InstallSystemDependencies,
     [switch]$InstallWsl,
     [switch]$InstallWezTerm,
+    [switch]$SkipWezTerm,
     [switch]$AddToPath
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($InstallWezTerm -and $SkipWezTerm) { throw 'Choose either -InstallWezTerm or -SkipWezTerm.' }
 Write-Host 'FORGE CROFT  /  Setup for Windows + WSL' -ForegroundColor Cyan
 Write-Host "  Distribution  $Distribution"
+
+if ($Uninstall) {
+    if ($Check) { throw 'Choose either -Check or -Uninstall.' }
+    if (-not $CommandDir) { $CommandDir = Join-Path $InstallPath 'bin' }
+    $hostScript = Join-Path $CommandDir 'forge-croft.ps1'
+    if (-not (Test-Path -LiteralPath $hostScript -PathType Leaf)) {
+        if (Test-Path -LiteralPath $InstallPath) { throw "Missing Forge launcher. Rerun Setup to repair $InstallPath." }
+        Write-Host 'Forge Croft is already removed.'
+        return
+    }
+    if (-not (Select-String -LiteralPath $hostScript -Quiet -SimpleMatch '# Forge Croft installed launcher')) {
+        throw "Unrecognized launcher: $hostScript"
+    }
+    $removeArgs = @('uninstall')
+    if ($Yes) { $removeArgs += '--yes' }
+    & $hostScript @removeArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Forge Croft removal failed.' }
+    return
+}
 
 $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
 if (-not $wsl) { throw 'Enable Windows Subsystem for Linux and rerun this installer.' }
@@ -63,12 +85,19 @@ if (-not $Yes -and -not $Check) {
 
 $wezterm = Get-Command wezterm.exe -ErrorAction SilentlyContinue
 $programFilesWezTerm = Join-Path $env:ProgramFiles 'WezTerm\wezterm.exe'
-if (-not $wezterm -and -not (Test-Path -LiteralPath $programFilesWezTerm -PathType Leaf)) {
-    if ($InstallWezTerm -and -not $Check) {
-        & winget.exe install --exact --id Wez.WezTerm
-        if ($LASTEXITCODE -ne 0) { throw "WezTerm installation exited with code $LASTEXITCODE." }
-    } else {
-        Write-Host '  WezTerm       Optional. Rerun with -InstallWezTerm to install it.'
+$hasWezTerm = $wezterm -or (Test-Path -LiteralPath $programFilesWezTerm -PathType Leaf)
+$winget = $null
+if ($hasWezTerm) {
+    Write-Host '  WezTerm       Reuse the installed application'
+} elseif ($SkipWezTerm) {
+    Write-Host '  WezTerm       Installation skipped'
+} else {
+    Write-Host '  WezTerm       Install with WinGet'
+    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        $missingWinget = 'Install App Installer to get WinGet, or rerun with -SkipWezTerm.'
+        if (-not $Check) { throw $missingWinget }
+        Write-Host "  Missing       $missingWinget"
     }
 }
 
@@ -107,10 +136,22 @@ try {
         if ((Test-Path -LiteralPath $hostSettings) -and -not (Test-Path -LiteralPath $hostLauncher)) {
             throw "A different file already exists at $hostSettings. Choose another -CommandDir."
         }
+        if ($winget) {
+            $packageArgs = @('install', '--exact', '--id', 'Wez.WezTerm', '--source', 'winget')
+            if ($Yes) { $packageArgs += @('--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') }
+            & $winget @packageArgs
+            if ($LASTEXITCODE -ne 0) { throw "WezTerm installation exited with code $LASTEXITCODE." }
+            $hasWezTerm = (Get-Command wezterm.exe -ErrorAction SilentlyContinue) -or
+                (Test-Path -LiteralPath $programFilesWezTerm -PathType Leaf)
+            if (-not $hasWezTerm) { throw 'WezTerm was installed but wezterm.exe could not be found.' }
+        }
     }
     & $wsl.Source --distribution $Distribution --exec bash "$linuxScript" @options
     if ($LASTEXITCODE -ne 0) { throw "Forge Croft Setup in WSL exited with code $LASTEXITCODE." }
-    if ($Check) { return }
+    if ($Check) {
+        if (-not $hasWezTerm -and -not $SkipWezTerm -and -not $winget) { throw $missingWinget }
+        return
+    }
     $release = (& $wsl.Source --distribution $Distribution --exec cat "$GuestPrefix/current")
     if ($LASTEXITCODE -ne 0 -or "$release" -notmatch '^forge\.[A-Za-z0-9]+$') { throw 'Invalid WSL installation.' }
     $guestAssets = (& $wsl.Source --distribution $Distribution --exec wslpath -w "$GuestPrefix/releases/$release/forge")
@@ -120,11 +161,22 @@ try {
     Copy-Item -LiteralPath (Join-Path $guestAssets 'wezterm.lua') -Destination $profile -Force
     Copy-Item -LiteralPath (Join-Path $guestAssets 'fonts') -Destination $profile -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $guestAssets 'windows-launch.ps1') -Destination $hostLauncher -Force
+    $addedToPath = $false
+    if (Test-Path -LiteralPath $hostSettings) {
+        try {
+            $oldSettings = Get-Content -LiteralPath $hostSettings -Raw -Encoding UTF8 | ConvertFrom-Json
+            $addedToPath = $oldSettings.PSObject.Properties['addedToPath'] -and $oldSettings.addedToPath -eq $true
+        } catch { Write-Verbose 'Recreating unreadable launcher settings.' }
+    }
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $settings = @{
         distribution = $Distribution
         launcher = "$GuestCommandDir/forge-croft"
         wezterm = (Join-Path $profile 'wezterm.lua')
         release = $release
+        installPath = $InstallPath
+        guestPrefix = $GuestPrefix
+        addedToPath = $addedToPath -or ($AddToPath -and ($userPath -split ';') -notcontains $CommandDir)
     }
     $pendingSettings = Join-Path $CommandDir ('.forge-croft-' + [Guid]::NewGuid().ToString('N'))
     try {
@@ -137,8 +189,8 @@ try {
 @echo off
 rem Forge Croft installed launcher
 setlocal DisableDelayedExpansion
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0forge-croft.ps1" %*
-exit /b %errorlevel%
+rem Leave the batch context before launching PowerShell so uninstall can delete this file.
+(goto) 2>nul & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0forge-croft.ps1" %*
 '@ | Set-Content -LiteralPath $command -Encoding Ascii
 
     if ($AddToPath) {
@@ -151,7 +203,9 @@ exit /b %errorlevel%
     }
     Write-Host ""
     Write-Host "  Ready         & '$command' --demo"
-    Write-Host "  WezTerm       & '$command' --wezterm --demo"
+    if ($hasWezTerm) {
+        Write-Host "  WezTerm       & '$command' --wezterm --demo"
+    }
     Write-Host "  Doctor        & '$command' doctor"
 } finally {
     if ($temporaryScript) { Remove-Item -LiteralPath $temporaryScript.FullName -Force }

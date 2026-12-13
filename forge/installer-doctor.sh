@@ -3,8 +3,27 @@ valid_release() { [[ $1 =~ ^forge\.[a-zA-Z0-9]+$ ]]; }
 
 find_wezterm() {
     command -v wezterm && return
-    local bundled=/Applications/WezTerm.app/Contents/MacOS/wezterm
-    [[ -x $bundled ]] && printf '%s\n' "$bundled"
+    local app
+    for app in /Applications "$HOME/Applications"; do
+        if [[ -x $app/WezTerm.app/Contents/MacOS/wezterm ]]; then
+            printf '%s\n' "$app/WezTerm.app/Contents/MacOS/wezterm"
+            return
+        fi
+    done
+    return 1
+}
+
+check_mac_shadow() {
+    local output
+    # Some WezTerm versions fall back to defaults after a Lua error and still
+    # exit successfully. Require the marker from the evaluated configuration.
+    if output=$("$1" --config-file "$2/wezterm-check.lua" show-keys --lua 2>&1 >/dev/null) &&
+        [[ $output == *FORGE_MACOS_SHADOW_DISABLED* ]]; then
+        printf '[OK]   macOS WezTerm window shadow disabled (TITLE|RESIZE|MACOS_FORCE_DISABLE_SHADOW)\n'
+    else
+        printf '[FAIL] macOS WezTerm shadow check failed for %s/wezterm.lua. Rerun Setup to restore the Forge profile.\n' "$2" >&2
+        return 1
+    fi
 }
 
 forge_doctor() {
@@ -29,10 +48,14 @@ forge_doctor() {
     fi
 
     app="$prefix/releases/$release"
-    binary="$app/.forge/bin/croft"
+    binary="${FORGE_CROFT_BINARY:-$app/.forge/bin/croft}"
+    if [[ $binary != "$app/.forge/bin/croft" ]]; then
+        printf '[WARN] FORGE_CROFT_BINARY selects %s instead of the packaged binary.\n' "$binary"
+        [[ -x $app/.forge/bin/croft ]] || { printf '[FAIL] Missing packaged binary. Rerun Setup.\n'; failed=1; }
+    fi
     if [[ -x $binary ]] && version=$("$binary" --version); then
         printf '[OK]   Binary %s (%s)\n' "$binary" "$version"
-        if ! "$binary" --check-forge-profile "$prefix/config/croft"; then
+        if ! "$binary" --check-forge-profile "$prefix/config/croft" "${1:-$PWD}"; then
             printf '[FAIL] Profile validation failed. Check the messages above.\n'
             failed=1
         fi
@@ -41,7 +64,7 @@ forge_doctor() {
         failed=1
     fi
 
-    for file in "$app/forge/croft.sh" "$app/forge/wezterm.lua" "$app/forge/fonts/codicon.ttf"; do
+    for file in "$app/forge/croft.sh" "$app/forge/wezterm.lua" "$app/forge/wezterm-check.lua" "$app/forge/fonts/codicon.ttf" "$app/forge/profile/config.json" "$app/forge/profile/keybindings.json"; do
         if [[ ! -f $file || ! -r $file ]]; then
             printf '[FAIL] Missing or unreadable %s. Rerun Setup.\n' "$file"
             failed=1
@@ -57,7 +80,7 @@ forge_doctor() {
         printf '[FAIL] Installation data is not writable by the current user.\n'
         failed=1
     fi
-    for tool in git cargo; do
+    for tool in git cargo zoxide; do
         if file=$(command -v "$tool"); then printf '[OK]   %s %s\n' "$tool" "$file"
         else printf '[WARN] %s was not found.\n' "$tool"; fi
     done
@@ -68,10 +91,15 @@ forge_doctor() {
         if wezterm=$(find_wezterm); then
             if "$wezterm" --config-file "$app/forge/wezterm.lua" show-keys --lua >/dev/null; then
                 printf '[OK]   WezTerm accepted the installed profile.\n'
+                if [[ $(uname -s) == Darwin ]]; then
+                    check_mac_shadow "$wezterm" "$app/forge" || failed=1
+                fi
             else
                 printf '[FAIL] WezTerm could not load the installed profile.\n'
                 failed=1
             fi
+        elif [[ $(uname -s) == Darwin ]]; then
+            printf '[WARN] WezTerm missing. macOS window shadow could not be checked.\n'
         else
             printf '[WARN] WezTerm was not found. The current terminal can run Croft.\n'
         fi

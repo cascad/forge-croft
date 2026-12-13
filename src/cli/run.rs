@@ -15,7 +15,7 @@ impl Cli {
             return Ok(());
         }
         if let Some(dir) = self.check_forge_profile.as_deref() {
-            return check_forge_profile(dir);
+            return check_forge_profile(dir, self.path.as_deref().unwrap_or(Path::new(".")));
         }
         // Pure liveness probes answer before anything else runs: the remote
         // launch script fires them over SSH on every connect, and a remote
@@ -527,7 +527,25 @@ impl Cli {
     }
 }
 
-fn check_forge_profile(dir: &Path) -> Result<()> {
+fn check_forge_profile(base: &Path, workspace: &Path) -> Result<()> {
+    let root = workspace
+        .canonicalize()
+        .context("resolving doctor workspace")?;
+    anyhow::ensure!(
+        root.is_dir(),
+        "expected a project directory: {}",
+        root.display()
+    );
+    let profile = crate::profiles::choice_for_workspace(base, &root);
+    let dir = profile
+        .as_ref()
+        .map_or_else(|| base.to_owned(), |p| base.join("profiles").join(p));
+    println!(
+        "       Workspace {} | profile {} ({})",
+        root.display(),
+        profile.as_deref().unwrap_or("default"),
+        dir.display()
+    );
     let mut valid = true;
     let config = dir.join("config.json");
     match crate::prefs::Prefs::load(&config) {
@@ -550,6 +568,60 @@ fn check_forge_profile(dir: &Path) -> Result<()> {
         Err(error) => {
             eprintln!("[FAIL] Keybindings {error:#}");
             valid = false;
+        }
+    }
+    let merged = crate::config_layers::load_merged_from(
+        &dir,
+        Some(&root),
+        crate::config_layers::current_platform(),
+    );
+    for warning in &merged.warnings {
+        eprintln!("[WARN] Settings: {warning}");
+    }
+    let layer = crate::config_layers::layer_of(&merged.provenance, "vim_mode").label();
+    if merged.prefs.vim_mode {
+        println!("[OK]   vim_mode = true ({layer})");
+    } else {
+        eprintln!(
+            "[FAIL] vim_mode = false ({layer}). Enable Toggle Vim Mode in the command palette or set vim_mode to true in the winning settings layer."
+        );
+        valid = false;
+    }
+    if !crate::mcp::catalog::bundled_ids().contains("vim") {
+        eprintln!(
+            "[FAIL] Vim extension is missing from this build. Rebuild and reinstall Forge Croft."
+        );
+        valid = false;
+    } else if merged.prefs.disabled_extensions.contains("vim") {
+        eprintln!(
+            "[FAIL] Vim extension is disabled. Enable Vim in Extensions or remove vim from disabled_extensions in the active settings."
+        );
+        valid = false;
+    } else {
+        println!("[OK]   Bundled Vim extension enabled");
+    }
+    let mut vim = crate::vim::VimState::new();
+    vim.set_command_keys(merged.prefs.vim_command_keys);
+    let mut layout_ok = true;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for (latin, russian) in "hjkli".chars().zip("ролдш".chars()) {
+        for key in [latin, russian] {
+            let actual = vim.command_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            if actual.code != KeyCode::Char(latin) {
+                println!(
+                    "[WARN] Vim command {key} maps to {:?}, expected {latin}. Check vim_command_keys.",
+                    actual.code
+                );
+                layout_ok = false;
+            }
+        }
+    }
+    if layout_ok {
+        println!("[OK]   Vim commands hjkl/i and ролд/ш");
+    }
+    if !valid {
+        for path in merged.chain.iter().filter(|p| p.is_file()) {
+            println!("       Settings file {}", path.display());
         }
     }
     anyhow::ensure!(valid, "Forge Croft profile needs attention");

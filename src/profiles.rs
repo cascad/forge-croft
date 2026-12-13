@@ -85,17 +85,22 @@ fn list_in(dir: &Path) -> Vec<String> {
 }
 
 /// Read the first line of a choice file as a profile name that exists.
-fn read_choice(path: &Path) -> Option<String> {
+fn read_choice(path: &Path, profiles: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let name = text.lines().next()?.trim().to_string();
-    (valid_name(&name) && profiles_dir().join(&name).is_dir()).then_some(name)
+    (valid_name(&name) && profiles.join(&name).is_dir()).then_some(name)
+}
+
+pub fn choice_for_workspace(config_dir: &Path, root: &Path) -> Option<String> {
+    let profiles = config_dir.join("profiles");
+    read_choice(&workspace_choice_path(root), &profiles)
+        .or_else(|| read_choice(&config_dir.join("profile"), &profiles))
 }
 
 /// Decide the active profile for a workspace at startup: its own choice,
 /// else the global one, else none. Returns what it chose.
 pub fn activate_for_workspace(root: &Path) -> Option<String> {
-    let chosen =
-        read_choice(&workspace_choice_path(root)).or_else(|| read_choice(&global_choice_path()));
+    let chosen = choice_for_workspace(&crate::paths::config_dir(), root);
     set_active(chosen.clone());
     chosen
 }

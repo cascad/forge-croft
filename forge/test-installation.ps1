@@ -40,9 +40,44 @@ try {
         }
     }
 
-    & $installer @options -Check
-    if (Test-Path -LiteralPath $options.InstallPath) { throw 'Check created the Windows installation directory.' }
-    & $installer @options
+    function Test-WezTermSetup {
+        # Isolate host detection and WinGet. The real WSL install still runs.
+        function Get-Command {
+            [CmdletBinding()]
+            param([string]$Name)
+            if ($Name -ne 'wezterm.exe') { Microsoft.PowerShell.Core\Get-Command @PSBoundParameters }
+        }
+        function winget.exe {
+            if (($args -join ' ') -notlike 'install --exact --id Wez.WezTerm --source winget*') {
+                throw "Unexpected WinGet arguments: $args"
+            }
+            Add-Content -LiteralPath $wingetLog -Value 'Wez.WezTerm'
+            $app = Join-Path $env:ProgramFiles 'WezTerm'
+            New-Item -ItemType Directory -Force -Path $app | Out-Null
+            New-Item -ItemType File -Path (Join-Path $app 'wezterm.exe') | Out-Null
+            $global:LASTEXITCODE = 0
+        }
+        $originalProgramFiles = $env:ProgramFiles
+        $wingetLog = Join-Path $fixture 'winget.log'
+        try {
+            $env:ProgramFiles = Join-Path $fixture 'Program Files'
+            & $installer @options -Check
+            if ((Test-Path -LiteralPath $options.InstallPath) -or (Test-Path -LiteralPath $wingetLog)) {
+                throw 'Check performed an installation.'
+            }
+            & $installer @options -SkipWezTerm
+            if (Test-Path -LiteralPath $wingetLog) { throw '-SkipWezTerm invoked WinGet.' }
+            & $installer @options
+            & $installer @options
+            if (@(Get-Content -LiteralPath $wingetLog).Count -ne 1) {
+                throw 'Windows setup should install WezTerm once and reuse it on reinstall.'
+            }
+        } finally {
+            $env:ProgramFiles = $originalProgramFiles
+        }
+    }
+
+    Test-WezTermSetup
     $expected = & wsl.exe --distribution $Distribution --exec $GuestBinary --version
     if ($LASTEXITCODE -ne 0) { throw 'Original binary did not run in WSL.' }
     $installed = & $launcher --version
@@ -60,9 +95,17 @@ try {
     }
     Move-Item -LiteralPath $font -Destination (Join-Path $fixture 'codicon.backup')
     Test-Doctor 1 'Windows WezTerm profile or font missing'
-    & $installer @options
+    & $installer @options -SkipWezTerm
     Test-Doctor 0 'Windows and WSL installation is ready.'
-    Write-Host 'OK   Windows launcher, WSL routing, doctor and repair by reinstall'
+    $removeOptions = @{ InstallPath = $options.InstallPath; Yes = $true; Uninstall = $true }
+    & $launcher uninstall --yes
+    if ($LASTEXITCODE -ne 0) { throw 'Installed Windows uninstall command failed.' }
+    & wsl.exe --distribution $Distribution --exec test ! -e $options.GuestPrefix
+    if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $options.InstallPath)) { throw 'Windows or WSL data survived uninstall.' }
+    & $installer @removeOptions
+    & $installer @options -SkipWezTerm
+    Test-Doctor 0 'vim_mode = true'
+    Write-Host 'OK   Windows launcher, WSL routing, doctor, uninstall and clean reinstall'
 } finally {
     $entry = Get-Item -LiteralPath $fixture -Force
     if ($entry.FullName -ne $fixture -or $entry.Parent.FullName.TrimEnd('\') -ne $temp.TrimEnd('\') -or

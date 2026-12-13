@@ -2,14 +2,20 @@
 set -euo pipefail
 
 if [[ ${1:-} == --help ]]; then
-    printf '%s\n' 'Forge Croft' 'forge-croft [--wezterm] [DIRECTORY | --demo] | --version | doctor'
+    printf '%s\n' 'Forge Croft' 'forge-croft [--wezterm] [DIRECTORY | --demo] | --version | doctor [DIRECTORY] | uninstall [--yes]'
     exit 0
 fi
 
 if [[ ${1:-} == doctor || ${1:-} == --doctor ]]; then
-    [[ $# == 1 ]] || { printf '%s\n' 'Usage: forge-croft doctor' >&2; exit 2; }
-    forge_doctor
+    [[ $# -le 2 ]] || { printf '%s\n' 'Usage: forge-croft doctor [DIRECTORY]' >&2; exit 2; }
+    forge_doctor "${2:-$PWD}"
     exit 0
+fi
+
+if [[ ${1:-} == uninstall ]]; then
+    shift
+    [[ $# == 0 || ( $# == 1 && $1 == --yes ) ]] || { echo 'Usage: forge-croft uninstall [--yes]' >&2; exit 2; }
+    exec bash "$prefix/forge-setup.sh" --uninstall --prefix "$prefix" --command-dir "$(dirname -- "${BASH_SOURCE[0]}")" "$@"
 fi
 
 release="${FORGE_CROFT_RELEASE:-}"

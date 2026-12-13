@@ -29,6 +29,20 @@ if [[ ${1:-} == --smoke ]]; then
     exec python3 -B "$root/forge/smoke.py" "$binary"
 fi
 
+if [[ ${1:-} == --doctor || ${1:-} == doctor ]]; then
+    [[ $# -le 2 ]] || { echo 'Usage: bash forge/croft.sh --doctor [DIRECTORY]' >&2; exit 2; }
+    data="${FORGE_CROFT_DATA_DIR:-$root/.forge}"
+    echo "Forge Croft checkout | binary $binary | data $data"
+    failed=0
+    "$binary" --check-forge-profile "$data/config/croft" "${2:-${FORGE_CROFT_DEMO_DIR:-$root/forge/demo}}" || failed=1
+    if [[ $(uname -s) == Darwin ]]; then
+        source "$root/forge/installer-doctor.sh"
+        if wezterm=$(find_wezterm); then check_mac_shadow "$wezterm" "$root/forge" || failed=1
+        else echo '[WARN] WezTerm missing. macOS window shadow could not be checked.'; fi
+    fi
+    exit "$failed"
+fi
+
 open_file=()
 case ${1:-} in
     --windows-project) project=$(wslpath -a -u "$2") ;;
@@ -49,10 +63,12 @@ for file in config.json keybindings.json; do
     fi
 done
 
-# The Windows WezTerm config forwards shifted Ctrl chords as CSI-u while
-# the pane runs Croft, so ConPTY preserves Shift.
+# The WezTerm profile forwards Croft shortcuts while this pane runs the app.
 if [[ -t 1 && ${TERM_PROGRAM:-} == WezTerm ]]; then
-    export CROFT_CLIPBOARD=${CROFT_CLIPBOARD:-osc52}
+    # macOS has a native pasteboard. Under WSL the host terminal owns it.
+    if [[ $(uname -s) != Darwin ]]; then
+        export CROFT_CLIPBOARD=${CROFT_CLIPBOARD:-osc52}
+    fi
     printf '\033]1337;SetUserVar=FORGE_CROFT=MQ==\a'
     trap 'printf "\033]1337;SetUserVar=FORGE_CROFT=\a"' EXIT
     "$binary" . "${open_file[@]+"${open_file[@]}"}"

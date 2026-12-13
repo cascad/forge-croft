@@ -111,6 +111,12 @@ pub(crate) fn croft_cache_dir() -> PathBuf {
     if let Some(dir) = CACHE_DIR_OVERRIDE_FOR_TEST.lock().unwrap().clone() {
         return dir;
     }
+    if let Some(prefix) = std::env::var_os("FORGE_CROFT_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return prefix.join("cache").join("croft");
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));

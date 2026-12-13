@@ -1005,16 +1005,93 @@ while header := stdin.readline():
     return bin_dir
 
 
+def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
+    # Simulate Darwin on WSL/Linux. The package manager creates only a stub
+    # executable in this test's home, and the launcher records its arguments.
+    tools = parent / "mac-tools"
+    tools.mkdir()
+    home = parent / "Mac Home"
+    home.mkdir()
+    for name in ("bash", "cat", "cp", "diff", "dirname", "grep", "chmod", "install", "mkdir",
+                 "mktemp", "mv", "rm", "rmdir"):
+        command = shutil.which(name)
+        if command is None:
+            raise RuntimeError(f"installation test needs {name}")
+        (tools / name).symlink_to(command)
+    (tools / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin;; *) echo arm64;; esac\n')
+    (tools / "brew").write_text(
+        '#!/bin/sh\n'
+        'test "$*" = "install --cask wezterm" || exit 2\n'
+        'printf "%s\\n" "$*" >> "$HOME/brew.log"\n'
+        'dir="$HOME/Applications/WezTerm.app/Contents/MacOS"\n'
+        'mkdir -p "$dir" && install -m 755 "$FORGE_FAKE_WEZTERM" "$dir/wezterm"\n'
+    )
+    fake = parent / "wezterm-stub"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/wezterm.log"\n'
+                    'case "$2" in */wezterm-check.lua) test -f "$HOME/bad-shadow" || echo FORGE_MACOS_SHADOW_DISABLED >&2;; esac\n')
+    for name in ("uname", "brew"):
+        (tools / name).chmod(0o755)
+    prefix = parent / "Mac Data"
+    command_dir = parent / "Mac Bin"
+    env = {**os.environ, "HOME": str(home), "CARGO_HOME": str(home / ".cargo"),
+           "PATH": str(tools), "FORGE_FAKE_WEZTERM": str(fake)}
+    setup = [shutil.which("bash"), str(ROOT / "install.sh"), "--binary", str(binary),
+             "--prefix", str(prefix), "--command-dir", str(command_dir)]
+    brew_log = home / "brew.log"
+    subprocess.run([*setup, "--check"], env=env, check=True, capture_output=True)
+    if brew_log.exists() or prefix.exists():
+        raise RuntimeError("macOS check performed an installation")
+    subprocess.run([*setup, "--yes", "--no-wezterm"], env=env, check=True, capture_output=True)
+    if brew_log.exists():
+        raise RuntimeError("--no-wezterm invoked Homebrew")
+    for _ in range(2):
+        subprocess.run([*setup, "--yes"], env=env, check=True, capture_output=True)
+    if brew_log.read_text().splitlines() != ["install --cask wezterm"]:
+        raise RuntimeError("macOS setup should install WezTerm once and reuse it on reinstall")
+    profile = prefix / "releases" / (prefix / "current").read_text().strip() / "forge/wezterm.lua"
+    subprocess.run([command_dir / "forge-croft", "--wezterm", "--demo"],
+                   env=env, check=True, capture_output=True)
+    args = (home / "wezterm.log").read_text().splitlines()
+    if args[:2] != ["--config-file", str(profile)] or "MACOS_FORCE_DISABLE_SHADOW" not in profile.read_text():
+        raise RuntimeError("macOS launch must use the installed profile with the shadow flag")
+
+    (home / "bad-shadow").touch()
+    result = subprocess.run([*setup, "--yes"], env=env, capture_output=True, text=True)
+    if result.returncode == 0 or "shadow check failed" not in result.stderr:
+        raise RuntimeError("macOS setup accepted WezTerm without the required shadow setting")
+    (home / "bad-shadow").unlink()
+    probe = parent / "clipboard-probe"
+    probe.write_text('#!/bin/sh\nprintf "%s\\n" "${CROFT_CLIPBOARD:-native}" > "$HOME/clipboard-mode"\n')
+    probe.chmod(0o755)
+    (tools / "uname").write_text('#!/bin/sh\necho "${FORGE_FAKE_OS:-Darwin}"\n')
+    launch_env = {**env, "TERM_PROGRAM": "WezTerm", "FORGE_CROFT_BINARY": str(probe),
+                  "FORGE_CROFT_DATA_DIR": str(prefix)}
+    launch_env.pop("CROFT_CLIPBOARD", None)
+    for platform, expected in (("Darwin", "native"), ("Linux", "osc52")):
+        master, slave = os.openpty()
+        try:
+            subprocess.run([shutil.which("bash"), str(profile.with_name("croft.sh")), str(home)],
+                           env={**launch_env, "FORGE_FAKE_OS": platform},
+                           stdout=slave, stderr=subprocess.PIPE, check=True, timeout=5)
+        finally:
+            os.close(slave)
+            os.close(master)
+        if (home / "clipboard-mode").read_text().strip() != expected:
+            raise RuntimeError(f"WezTerm on {platform} must default to {expected} clipboard")
+
+
 def check_installation(binary: Path, *, with_terminal: bool) -> None:
     toolchain = ROOT / "rust-toolchain.toml"
     if not re.search(r'^profile\s*=\s*"minimal"\s*$', toolchain.read_text(), re.MULTILINE):
         raise RuntimeError("the project must override rustup profiles that request unavailable components")
     with tempfile.TemporaryDirectory(prefix="forge-install-", dir="/tmp") as temporary:
         parent = Path(temporary)
+        if sys.platform == "linux":
+            check_macos_wezterm_install(parent, binary)
         prefix = parent / "Forge Data"
         command_dir = parent / "command bin"
         installer = ["bash", str(ROOT / "install.sh"), "--prefix", str(prefix),
-                     "--command-dir", str(command_dir)]
+                     "--command-dir", str(command_dir), "--no-wezterm"]
 
         def install(candidate: Path, option: str, *, expect_success: bool = True) -> None:
             result = subprocess.run([*installer, "--binary", str(candidate), option],
@@ -1034,8 +1111,8 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         if subprocess.check_output([launcher, "--version"]) != version:
             raise RuntimeError("the installed command did not launch the packaged binary")
 
-        def doctor(status: int, expected: str) -> None:
-            result = subprocess.run([launcher, "doctor"], capture_output=True, text=True, timeout=20)
+        def doctor(status: int, expected: str, *projects: Path) -> None:
+            result = subprocess.run([launcher, "doctor", *projects], capture_output=True, text=True, timeout=20)
             output = result.stdout + result.stderr
             if result.returncode != status or expected not in output:
                 raise RuntimeError(f"expected doctor status {status} and {expected!r}\n{output}")
@@ -1045,6 +1122,37 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         release = current.read_text()
         config_file = prefix / "config/croft/config.json"
         settings = json.loads(config_file.read_text())
+        config_file.write_text(json.dumps({**settings, "vim_mode": False}))
+        doctor(1, "vim_mode = false (user)")
+        config_file.write_text(json.dumps(settings))
+        local = config_file.with_name("config.local.json")
+        local.write_text('{"disabled_extensions":["vim"]}')
+        doctor(1, "Vim extension is disabled")
+        local.write_text('{"vim_mode":false}')
+        doctor(1, "vim_mode = false (user-local)")
+        local.unlink()
+        named = config_file.parent / "profiles" / "Test"
+        named.mkdir(parents=True)
+        shutil.copyfile(config_file.with_name("keybindings.json"), named / "keybindings.json")
+        (named / "config.json").write_text('{"vim_mode":false}')
+        project = parent / "named project"
+        (project / ".croft").mkdir(parents=True)
+        (project / ".croft/profile").write_text("Test\n")
+        doctor(1, f"profile Test ({named.resolve()})", project)
+        doctor(0, "vim_mode = true (user)", prefix / "demo")
+        local.write_text('{"vim_command_keys":{"о":"k"}}')
+        doctor(0, "[WARN] Vim command о maps to")
+        local.unlink()
+        if sys.platform == "darwin" and (shutil.which("wezterm") or any(
+            (base / "WezTerm.app/Contents/MacOS/wezterm").is_file()
+            for base in (Path("/Applications"), Path.home() / "Applications")
+        )):
+            profile = prefix / "releases" / release.strip() / "forge/wezterm.lua"
+            original = profile.read_bytes()
+            profile.write_bytes(original.replace(b"MACOS_FORCE_DISABLE_SHADOW", b"MACOS_FORCE_ENABLE_SHADOW"))
+            doctor(1, "shadow check failed")
+            profile.write_bytes(original)
+            doctor(0, "macOS WezTerm window shadow disabled")
         config_file.write_text("{bad configuration\n")
         doctor(1, "[FAIL] Preferences")
         settings["auto_save"] = False
@@ -1072,7 +1180,7 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         # on GitHub. The archive carries just the assets the installer needs.
         archive = parent / "source.tar.gz"
         with tarfile.open(archive, "w:gz") as bundle:
-            for name in ("Cargo.toml", "rust-toolchain.toml", "forge/croft.sh", "forge/wezterm.lua",
+            for name in ("Cargo.toml", "install.sh", "rust-toolchain.toml", "forge/croft.sh", "forge/wezterm.lua", "forge/wezterm-check.lua",
                          "forge/installed-launcher.sh", "forge/installer-doctor.sh",
                          "forge/windows-launch.ps1", "forge/fonts",
                          "forge/profile", "forge/demo/Cargo.toml", "forge/demo/Cargo.lock",
@@ -1107,9 +1215,36 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
             raise RuntimeError("a failed update replaced the active install")
 
         doctor(0, "[OK]   Core installation is ready.")
+        # A purge owns this installation, including the edited demo, old
+        # releases and its build cache. Other projects and commands survive.
+        sibling = command_dir / "another-command"
+        sibling.write_text("keep")
+        for path in ("build-cache/artifact", "state/croft/history", "cache/croft/data", "cache/uv/test-entry"):
+            target = prefix / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+        other = parent / "other-install"
+        other.mkdir()
+        wrong = subprocess.run([*installer, "--uninstall", "--yes", "--prefix", other],
+                               capture_output=True, text=True)
+        if not wrong.returncode or not launcher.exists() or not config_file.exists():
+            raise RuntimeError("uninstall accepted a launcher belonging to another prefix")
+        (prefix / ".install-lock").mkdir()
+        locked = subprocess.run([launcher, "uninstall", "--yes"], capture_output=True)
+        if locked.returncode == 0 or not config_file.exists():
+            raise RuntimeError("uninstall ignored a concurrent installer")
+        (prefix / ".install-lock").rmdir()
+        subprocess.run([launcher, "uninstall", "--yes"], check=True, capture_output=True)
+        if prefix.exists() or launcher.exists() or sibling.read_text() != "keep" or not project.is_dir():
+            raise RuntimeError("purge did not remove exactly the Forge installation")
+        subprocess.run([*installer, "--uninstall", "--yes"], check=True, capture_output=True)
+        install(binary, "--yes")
+        doctor(0, "vim_mode = true (user)")
+        if named.exists() or "Local demo edit" in demo_file.read_text() or not json.loads(config_file.read_text())["auto_save"]:
+            raise RuntimeError("a clean reinstall reused old settings or demo")
         if not with_terminal:
             return
-        with Demo(launcher, files={"installed.txt": "FORGE_INSTALLED_PROJECT\n"}) as demo:
+        with Demo(launcher, files={"installed.txt": "FORGE_INSTALLED_PROJECT\nsecond\nthird\n"}) as demo:
             demo.start(settle=0)
             on_screen(demo, "Go to File")
             demo.key("C-p")
@@ -1118,6 +1253,10 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
             demo.key("Enter")
             on_screen(demo, "FORGE_INSTALLED_PROJECT")
             on_screen(demo, "NORMAL")
+            demo.send_text("jо")
+            on_screen(demo, "Ln 3, Col 1")
+            demo.send_text("ш")
+            on_screen(demo, "INSERT")
 
 
 def main() -> int:
@@ -1146,7 +1285,7 @@ def main() -> int:
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         print(f"FAIL Installer and installed command. {error}", file=sys.stderr)
         return 1
-    print("OK   Installer, doctor, installed command, reinstall and failed update", flush=True)
+    print("OK   Installer, doctor, installed command, rejected update, uninstall and clean reinstall", flush=True)
     if options.install_only:
         print(f"Forge installation tests passed in {time.monotonic() - started:.1f}s")
         return 0

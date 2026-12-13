@@ -3,12 +3,12 @@ $ErrorActionPreference = 'Stop'
 $remaining = @($args)
 if ($remaining.Count -gt 0 -and $remaining[0] -eq '--help') {
     Write-Output 'Forge Croft'
-    Write-Output 'forge-croft [--wezterm] [DIRECTORY | --demo] | --version | doctor'
+    Write-Output 'forge-croft [--wezterm] [DIRECTORY | --demo] | --version | doctor [DIRECTORY] | uninstall [--yes]'
     exit 0
 }
 $doctor = $remaining.Count -gt 0 -and $remaining[0] -in @('doctor', '--doctor')
-if ($doctor -and $remaining.Count -ne 1) {
-    [Console]::Error.WriteLine('Usage: forge-croft doctor')
+if ($doctor -and $remaining.Count -gt 2) {
+    [Console]::Error.WriteLine('Usage: forge-croft doctor [DIRECTORY]')
     exit 2
 }
 $settingsPath = Join-Path $PSScriptRoot 'forge-croft.json'
@@ -29,6 +29,72 @@ function Find-WezTerm {
     $binary = (Get-Command wezterm.exe -ErrorAction SilentlyContinue).Source
     if (-not $binary) { $binary = Join-Path $env:ProgramFiles 'WezTerm\wezterm.exe' }
     if (Test-Path -LiteralPath $binary -PathType Leaf) { $binary }
+}
+
+if ($remaining.Count -gt 0 -and $remaining[0] -eq 'uninstall') {
+    if ($remaining.Count -gt 2 -or ($remaining.Count -eq 2 -and $remaining[1] -ne '--yes')) {
+        throw 'Usage: forge-croft uninstall [--yes]'
+    }
+    if (-not $settings.installPath -or -not $settings.guestPrefix) { throw 'Update this installation with Setup first.' }
+    $root = [IO.Path]::GetFullPath($settings.installPath)
+    $terminal = Join-Path $root 'terminal'
+    if ($settings.release -notmatch '^forge\.[A-Za-z0-9]+$' -or
+        $settings.wezterm -ne (Join-Path $terminal "$($settings.release)\wezterm.lua")) { throw 'Invalid installed WezTerm location.' }
+    $commands = @('forge-croft.cmd', 'forge-croft.ps1') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+    foreach ($file in $commands) {
+        if ((Test-Path -LiteralPath $file) -and -not (Select-String -LiteralPath $file -Quiet -SimpleMatch 'Forge Croft installed launcher')) {
+            throw "A different command exists at $file."
+        }
+    }
+    $files = @($commands) + @($settingsPath)
+    $directories = @()
+    foreach ($base in @($root, $terminal, $PSScriptRoot)) {
+        $entry = Get-Item -Force -LiteralPath $base -ErrorAction SilentlyContinue
+        if ($entry -and ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected reparse point: $base"
+        }
+    }
+    foreach ($dir in (Get-ChildItem -LiteralPath $terminal -Directory -ErrorAction SilentlyContinue)) {
+        if ($dir.Name -notmatch '^forge\.[A-Za-z0-9]+$') { continue }
+        $fonts = Join-Path $dir.FullName 'fonts'
+        $fontDir = Get-Item -Force -LiteralPath $fonts -ErrorAction SilentlyContinue
+        if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ($fontDir -and ($fontDir.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "Unexpected reparse point in $($dir.FullName)"
+        }
+        $files += @( (Join-Path $dir.FullName 'wezterm.lua'), (Join-Path $fonts 'codicon.ttf'), (Join-Path $fonts 'LICENSE-codicon.txt') )
+        $directories += @($fonts, $dir.FullName)
+    }
+    Write-Host "Remove Forge Croft from $root and $($settings.distribution):$($settings.guestPrefix), including settings, demo and state."
+    if ($remaining.Count -eq 1 -and (Read-Host 'Remove this installation? [y/N]') -ne 'y') { exit 0 }
+    $wslArgs = @('--distribution', $settings.distribution, '--cd', '~', '--exec')
+    $guestSetup = "$($settings.guestPrefix)/forge-setup.sh"
+    & wsl.exe @wslArgs test -f $guestSetup
+    if ($LASTEXITCODE -eq 0) {
+        $guestBin = $settings.launcher.Substring(0, $settings.launcher.LastIndexOf('/'))
+        & wsl.exe @wslArgs bash $guestSetup --uninstall --yes --prefix $settings.guestPrefix --command-dir $guestBin
+        if ($LASTEXITCODE -ne 0) { throw 'WSL removal failed.' }
+    } else {
+        & wsl.exe @wslArgs test ! -e $settings.guestPrefix/current
+        if ($LASTEXITCODE -ne 0) { throw 'Repair the WSL installation before removing it.' }
+    }
+    if ($settings.addedToPath) {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $kept = @($userPath -split ';' | Where-Object { $_ -ne $PSScriptRoot })
+        [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+    }
+    foreach ($file in $files) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -Force -LiteralPath $file }
+    }
+    $directories += $terminal
+    if ($PSScriptRoot -eq (Join-Path $root 'bin')) { $directories += $PSScriptRoot }
+    foreach ($dir in @($directories) + @($root)) {
+        if ([IO.Directory]::Exists($dir) -and -not [IO.Directory]::GetFileSystemEntries($dir).Length) {
+            [IO.Directory]::Delete($dir)
+        }
+    }
+    Write-Output 'Forge Croft removed from Windows and WSL.'
+    exit 0
 }
 
 if ($doctor) {
@@ -62,7 +128,12 @@ if ($doctor) {
     }
     $doctorEnv = @('FORGE_CROFT_WINDOWS_HOST=1')
     if ($settings.release) { $doctorEnv += "FORGE_CROFT_RELEASE=$($settings.release)" }
-    & wsl.exe --distribution $settings.distribution --cd '~' --exec env @doctorEnv bash $settings.launcher doctor
+    $project = (Get-Location).ProviderPath
+    if ($remaining.Count -eq 2) {
+        $project = $remaining[1]
+        if (-not $project.StartsWith('/')) { $project = (Resolve-Path -LiteralPath $project).ProviderPath }
+    }
+    & wsl.exe --distribution $settings.distribution --cd $project --exec env @doctorEnv bash $settings.launcher doctor
     if ($LASTEXITCODE -ne 0) {
         Write-Output "[FAIL] WSL check failed in '$($settings.distribution)'. Check the selected distribution and installation."
         $failed = $true
