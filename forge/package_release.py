@@ -29,6 +29,8 @@ def main() -> None:
     archive = args.output / f"forge-croft-{args.target}.tar.gz"
     with tarfile.open(archive, "w:gz", compresslevel=3, dereference=True) as bundle:
         bundle.add(args.binary, arcname="croft")
+        for name in ("zoxide", "LICENSE-zoxide"):
+            bundle.add(args.binary.with_name(name), arcname=name)
         for name in RUNTIME_FILES:
             bundle.add(ROOT / name, arcname=name)
     digest = hashlib.sha256()

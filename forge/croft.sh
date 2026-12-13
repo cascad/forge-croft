@@ -3,7 +3,7 @@ set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 binary="${FORGE_CROFT_BINARY:-$root/.forge/bin/croft}"
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export PATH="$root/.forge/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
 if [[ ${1:-} == --dev ]]; then
     shift

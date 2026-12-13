@@ -1,6 +1,12 @@
 # The installer prepends a Bash shebang and the installation path.
 set -euo pipefail
 
+if [[ ${0##*/} == zoxide ]]; then
+    IFS= read -r release < "$prefix/current"
+    valid_release "$release" || { echo 'Invalid Forge release. Rerun Setup.' >&2; exit 1; }
+    exec "$prefix/releases/$release/.forge/bin/zoxide" "$@"
+fi
+
 if [[ ${1:-} == --help ]]; then
     printf '%s\n' 'Forge Croft' 'forge-croft [--wezterm] [DIRECTORY | --demo] | --version | doctor [DIRECTORY] | uninstall [--yes]'
     exit 0

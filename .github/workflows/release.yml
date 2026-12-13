@@ -199,6 +199,7 @@ jobs:
             name="croft-$target"
             (cd "staged/$name" && sha256sum -c "$name.tar.gz.sha256")
             tar -xzf "staged/$name/$name.tar.gz" "$name/croft"
+            bash forge/fetch-zoxide.sh "$target" "$name"
             python3 forge/package_release.py "$target" "$name/croft" dist
           done
           (cd dist && sha256sum -c ./*.sha256)

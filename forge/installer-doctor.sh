@@ -80,9 +80,15 @@ forge_doctor() {
         printf '[FAIL] Installation data is not writable by the current user.\n'
         failed=1
     fi
-    for tool in git cargo zoxide; do
+    file="$app/.forge/bin/zoxide"
+    if [[ -x $file ]] && version=$("$file" --version); then
+        printf '[OK]   zoxide %s (%s)\n' "$file" "$version"
+    else
+        printf '[FAIL] Missing or unusable bundled zoxide: %s. Rerun Forge Setup.\n' "$file"
+        failed=1
+    fi
+    for tool in git cargo; do
         if file=$(command -v "$tool"); then printf '[OK]   %s %s\n' "$tool" "$file"
-        elif [[ $tool == zoxide ]]; then printf '[WARN] zoxide was not found. It is optional for jumping to recent directories.\n'
         else printf '[WARN] %s was not found.\n' "$tool"; fi
     done
     if [[ ${FORGE_CROFT_WINDOWS_HOST:-0} != 1 ]]; then

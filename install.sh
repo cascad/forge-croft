@@ -115,6 +115,9 @@ if ((uninstall)); then
         rm -rf -- "$prefix/build-cache"
         rm -f -- "$prefix/forge-setup.sh" "$prefix/.forge-private-xdg"
     fi
+    if [[ -L $command_dir/zoxide && $(readlink "$command_dir/zoxide") == "$launcher" ]]; then
+        rm -f -- "$command_dir/zoxide"
+    fi
     rm -f -- "$prefix/current" "$launcher" "$prefix/.forge-owner"
     rmdir "$prefix/releases" "$prefix/config" "$prefix/state" "$prefix/cache" 2>/dev/null || :
     if [[ $command_dir == "$prefix/"* ]]; then rmdir "$command_dir" 2>/dev/null || :; fi
@@ -131,6 +134,15 @@ mac_wezterm_available() {
            -x $HOME/Applications/WezTerm.app/Contents/MacOS/wezterm ]]
 }
 
+case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) die "No prebuilt Forge Croft release for $platform $(uname -m)." ;;
+esac
+case "$platform" in
+    Darwin) target="$arch-apple-darwin" ;;
+    Linux) target="$arch-unknown-linux-musl" ;;
+esac
 if [[ -n $binary ]]; then
     [[ -z $ref ]] || die "--binary uses local assets and cannot be combined with --ref."
     [[ -f ${BASH_SOURCE[0]:-} ]] || die "--binary needs a local Forge checkout."
@@ -138,15 +150,6 @@ if [[ -n $binary ]]; then
     [[ -f $source_dir/forge/installed-launcher.sh && -x $binary ]] || die "Expected checkout assets and an executable: $binary"
     source_label="$binary"
 else
-    case "$(uname -m)" in
-        x86_64|amd64) arch=x86_64 ;;
-        aarch64|arm64) arch=aarch64 ;;
-        *) die "No prebuilt Forge Croft release for $platform $(uname -m)." ;;
-    esac
-    case "$platform" in
-        Darwin) target="$arch-apple-darwin" ;;
-        Linux) target="$arch-unknown-linux-musl" ;;
-    esac
     asset="forge-croft-$target.tar.gz"
     download="https://github.com/$repo/releases/latest/download"
     if [[ -n $ref ]]; then download="https://github.com/$repo/releases/download/$ref"; fi
@@ -160,6 +163,7 @@ fi
 report() {
     printf '  Platform     %s %s\n  Binary       %s\n  Install      %s\n  Command      %s\n' \
         "$platform" "$(uname -m)" "$source_label" "$prefix" "$launcher"
+    printf '  zoxide       Install with Forge Croft for project navigation\n'
     if [[ $platform == Darwin ]]; then
         if mac_wezterm_available; then
             printf '  WezTerm      Reuse the installed application\n'
@@ -259,9 +263,18 @@ if [[ -z $binary ]]; then
     mkdir "$source_dir"
     tar -xzf "$staging/$asset" -C "$source_dir"
     binary="$source_dir/croft"
+    tools_dir="$source_dir"
+else
+    tools_dir=$(dirname "$binary")
+    if [[ ! -x $tools_dir/zoxide || ! -f $tools_dir/LICENSE-zoxide ]]; then tools_dir=""; fi
 fi
 [[ -x $binary ]] || die "Binary is not executable: $binary"
 version=$("$binary" --version) || die "Cannot run Croft on this platform: $binary"
+if [[ -z $tools_dir ]]; then
+    step "Getting zoxide for $target"
+    tools_dir="$staging/tools"
+    bash "$source_dir/forge/fetch-zoxide.sh" "$target" "$tools_dir"
+fi
 
 if [[ $platform == Darwin ]] && ((!skip_wezterm)) && ! mac_wezterm_available; then
     step "Installing WezTerm with Homebrew"
@@ -273,6 +286,9 @@ step "Installing $version"
 app="$staging/app"
 mkdir -p "$app/.forge/bin" "$app/forge" "$app/demo/src"
 install -m 755 "$binary" "$app/.forge/bin/croft"
+install -m 755 "$tools_dir/zoxide" "$app/.forge/bin/zoxide"
+install -m 644 "$tools_dir/LICENSE-zoxide" "$app/.forge/LICENSE-zoxide"
+"$app/.forge/bin/zoxide" --version || die "Cannot run the bundled zoxide for $target."
 cp "$source_dir/forge/croft.sh" "$source_dir/forge/wezterm.lua" "$source_dir/forge/wezterm-check.lua" "$source_dir/forge/windows-launch.ps1" "$app/forge/"
 cp -R "$source_dir/forge/fonts" "$source_dir/forge/profile" "$app/forge/"
 cp "$source_dir/forge/demo/Cargo.toml" "$source_dir/forge/demo/Cargo.lock" "$source_dir/rust-toolchain.toml" "$app/demo/"
@@ -315,6 +331,9 @@ chmod 755 "$launcher_tmp"
 cp "$source_dir/install.sh" "$staging/forge-setup.sh"
 mv -f "$staging/forge-setup.sh" "$prefix/forge-setup.sh"
 mv -f "$launcher_tmp" "$launcher"
+if [[ ! -e $command_dir/zoxide && ! -L $command_dir/zoxide ]] && ! command -v zoxide >/dev/null; then
+    ln -s "$launcher" "$command_dir/zoxide"
+fi
 printf '%s\n' "$release" > "$staging/current"
 mv -f "$staging/current" "$prefix/current"
 

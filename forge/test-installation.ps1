@@ -21,10 +21,13 @@ New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
     $guest = & wsl.exe --distribution $Distribution --exec wslpath -a -u $fixture
     if ($LASTEXITCODE -ne 0 -or -not $guest) { throw 'Could not open the fixture from WSL.' }
+    $prepare = 'import sys; from pathlib import Path; from smoke import install_test_binaries; install_test_binaries(Path(sys.argv[1]), Path(sys.argv[2]))'
+    & wsl.exe --distribution $Distribution --cd (Join-Path $checkout 'forge') --exec python3 -B -c $prepare "$guest/tools" $GuestBinary
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the offline installation binaries.' }
     $options = @{
         Distribution = $Distribution
         Yes = $true
-        GuestBinary = $GuestBinary
+        GuestBinary = "$guest/tools/croft"
         GuestPrefix = "$guest/Guest Data"
         GuestCommandDir = "$guest/Guest Bin"
         InstallPath = (Join-Path $fixture 'Windows Data')

@@ -1013,7 +1013,7 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
     home = parent / "Mac Home"
     home.mkdir()
     for name in ("bash", "cat", "cp", "diff", "dirname", "grep", "chmod", "install", "mkdir",
-                 "mktemp", "mv", "rm", "rmdir"):
+                 "mktemp", "mv", "rm", "rmdir", "ln", "readlink"):
         command = shutil.which(name)
         if command is None:
             raise RuntimeError(f"installation test needs {name}")
@@ -1048,6 +1048,9 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
         subprocess.run([*setup, "--yes"], env=env, check=True, capture_output=True)
     if brew_log.read_text().splitlines() != ["install --cask wezterm"]:
         raise RuntimeError("macOS setup should install WezTerm once and reuse it on reinstall")
+    shell_command = command_dir / "zoxide"
+    if subprocess.check_output([shell_command, "--version"], env=env, text=True).strip() != "zoxide (installation test)":
+        raise RuntimeError("setup did not expose the bundled zoxide to the shell")
     profile = prefix / "releases" / (prefix / "current").read_text().strip() / "forge/wezterm.lua"
     subprocess.run([command_dir / "forge-croft", "--wezterm", "--demo"],
                    env=env, check=True, capture_output=True)
@@ -1063,7 +1066,7 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
     probe = parent / "clipboard-probe"
     probe.write_text('#!/bin/sh\nprintf "%s\\n" "${CROFT_CLIPBOARD:-native}" > "$HOME/clipboard-mode"\n')
     probe.chmod(0o755)
-    (tools / "uname").write_text('#!/bin/sh\necho "${FORGE_FAKE_OS:-Darwin}"\n')
+    (tools / "uname").write_text('#!/bin/sh\ncase "$1" in -m) echo arm64;; *) echo "${FORGE_FAKE_OS:-Darwin}";; esac\n')
     launch_env = {**env, "TERM_PROGRAM": "WezTerm", "FORGE_CROFT_BINARY": str(probe),
                   "FORGE_CROFT_DATA_DIR": str(prefix)}
     launch_env.pop("CROFT_CLIPBOARD", None)
@@ -1078,6 +1081,12 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
             os.close(master)
         if (home / "clipboard-mode").read_text().strip() != expected:
             raise RuntimeError(f"WezTerm on {platform} must default to {expected} clipboard")
+    shell_command.unlink()
+    shell_command.write_text("external command")
+    subprocess.run([*setup, "--yes"], env=env, check=True, capture_output=True)
+    subprocess.run([command_dir / "forge-croft", "uninstall", "--yes"], env=env, check=True, capture_output=True)
+    if shell_command.read_text() != "external command":
+        raise RuntimeError("reinstall or uninstall replaced an external zoxide")
 
 
 def check_dev_launch(parent: Path) -> None:
@@ -1108,12 +1117,24 @@ def check_dev_launch(parent: Path) -> None:
         raise RuntimeError("checkout launched an old binary after a build failure")
 
 
+def install_test_binaries(directory: Path, binary: Path) -> Path:
+    directory.mkdir()
+    croft = directory / "croft"
+    shutil.copy2(binary, croft)
+    zoxide = directory / "zoxide"
+    zoxide.write_text('#!/bin/sh\ncase "$1" in --version) echo "zoxide (installation test)";; *) exit 1;; esac\n')
+    zoxide.chmod(0o755)
+    (directory / "LICENSE-zoxide").write_text("test fixture\n")
+    return croft
+
+
 def check_installation(binary: Path, *, with_terminal: bool) -> None:
     toolchain = ROOT / "rust-toolchain.toml"
     if not re.search(r'^profile\s*=\s*"minimal"\s*$', toolchain.read_text(), re.MULTILINE):
         raise RuntimeError("the project must override rustup profiles that request unavailable components")
     with tempfile.TemporaryDirectory(prefix="forge-install-", dir="/tmp") as temporary:
         parent = Path(temporary)
+        binary = install_test_binaries(parent / "compiled tools", binary)
         check_dev_launch(parent)
         if sys.platform == "linux":
             check_macos_wezterm_install(parent, binary)
@@ -1165,7 +1186,7 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
                 if ("forge-croft.cmd doctor . in PowerShell" not in output
                         or "WezTerm was not found" in output
                         or ("Windows WezTerm executable visible from WSL" in output) != visible
-                        or "optional for jumping to recent directories" not in output):
+                        or "zoxide (installation test)" not in output):
                     raise RuntimeError(output)
         release = current.read_text()
         config_file = prefix / "config/croft/config.json"
@@ -1299,6 +1320,26 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
             raise RuntimeError("a failed update replaced the active install")
 
         doctor(0, "[OK]   Core installation is ready.")
+        tool = (prefix / "releases" / release.strip() / ".forge/bin/zoxide").resolve()
+        doctor(0, f"[OK]   zoxide {tool}")
+        probe = parent / "project-jump-probe"
+        probe.write_text('#!/bin/sh\ncommand -v zoxide && zoxide --version\n')
+        probe.chmod(0o755)
+        resolved = subprocess.check_output([launcher, project], env={**os.environ, "FORGE_CROFT_BINARY": str(probe)},
+                                           text=True).splitlines()
+        if resolved != [str(tool), "zoxide (installation test)"]:
+            raise RuntimeError(f"the installed IDE resolved a different zoxide: {resolved}")
+        tool.unlink()
+        doctor(1, "Missing or unusable bundled zoxide")
+        # A partial bundle must not replace the active release.
+        original_tool = binary.with_name("zoxide").read_bytes()
+        binary.with_name("zoxide").write_text("#!/bin/sh\nexit 1\n")
+        install(binary, "--yes", expect_success=False)
+        if current.read_text() != release:
+            raise RuntimeError("an unusable zoxide was activated")
+        binary.with_name("zoxide").write_bytes(original_tool)
+        install(binary, "--yes")
+        doctor(0, "zoxide (installation test)")
         # A purge owns this installation, including the edited demo, old
         # releases and its build cache. Other projects and commands survive.
         sibling = command_dir / "another-command"
