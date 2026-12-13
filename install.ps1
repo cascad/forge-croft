@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._ -]*$')][string]$Distribution = 'Ubuntu',
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._/-]*$')][string]$Ref = 'forge',
+    [ValidatePattern('^forge-v[0-9][A-Za-z0-9._-]*$')][string]$Ref,
     [string]$InstallPath = (Join-Path $env:LOCALAPPDATA 'forge-croft'),
     [string]$CommandDir = '',
     [string]$GuestPrefix = '',
@@ -109,8 +109,10 @@ try {
     } else {
         $temporaryScript = New-TemporaryFile
         $script = $temporaryScript.FullName
+        $download = 'https://github.com/cascad/forge-croft/releases/latest/download'
+        if ($Ref) { $download = "https://github.com/cascad/forge-croft/releases/download/$Ref" }
         $request = @{
-            Uri = 'https://raw.githubusercontent.com/cascad/forge-croft/forge/install.sh'
+            Uri = "$download/install.sh"
             OutFile = $script
             UseBasicParsing = $true
         }
@@ -120,7 +122,6 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not $linuxScript) { throw 'Could not map the installer path into WSL.' }
     $options = @('--yes', '--prefix', $GuestPrefix, '--command-dir', $GuestCommandDir)
     if ($Check) { $options += '--check' }
-    if ($InstallSystemDependencies) { $options += '--install-deps' }
     if ($GuestBinary) { $options += @('--binary', $GuestBinary) }
     if ($PSBoundParameters.ContainsKey('Ref')) { $options += @('--ref', $Ref) }
 

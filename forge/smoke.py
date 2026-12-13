@@ -1080,12 +1080,41 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
             raise RuntimeError(f"WezTerm on {platform} must default to {expected} clipboard")
 
 
+def check_dev_launch(parent: Path) -> None:
+    # Stub only compilation. Exercise the normal checkout build and launch paths.
+    cargo_home = parent / "dev-cargo"
+    cargo = cargo_home / "bin/cargo"
+    cargo.parent.mkdir(parents=True)
+    cargo.write_text('#!/bin/sh\nset -eu\ntest "$1" = build\ntest ! -e "$FAIL_BUILD"\n'
+                     'mkdir -p "$CARGO_TARGET_DIR/remote-fast"\n'
+                     'cp "$PROBE" "$CARGO_TARGET_DIR/remote-fast/croft"\n')
+    cargo.chmod(0o755)
+    probe = parent / "probe"
+    probe.write_text('#!/bin/sh\nif test "$1" != --version; then pwd -P > "$LAUNCHED"; fi\n')
+    log = parent / "launched"
+    project = parent / "dev project"
+    project.mkdir()
+    failed = parent / "fail-build"
+    env = {**os.environ, "CARGO_HOME": str(cargo_home), "CARGO_TARGET_DIR": str(parent / "target"),
+           "FORGE_CROFT_DATA_DIR": str(parent / "dev-data"), "FORGE_CROFT_BINARY": str(parent / "bin/croft"),
+           "PROBE": str(probe), "LAUNCHED": str(log), "FAIL_BUILD": str(failed)}
+    cmd = ["bash", ROOT / "forge/croft.sh", "--dev", project.name]
+    subprocess.run(cmd, env=env, cwd=parent, check=True, capture_output=True)
+    if log.read_text().strip() != str(project.resolve()):
+        raise RuntimeError("checkout build did not launch the requested project")
+    log.unlink()
+    failed.touch()
+    if not subprocess.run(cmd, env=env, cwd=parent, capture_output=True).returncode or log.exists():
+        raise RuntimeError("checkout launched an old binary after a build failure")
+
+
 def check_installation(binary: Path, *, with_terminal: bool) -> None:
     toolchain = ROOT / "rust-toolchain.toml"
     if not re.search(r'^profile\s*=\s*"minimal"\s*$', toolchain.read_text(), re.MULTILINE):
         raise RuntimeError("the project must override rustup profiles that request unavailable components")
     with tempfile.TemporaryDirectory(prefix="forge-install-", dir="/tmp") as temporary:
         parent = Path(temporary)
+        check_dev_launch(parent)
         if sys.platform == "linux":
             check_macos_wezterm_install(parent, binary)
         prefix = parent / "Forge Data"
@@ -1176,32 +1205,68 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         demo_file = prefix / "demo/src/main.rs"
         demo_file.write_text("fn main() { println!(\"Local demo edit\"); }\n")
 
-        # Exercise the downloaded entry point without depending on the branch
-        # on GitHub. The archive carries just the assets the installer needs.
-        archive = parent / "source.tar.gz"
-        with tarfile.open(archive, "w:gz") as bundle:
-            for name in ("Cargo.toml", "install.sh", "rust-toolchain.toml", "forge/croft.sh", "forge/wezterm.lua", "forge/wezterm-check.lua",
-                         "forge/installed-launcher.sh", "forge/installer-doctor.sh",
-                         "forge/windows-launch.ps1", "forge/fonts",
-                         "forge/profile", "forge/demo/Cargo.toml", "forge/demo/Cargo.lock",
-                         "forge/demo/.vscode", "forge/demo/src/main.rs"):
-                bundle.add(ROOT / name, arcname=f"forge-croft-test/{name}")
-        bootstrap = parent / "setup.sh"
-        shutil.copyfile(ROOT / "install.sh", bootstrap)
+        # Run the published one-liner's stdin entry point with the real release
+        # packager. Only the download transport is substituted.
+        arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(os.uname().machine, os.uname().machine)
+        target = arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-musl")
+        assets = parent / "assets"
+        subprocess.run([sys.executable, ROOT / "forge/package_release.py", target, binary, assets], check=True)
+        archive = assets / f"forge-croft-{target}.tar.gz"
+        with tarfile.open(archive) as package:
+            if "croft" not in package.getnames() or "src" in package.getnames() or "Cargo.toml" in package.getnames():
+                raise RuntimeError("release package must contain a prebuilt executable and runtime assets")
         mock_bin = parent / "download-tools"
         mock_bin.mkdir()
         downloader = mock_bin / "curl"
         downloader.write_text(
-            '#!/bin/sh\ncase "$*" in *https://codeload.github.com/cascad/forge-croft/tar.gz/forge-test*) ;;'
-            ' *) exit 2;; esac\nfor output do :; done\ncp "$FORGE_SMOKE_ARCHIVE" "$output"\n'
+            '#!/bin/sh\nfor url do case "$url" in https:*) break;; esac; done\n'
+            'case "$url" in "https://github.com/cascad/forge-croft/releases/$CHANNEL/$ASSET"'
+            '|"https://github.com/cascad/forge-croft/releases/$CHANNEL/$ASSET.sha256") ;; *) exit 2;; esac\n'
+            'for output do :; done\ncp "$ASSETS/${url##*/}" "$output"\n'
         )
         downloader.chmod(0o755)
-        env = {**os.environ, "PATH": f"{mock_bin}:{os.environ['PATH']}", "FORGE_SMOKE_ARCHIVE": str(archive)}
-        result = subprocess.run(["bash", str(bootstrap), *installer[2:], "--ref", "forge-test",
-                                 "--binary", str(binary), "--yes"],
-                                env=env, capture_output=True, text=True, timeout=20)
-        if result.returncode:
-            raise RuntimeError(result.stdout + result.stderr)
+        for name in ("cargo", "rustup", "cc", "pkg-config"):
+            stub = mock_bin / name
+            stub.write_text('#!/bin/sh\ntouch "$BUILD_ATTEMPT"\nexit 1\n')
+            stub.chmod(0o755)
+        attempted = parent / "unexpected-build"
+        env = {**os.environ, "PATH": f"{mock_bin}:{os.environ['PATH']}", "CARGO_HOME": str(parent / "empty-cargo"),
+               "ASSETS": str(assets), "ASSET": archive.name, "BUILD_ATTEMPT": str(attempted)}
+        script = (ROOT / "install.sh").read_text()
+
+        uname = mock_bin / "uname"
+        uname.write_text('#!/bin/sh\ncase "$1" in -s) echo "$TEST_OS";; -m) echo "$TEST_ARCH";; esac\n')
+        uname.chmod(0o755)
+        for system, machine, expected in (("Darwin", "arm64", "aarch64-apple-darwin"),
+                                          ("Darwin", "x86_64", "x86_64-apple-darwin"),
+                                          ("Linux", "aarch64", "aarch64-unknown-linux-musl"),
+                                          ("Linux", "x86_64", "x86_64-unknown-linux-musl")):
+            plan = subprocess.check_output(["bash", "-s", "--", "--check", "--no-wezterm"], input=script,
+                                           env={**env, "TEST_OS": system, "TEST_ARCH": machine}, text=True)
+            if f"/latest/download/forge-croft-{expected}.tar.gz" not in plan:
+                raise RuntimeError(f"wrong release asset for {system} {machine}: {plan}")
+        uname.unlink()
+
+        def run_download(options: list[str], *extra: str, channel: str = "latest/download",
+                         error: str = "") -> None:
+            result = subprocess.run(["bash", "-s", "--", *options, "--yes", *extra], input=script,
+                                    env={**env, "CHANNEL": channel}, cwd=parent, capture_output=True,
+                                    text=True, timeout=60)
+            if (result.returncode != 0) != bool(error) or error not in result.stderr or attempted.exists():
+                raise RuntimeError(result.stdout + result.stderr)
+
+        clean = parent / "download-install"
+        clean_cmd = parent / "download-bin"
+        run_download(["--prefix", str(clean), "--command-dir", str(clean_cmd), "--no-wezterm"])
+        if subprocess.check_output([clean_cmd / "forge-croft", "--version"]) != version:
+            raise RuntimeError("release install did not launch the downloaded executable")
+        subprocess.run([clean_cmd / "forge-croft", "uninstall", "--yes"], check=True, capture_output=True)
+        run_download(installer[2:], "--ref", "forge-v1-test", channel="download/forge-v1-test")
+        with archive.open("ab") as stream:
+            stream.write(b"corrupt")
+        run_download(installer[2:], error="Checksum mismatch")
+        archive.unlink()
+        run_download(installer[2:], error="No downloadable Forge binary")
         if current.read_text() != release or len(list((prefix / "releases").iterdir())) != 1:
             raise RuntimeError("reinstalling the same bundle created a new release")
         if config_file.read_text() != custom_config or "Local demo edit" not in demo_file.read_text():

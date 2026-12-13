@@ -4,28 +4,19 @@
 
 ## Установка
 
-**Forge Croft Setup** показывает источник, путь установки и требования. В мастере можно установить или обновить Croft, проверить требования или выйти. В обычную установку на macOS и Windows входит WezTerm. После установки команда `forge-croft` открывает текущую папку, `forge-croft --demo` открывает демо, а `forge-croft --wezterm --demo` запускает его в отдельном окне с комплектным профилем Forge. Вместо `--demo` можно передать путь к проекту.
+Для работы над IDE из клона запускайте `bash forge/croft.sh --dev .` или `.\forge-croft.cmd --dev .`. Скрипт собирает текущие исходники и сразу открывает этот репозиторий. [Запуск из клона](#запуск-из-клона)
 
-### Linux и macOS
+### Готовая IDE для Linux и macOS
 
-Из клона Forge Croft запустите мастер.
-
-```bash
-bash ./install.sh
-```
-
-Чтобы поставить опубликованную ветку `forge` с GitHub без предварительного клонирования, скачайте и запустите входной скрипт.
+Пользовательская установка и обновление используют один и тот же однострочник.
 
 ```bash
-curl -fLo forge-croft-setup.sh https://raw.githubusercontent.com/cascad/forge-croft/forge/install.sh
-bash forge-croft-setup.sh
+curl -fsSL https://github.com/cascad/forge-croft/releases/latest/download/install.sh | bash -s -- --yes
 ```
 
-Установщик собирает Croft для текущей машины с Cargo.lock и версией Rust из `rust-toolchain.toml`. Если rustup отсутствует, мастер установит его для текущего пользователя. Для сборки на Linux нужны C-компилятор, Git и `pkg-config`. Мастер умеет поставить недостающее через APT, DNF, Pacman или Zypper после подтверждения. На macOS нужны Xcode Command Line Tools и `pkg-config`. Если установка Command Line Tools открыла окно macOS, завершите её и запустите мастер повторно. [Установка Rust](https://rust-lang.github.io/rustup/installation/index.html) · [WezTerm для macOS](https://wezterm.org/install/macos.html) · [WezTerm для Linux](https://wezterm.org/install/linux.html)
+Setup выбирает архив для Linux или macOS и архитектуры x86_64 или ARM64, сверяет SHA-256 и запускает проверку комплектного бинарника. В архиве лежат IDE, профили Croft и WezTerm, шрифты и демо одного выпуска. Для загрузки нужны Bash, curl, tar и sha256sum или shasum. При отсутствии архива или ошибке контрольной суммы обновление завершается ошибкой, активный выпуск сохраняется. Rust и компилятор нужны разработчику для сборки из клона.
 
-Проект явно выбирает профиль rustup `minimal` и добавляет перечисленные в `rust-toolchain.toml` компоненты. Эта настройка применяется и при сборке из клона, и в установленном демо. На Apple Silicon такой набор исключает `miri` и `rustc-codegen-cranelift`, которые входят в профиль `complete` и недоступны для закреплённого релиза. [Профили rustup](https://rust-lang.github.io/rustup/concepts/profiles.html)
-
-`bash ./install.sh --check` проверяет требования без установки. Для автоматического запуска есть `--yes`, для разрешения системных пакетов добавьте `--install-deps`. Параметр `--ref` выбирает ветку, тег или SHA форка на GitHub, даже если входной скрипт запускается из клона. `--binary FILE` устанавливает готовый бинарник Croft для текущей ОС и архитектуры вместе с профилем, демо и шрифтами из выбранного источника.
+После установки `forge-croft .` открывает текущий каталог, `forge-croft doctor .` проверяет установку и проект, `forge-croft --wezterm .` запускает отдельное окно с профилем Forge, а `forge-croft --demo` открывает пример. Для выбора конкретного опубликованного тега передайте установщику `--ref forge-v…`.
 
 На macOS установщик переиспользует существующий WezTerm из `PATH`, `/Applications` или `~/Applications`. Если его нет, установщик вызывает `brew install --cask wezterm`. Для установки Croft без добавления WezTerm используйте `--no-wezterm`. На Linux терминал ставится через пакетный менеджер дистрибутива при необходимости. [Установка WezTerm на macOS](https://wezterm.org/install/macos.html) · [Установка на Linux](https://wezterm.org/install/linux.html)
 
@@ -33,19 +24,13 @@ bash forge-croft-setup.sh
 
 ### Windows с WSL2
 
-Из PowerShell в клоне Forge Croft запустите мастер. По умолчанию он использует дистрибутив `Ubuntu`. Существующий дистрибутив можно выбрать через `-Distribution`.
+В PowerShell на машине с Ubuntu WSL2 выполните однострочник. Windows-лаунчер передаёт установку гостевой системе. Она получает готовый Linux-бинарник для архитектуры WSL.
 
 ```powershell
-.\install.ps1 -InstallSystemDependencies -AddToPath
+& ([scriptblock]::Create((Invoke-RestMethod https://github.com/cascad/forge-croft/releases/latest/download/install.ps1))) -Yes -AddToPath
 ```
 
-Для установки с GitHub без клонирования скачайте PowerShell-скрипт и запустите его в отдельном процессе.
-
-```powershell
-$forgeSetup = Join-Path $env:TEMP 'forge-croft-setup.ps1'
-Invoke-WebRequest https://raw.githubusercontent.com/cascad/forge-croft/forge/install.ps1 -OutFile $forgeSetup
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File $forgeSetup -InstallSystemDependencies -AddToPath
-```
+Из клона ту же установку выполняет `.\install.ps1 -Yes -AddToPath`. Другой установленный дистрибутив выбирается флагом `-Distribution`.
 
 Если Ubuntu ещё не установлена, запустите мастер с `-InstallWsl`. После установки один раз откройте Ubuntu, создайте пользователя и повторите обычный запуск мастера. Мастер использует установленный Windows WezTerm или добавляет его через WinGet. Для установки Croft без добавления WezTerm используйте `-SkipWezTerm`. `-Check` проверяет требования, `-Yes` запускает мастер без выбора пункта. [Установка WSL](https://learn.microsoft.com/windows/wsl/install) · [WezTerm для Windows](https://wezterm.org/install/windows.html)
 
@@ -82,18 +67,18 @@ Doctor проверяет активную версию, запуск бинар
 На Mac и Linux для старой установки или повреждённой команды можно выполнить `bash ./install.sh --uninstall` из обновлённого клона. Для нестандартных каталогов укажите те же `--prefix` и `--command-dir`, что при установке. Команды ниже выполняются из корня клона на тестовом Mac.
 
 ```bash
-bash ./install.sh --yes --install-deps
+bash ./install.sh --yes
 forge-croft doctor .
 forge-croft --wezterm --demo
 # После закрытия окна
 forge-croft uninstall --yes
-bash ./install.sh --yes --install-deps
+bash ./install.sh --yes
 forge-croft doctor .
 ```
 
 Для Windows из PowerShell доступны `.\install.ps1 -Uninstall -Yes` и повторный `.\install.ps1 -Yes -AddToPath`. Старый Windows-лаунчер сначала обновите через Setup. Если установщик ещё не добавил команду в PATH, используйте полный путь из строки **Command**.
 
-Проекты, рабочий клон, WezTerm, Homebrew, Rust, WSL и общие инструменты в `~/.croft` можно использовать после удаления. Кэш новой сборки Setup хранится внутри установки. Сборка из клона, прежние версии Setup и явно заданный `CARGO_TARGET_DIR` могут использовать отдельный каталог. Для переноса личных настроек до удаления скопируйте `config/croft/` из пути **Installation**, включая именованные профили и `config.local.json`.
+Проекты, рабочий клон, WezTerm, Homebrew, Rust, WSL и общие инструменты в `~/.croft` можно использовать после удаления. Установка готового бинарника обходится без кэша Cargo. У сборки из клона и прежних версий Setup может быть отдельный каталог сборки. Для переноса личных настроек до удаления скопируйте `config/croft/` из пути **Installation**, включая именованные профили и `config.local.json`.
 
 ### Тесты установки на каждой платформе
 
@@ -117,7 +102,21 @@ python3 -B forge/smoke.py --install-only
 
 Автоматическая проверка запускает Setup на пустом каталоге, проверяет установленную команду и doctor, затем намеренно ломает профиль и указатель версии. Она проверяет JSONC, повторную установку из тестового архива, сохранение настроек и отклонение нерабочего обновления. Windows-сценарий дополнительно проверяет запуск через `forge-croft.cmd`, испорченные настройки лаунчера и восстановление шрифта после переустановки. Полный `--smoke` с `tmux` добавляет проверку открытия файла из установленной IDE. [Поведенческие проверки](#быстрая-проверка-регрессий)
 
+### Как выпустить бинарники
+
+Тег вида `forge-v0.2.202-1` на нужном коммите запускает сборку четырёх платформ в GitHub Actions. Например, для первого выпуска сопровождающий выполняет `git tag forge-v0.2.202-1` и `git push origin forge-v0.2.202-1`. После успешной сборки workflow публикует четыре архива с их SHA-256 и оба установщика в одном GitHub Release. Однострочники начинают работать после первой публикации. До неё для проверки используется команда из клона.
+
 ## Запуск из клона
+
+На Linux, macOS или внутри WSL из корня клона выполните:
+
+```bash
+bash forge/croft.sh --dev .
+```
+
+В Windows PowerShell используйте `.\forge-croft.cmd --dev .`. Путь после `--dev` выбирает открываемый проект. Без пути откроется демо. При каждом запуске Cargo проверяет изменения и пересобирает затронутый код. После успешной сборки IDE запускается в текущем терминале с конфигом клона в `.forge/`. Ошибка сборки возвращает управление в оболочку. Для запуска уже собранного экземпляра достаточно `bash forge/croft.sh .` или `.\forge-croft.cmd .`.
+
+Для разработки нужны rustup, системный C-компилятор, Git и pkg-config. На macOS установите Xcode Command Line Tools (`xcode-select --install`) и pkg-config (`brew install pkg-config`). В Ubuntu или WSL пакеты доступны через `sudo apt install build-essential pkg-config git`. Версию Rust и профиль `minimal` задаёт `rust-toolchain.toml`. [Установка rustup](https://rustup.rs/)
 
 Из PowerShell в корне репозитория откройте отдельное окно WezTerm с профилем Forge Croft
 

@@ -22,6 +22,7 @@ on:
   push:
     tags:
       - "v*"
+      - "forge-v*"
   # Dispatched on a branch, this builds the matrix without publishing, to
   # prove a tag would work before cutting one. Dispatched on a tag ref, what
   # publish-crate.yml does every PUBLISH_EVERY versions because a tag pushed
@@ -176,6 +177,38 @@ jobs:
             dist/croft-${{ matrix.target }}.cdx.json
             dist/croft-${{ matrix.target }}.cdx.json.sha256
           if-no-files-found: error
+
+  forge-release:
+    name: Publish Forge installers and binaries
+    if: startsWith(github.ref, 'refs/tags/forge-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: staged
+      - name: Assemble packages from the four verified builds
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+            name="croft-$target"
+            (cd "staged/$name" && sha256sum -c "$name.tar.gz.sha256")
+            tar -xzf "staged/$name/$name.tar.gz" "$name/croft"
+            python3 forge/package_release.py "$target" "$name/croft" dist
+          done
+          (cd dist && sha256sum -c ./*.sha256)
+      - name: Publish the complete Forge release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "Forge Croft $GITHUB_REF_NAME" \
+            --notes "Prebuilt Forge Croft for Linux, Ubuntu WSL and macOS (x86_64 and ARM64)." \
+            install.sh install.ps1 dist/*
 
   publish:
     name: publish the release

@@ -1,5 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
+if /i "%~1"=="--dev" goto dev
 if /i "%~1"=="--build" goto build
 if /i "%~1"=="--smoke" goto smoke
 if /i "%~1"=="--wezterm" goto wezterm
@@ -17,6 +18,15 @@ exit /b %errorlevel%
 
 :build
 wsl.exe --distribution Ubuntu --cd "%~dp0." --exec bash forge/croft.sh --build
+exit /b %errorlevel%
+
+:dev
+if not "%~3"=="" exit /b 2
+if "%~2"=="" (
+  wsl.exe --distribution Ubuntu --cd "%~dp0." --exec bash forge/croft.sh --dev
+) else (
+  wsl.exe --distribution Ubuntu --cd "%~dp0." --exec bash forge/croft.sh --dev --windows-project "%~f2"
+)
 exit /b %errorlevel%
 
 :smoke

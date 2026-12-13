@@ -2,15 +2,13 @@
 set -euo pipefail
 
 repo=cascad/forge-croft
-ref=forge
+ref=""
 prefix="${XDG_DATA_HOME:-$HOME/.local/share}/forge-croft"
 command_dir="$HOME/.local/bin"
 binary=""
 source_dir=""
 yes=0
 check=0
-system_deps=0
-remote=0
 skip_wezterm=0
 uninstall=0
 
@@ -21,12 +19,11 @@ Usage: bash install.sh [OPTIONS]
   --check             Report requirements without installing
   --uninstall         Remove this installation, including settings, demo and state
   --yes               Run the install plan without prompting
-  --install-deps      Allow the system package manager to install missing build tools
   --no-wezterm        Skip installing WezTerm on macOS
-  --ref REF           Get a branch, tag or commit from cascad/forge-croft (default: forge)
+  --ref TAG           Install a specific forge-v* release (default: latest)
   --prefix DIR        Installation data (default: XDG_DATA_HOME/forge-croft)
   --command-dir DIR   Place the launcher here (default: ~/.local/bin)
-  --binary FILE       Use an already built Croft binary for this platform
+  --binary FILE       Use a local binary with this checkout's assets for testing
 EOF
 }
 
@@ -39,12 +36,12 @@ while (($#)); do
         --yes) yes=1; shift ;;
         --check) check=1; shift ;;
         --uninstall) uninstall=1; shift ;;
-        --install-deps) system_deps=1; shift ;;
+        --install-deps) shift ;; # Compatibility with older setup commands.
         --no-wezterm) skip_wezterm=1; shift ;;
         --ref|--prefix|--command-dir|--binary)
             [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1"
             case "$1" in
-                --ref) ref="$2"; remote=1 ;;
+                --ref) ref="$2" ;;
                 --prefix) prefix="$2" ;;
                 --command-dir) command_dir="$2" ;;
                 --binary) binary="$2" ;;
@@ -53,26 +50,18 @@ while (($#)); do
         *) die "Unknown option: $1" ;;
     esac
 done
-[[ $ref =~ ^[[:alnum:]][[:alnum:]._/-]*$ && /$ref/ != */../* && /$ref/ != */./* ]] ||
-    die "Invalid source ref: $ref"
+[[ -z $ref || $ref =~ ^forge-v[0-9][A-Za-z0-9._-]*$ ]] || die "Expected a Forge release tag (forge-v...), got $ref"
 platform=$(uname -s)
 case "$platform" in
     Linux|Darwin) ;;
     *) die "Use install.ps1 on Windows. Unsupported Unix platform: $platform" ;;
 esac
 
-if ((!remote)) && [[ -f ${BASH_SOURCE[0]:-} ]]; then
-    checkout=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-    if [[ -f $checkout/Cargo.toml && -f $checkout/forge/croft.sh ]]; then
-        source_dir="$checkout"
-    fi
-fi
 [[ $prefix == /* ]] || prefix="$PWD/$prefix"
 [[ $command_dir == /* ]] || command_dir="$PWD/$command_dir"
 [[ -z $binary || $binary == /* ]] || binary="$PWD/$binary"
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 launcher="$command_dir/forge-croft"
-source_label="${source_dir:-https://github.com/$repo/tree/$ref}"
 
 owns_launcher() {
     [[ -f $launcher && ! -L $launcher ]] &&
@@ -142,34 +131,35 @@ mac_wezterm_available() {
            -x $HOME/Applications/WezTerm.app/Contents/MacOS/wezterm ]]
 }
 
-missing_system() {
-    local cmd
-    missing=""
-    if [[ -z $binary ]]; then
-        for cmd in cc git pkg-config; do
-            command -v "$cmd" >/dev/null 2>&1 || missing+=" $cmd"
-        done
-        if [[ $platform == Darwin ]] && ! xcode-select -p >/dev/null 2>&1; then
-            missing+=" Xcode Command Line Tools"
-        fi
-    fi
-    if [[ -z $source_dir ]] || { [[ -z $binary ]] && ! command -v rustup >/dev/null 2>&1; }; then
-        command -v curl >/dev/null 2>&1 || missing+=" curl"
-    fi
-}
+if [[ -n $binary ]]; then
+    [[ -z $ref ]] || die "--binary uses local assets and cannot be combined with --ref."
+    [[ -f ${BASH_SOURCE[0]:-} ]] || die "--binary needs a local Forge checkout."
+    source_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+    [[ -f $source_dir/forge/installed-launcher.sh && -x $binary ]] || die "Expected checkout assets and an executable: $binary"
+    source_label="$binary"
+else
+    case "$(uname -m)" in
+        x86_64|amd64) arch=x86_64 ;;
+        aarch64|arm64) arch=aarch64 ;;
+        *) die "No prebuilt Forge Croft release for $platform $(uname -m)." ;;
+    esac
+    case "$platform" in
+        Darwin) target="$arch-apple-darwin" ;;
+        Linux) target="$arch-unknown-linux-musl" ;;
+    esac
+    asset="forge-croft-$target.tar.gz"
+    download="https://github.com/$repo/releases/latest/download"
+    if [[ -n $ref ]]; then download="https://github.com/$repo/releases/download/$ref"; fi
+    source_label="$download/$asset"
+    for tool in curl tar; do command -v "$tool" >/dev/null || die "Install $tool and retry."; done
+    if command -v sha256sum >/dev/null; then checksum=(sha256sum)
+    elif command -v shasum >/dev/null; then checksum=(shasum -a 256)
+    else die "Install sha256sum or shasum to verify the binary download."; fi
+fi
 
 report() {
-    printf '  Platform     %s %s\n  Source       %s\n  Install      %s\n  Command      %s\n' \
+    printf '  Platform     %s %s\n  Binary       %s\n  Install      %s\n  Command      %s\n' \
         "$platform" "$(uname -m)" "$source_label" "$prefix" "$launcher"
-    if [[ -n $missing ]]; then printf '  Missing     %s\n' "$missing"; fi
-    if [[ -z $binary ]]; then
-        if ! command -v rustup >/dev/null 2>&1; then
-            printf '  Rust         Install rustup for this user\n'
-        fi
-        printf '  Build        Cargo with the source toolchain and lockfile\n'
-    else
-        printf '  Binary       %s\n' "$binary"
-    fi
     if [[ $platform == Darwin ]]; then
         if mac_wezterm_available; then
             printf '  WezTerm      Reuse the installed application\n'
@@ -186,45 +176,14 @@ report() {
     fi
 }
 
-admin() {
-    if [[ $(id -u) == 0 ]]; then "$@"; else sudo "$@"; fi
-}
-
-install_system_dependencies() {
-    step "Installing missing system requirements"
-    if [[ $platform == Darwin ]]; then
-        if ! xcode-select -p >/dev/null 2>&1; then
-            xcode-select --install
-            die "Rerun after Command Line Tools finish installing."
-        fi
-        command -v brew >/dev/null 2>&1 || die "Install pkg-config (brew install pkg-config) and retry."
-        brew install pkg-config
-    elif command -v apt-get >/dev/null 2>&1; then
-        admin apt-get update
-        admin apt-get install -y build-essential pkg-config git curl ca-certificates
-    elif command -v dnf >/dev/null 2>&1; then
-        admin dnf install -y gcc gcc-c++ make pkgconf-pkg-config git curl ca-certificates
-    elif command -v pacman >/dev/null 2>&1; then
-        admin pacman -S --needed --noconfirm base-devel pkgconf git curl ca-certificates
-    elif command -v zypper >/dev/null 2>&1; then
-        admin zypper --non-interactive install gcc gcc-c++ make pkg-config git curl ca-certificates
-    else
-        die "Install the missing requirements with your system package manager and retry."
-    fi
-}
-
 if [[ -t 1 ]]; then printf '\n\033[1;36m  FORGE CROFT\033[0m  /  Setup\n\n'
 else printf '\n  FORGE CROFT  /  Setup\n\n'; fi
-missing_system
 report
 if ((check)); then
-    [[ -z $binary || -x $binary ]] || die "Binary is not executable: $binary"
-    [[ -z $missing ]] || exit 1
     if [[ $platform == Darwin ]] && ((!skip_wezterm)) && ! mac_wezterm_available; then
         command -v brew >/dev/null 2>&1 || exit 1
     fi
-    [[ -n $binary ]] || command -v rustup >/dev/null 2>&1
-    exit $?
+    exit 0
 fi
 if ((!yes)); then
     ( : </dev/tty ) 2>/dev/null || die "Use --yes in a non-interactive session."
@@ -236,16 +195,6 @@ if ((!yes)); then
         0) exit 0 ;;
         *) die "Unknown selection: $answer" ;;
     esac
-fi
-if [[ -n $missing ]]; then
-    if ((!system_deps && !yes)); then
-        read -r -p '  Install the missing system packages? [y/N] ' answer </dev/tty
-        [[ $answer != [yY] ]] || system_deps=1
-    fi
-    ((system_deps)) || die "Install the missing requirements or pass --install-deps."
-    install_system_dependencies
-    missing_system
-    [[ -z $missing ]] || die "Still missing:$missing"
 fi
 if [[ $platform == Darwin ]] && ((!skip_wezterm)) && ! mac_wezterm_available; then
     command -v brew >/dev/null 2>&1 ||
@@ -296,25 +245,20 @@ done
 printf '%s\n' "$launcher" > "$prefix/.forge-owner"
 mkdir -p "$prefix/releases"
 
-if [[ -z $source_dir ]]; then
-    step "Downloading source from $repo ($ref)"
-    curl -fLsS --retry 2 "https://codeload.github.com/$repo/tar.gz/$ref" -o "$staging/source.tar.gz"
-    source_dir="$staging/source"
-    mkdir "$source_dir"
-    tar -xzf "$staging/source.tar.gz" -C "$source_dir" --strip-components=1
-fi
-[[ -f $source_dir/Cargo.toml && -f $source_dir/forge/installed-launcher.sh && -f $source_dir/forge/installer-doctor.sh ]] ||
-    die "This source does not contain the Forge Croft installer."
-
 if [[ -z $binary ]]; then
-    if ! command -v rustup >/dev/null 2>&1; then
-        step "Installing rustup for this user"
-        curl -fLsS --retry 2 https://sh.rustup.rs -o "$staging/rustup.sh"
-        sh "$staging/rustup.sh" -y --profile minimal --default-toolchain none --no-modify-path
-    fi
-    step "Building Croft"
-    binary="$staging/croft"
-    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$prefix/build-cache}" FORGE_CROFT_BINARY="$binary" bash "$source_dir/forge/croft.sh" --build
+    step "Downloading $asset"
+    curl -fLsS --retry 2 "$download/$asset" -o "$staging/$asset" ||
+        die "No downloadable Forge binary at $download/$asset. Check the release and retry."
+    curl -fLsS --retry 2 "$download/$asset.sha256" -o "$staging/$asset.sha256" ||
+        die "Missing checksum for $asset."
+    read -r expected filename < "$staging/$asset.sha256"
+    [[ $expected =~ ^[0-9a-f]{64}$ && $filename == "$asset" ]] || die "Invalid checksum for $asset."
+    actual=$("${checksum[@]}" < "$staging/$asset")
+    [[ ${actual%% *} == "$expected" ]] || die "Checksum mismatch for $asset."
+    source_dir="$staging/bundle"
+    mkdir "$source_dir"
+    tar -xzf "$staging/$asset" -C "$source_dir"
+    binary="$source_dir/croft"
 fi
 [[ -x $binary ]] || die "Binary is not executable: $binary"
 version=$("$binary" --version) || die "Cannot run Croft on this platform: $binary"

@@ -5,6 +5,13 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 binary="${FORGE_CROFT_BINARY:-$root/.forge/bin/croft}"
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
+if [[ ${1:-} == --dev ]]; then
+    shift
+    if [[ ${1:-} == --windows-project && $# == 2 ]]; then set -- "$(wslpath -a -u "$2")"; fi
+    [[ $# -le 1 ]] || { echo 'Usage: bash forge/croft.sh --dev [DIRECTORY]' >&2; exit 2; }
+    bash "$root/forge/croft.sh" --build
+fi
+
 if [[ ${1:-} == --build ]]; then
     cd -- "$root"
     target=${CARGO_TARGET_DIR:-$HOME/.cache/forge-croft/target}
