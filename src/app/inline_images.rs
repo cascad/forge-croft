@@ -2252,12 +2252,7 @@ pub(super) fn write_inline_images<'a>(
     pictures: impl IntoIterator<Item = (u16, u16, &'a [u8])>,
     cursor_on: bool,
 ) {
-    static WEZTERM_CONPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let wezterm_conpty = *WEZTERM_CONPTY.get_or_init(|| {
-        std::env::var_os("WSL_DISTRO_NAME").is_some()
-            && std::env::var("TERM_PROGRAM").as_deref() == Ok("WezTerm")
-            && std::env::var_os("SSH_TTY").is_none()
-    });
+    let wezterm_conpty = wezterm_conpty();
     let _ = write!(out, "\x1b[?25l\x1b[s");
     for (cell_x, cell_y, payload) in pictures {
         let _ = write_positioned_image(out, cell_x, cell_y, payload, wezterm_conpty);

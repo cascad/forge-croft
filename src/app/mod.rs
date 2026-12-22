@@ -6025,12 +6025,6 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-/// DEC private mode 2026, synchronized output: the terminal shows nothing a
-/// frame draws until the frame ends, then all of it at once, so a repaint
-/// never appears half done. Terminals without it ignore the mode.
-const BEGIN_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026h";
-const END_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026l";
-
 type CroftTerminal = Terminal<CrosstermBackend<CountingWriter>>;
 
 pub fn run(
@@ -6303,7 +6297,7 @@ pub fn run(
     {
         use std::io::Write;
         let backend = terminal.backend_mut();
-        let _ = backend.write_all(END_SYNCHRONIZED_UPDATE);
+        let _ = backend.write_all(end_frame_seq());
         let _ = backend.flush();
     }
     if kbd_enhanced {
@@ -6558,7 +6552,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // it, goes up as one update.
             {
                 use std::io::Write;
-                let _ = terminal.backend_mut().write_all(BEGIN_SYNCHRONIZED_UPDATE);
+                let _ = terminal.backend_mut().write_all(begin_frame_seq());
             }
             // If the welcome OSC-1337 image was painted earlier and the
             // user has just opened a file, wipe the screen so iTerm drops
@@ -6769,7 +6763,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             {
                 use std::io::Write;
                 let backend = terminal.backend_mut();
-                let _ = backend.write_all(END_SYNCHRONIZED_UPDATE);
+                let _ = backend.write_all(end_frame_seq());
                 let _ = backend.flush();
             }
             if std::mem::take(&mut first_frame) {

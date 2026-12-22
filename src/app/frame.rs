@@ -3,6 +3,29 @@
 
 use super::*;
 
+/// Fit only the final display cells, before ratatui compares frames. ConPTY
+/// counts VS15 in rust-analyzer's Run/Debug labels and combining marks as
+/// extra columns. Prefer the equivalent single character if it occupies the
+/// same cells. Keep emoji sequences and the original document intact.
+pub(super) fn fit_conpty_cells(buffer: &mut ratatui::buffer::Buffer) {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    for cell in &mut buffer.content {
+        let text = cell.symbol();
+        if text.len() < 3 || text.chars().nth(1).is_none() {
+            continue;
+        }
+        let mut composed = text.chars().filter(|&c| c != '\u{fe0e}').nfc();
+        if let Some(ch) = composed.next()
+            && composed.next().is_none()
+            && ch.width() == Some(text.width())
+        {
+            cell.set_char(ch);
+        }
+    }
+}
+
 /// The amber a status-bar item takes when it wants attention: the
 /// uncommitted-changes dot beside the branch, and the operation git stopped
 /// in (`main | MERGING`).
@@ -427,6 +450,9 @@ impl App {
     /// colour for a terminal that would misread one (#2661).
     pub(super) fn render_for_terminal(&mut self, frame: &mut ratatui::Frame) {
         self.render(frame);
+        if wezterm_conpty() {
+            fit_conpty_cells(frame.buffer_mut());
+        }
         self.color_depth.fit_buffer(frame.buffer_mut());
         if !self.underline_colors {
             crate::color_depth::drop_underline_colors(frame.buffer_mut());

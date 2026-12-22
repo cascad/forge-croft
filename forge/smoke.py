@@ -986,7 +986,13 @@ while header := stdin.readline():
     result = None
     if method == "initialize":
         result = {"capabilities": {"definitionProvider": True, "referencesProvider": True,
-                                   "hoverProvider": True, "textDocumentSync": 1}}
+                                   "hoverProvider": True, "textDocumentSync": 1, "codeLensProvider": {}}}
+    if method == "textDocument/codeLens":
+        result = []
+        if uri.endswith("/src/main.rs"):
+            result = [{"range": location(0, 3)["range"], "command": {"title": title, "command": command}}
+                      for title, command in (("▶\ufe0e Run", "rust-analyzer.runSingle"),
+                                             ("⚙\ufe0e Debug", "rust-analyzer.debugSingle"))]
     if uri.endswith("/hover-nav.rs") and method == "textDocument/hover":
         result = {"contents": {"kind": "markdown", "value": "Forge symbol documentation"}}
     if uri.endswith("/symbol-nav.rs"):
@@ -1420,12 +1426,30 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", type=Path, default=ROOT / ".forge/bin/croft")
-    parser.add_argument("--install-only", action="store_true",
-                        help="test installation and doctor without requiring tmux")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--install-only", action="store_true",
+                       help="test installation and doctor without requiring tmux")
+    group.add_argument("--wezterm-only", action="store_true",
+                       help="check the displayed editor grid in an isolated WezTerm mux")
     options = parser.parse_args()
     binary = options.binary.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"executable not found: {binary}. Build Forge Croft first")
+    if not options.install_only:
+        import wezterm_e2e
+        if wezterm_e2e.available():
+            try:
+                steps = wezterm_e2e.run(binary, fake_tools)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                print(f"FAIL WezTerm visual regression. {error}", file=sys.stderr)
+                return 1
+            print(f"OK   WezTerm editor grid, cursor, selection, yank and saved text ({steps} steps)", flush=True)
+            if options.wezterm_only:
+                return 0
+        elif options.wezterm_only:
+            parser.error("WezTerm CLI and wezterm-mux-server are required")
+        else:
+            print("SKIP WezTerm editor grid (WezTerm CLI or mux server missing)", flush=True)
     if not options.install_only and not shutil.which("tmux"):
         parser.error("tmux is required (sudo apt install tmux in Ubuntu)")
 
