@@ -2587,11 +2587,24 @@ pub(super) fn is_select_to_bracket_key(key: KeyEvent) -> bool {
         && !key.modifiers.contains(KeyModifiers::SHIFT)
 }
 
+/// WezTerm sends physical brackets. Other hosts may send х/ъ on ЙЦУКЕН.
+/// Only translate shortcut keys, never bare characters typed into a shell.
+fn navigation_char(key: KeyEvent) -> Option<char> {
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    (key.modifiers == KeyModifiers::ALT || key.modifiers == KeyModifiers::SUPER)
+        .then(|| crate::vim::russian_qwerty(c).unwrap_or(c))
+}
+
 /// VS Code "Go Back" (Ctrl+-). The kitty keyboard protocol delivers the
 /// chord as `-` + CONTROL, and `_` + CONTROL is accepted too. The legacy
 /// encoding folds Ctrl+- into 0x1F, Ctrl+/'s byte, which croft reads as
 /// Toggle Line Comment there (`legacy_ctrl_punct`, #1007).
 pub(super) fn is_navigate_back_key(key: KeyEvent) -> bool {
+    if navigation_char(key) == Some('[') {
+        return true;
+    }
     let KeyCode::Char(c) = key.code else {
         return false;
     };
@@ -2608,6 +2621,9 @@ pub(super) fn is_navigate_back_key(key: KeyEvent) -> bool {
 /// `_` + CONTROL with no SHIFT and must stay Go Back (a legacy host cannot
 /// distinguish Ctrl+- from Ctrl+Shift+-, and Back is the safer meaning).
 pub(super) fn is_navigate_forward_key(key: KeyEvent) -> bool {
+    if navigation_char(key) == Some(']') {
+        return true;
+    }
     let KeyCode::Char(c) = key.code else {
         return false;
     };
@@ -2863,7 +2879,7 @@ pub(super) fn is_terminal_close_key(key: KeyEvent) -> bool {
     cmd_w || ctrl_shift_w
 }
 
-/// `Cmd+]`: cycle to the next (right) terminal in the pane. iTerm2's
+/// `Cmd+]` / `Alt+]`: cycle to the next (right) terminal in the pane. iTerm2's
 /// GlobalKeyMap forwards it as `ESC [ 93 ; 9 u` (modifier 9 = base +
 /// Super), which crossterm decodes to `Char(']') + SUPER`. Brackets are
 /// used because every arrow option is blocked: Ctrl+arrows by macOS
@@ -2871,19 +2887,15 @@ pub(super) fn is_terminal_close_key(key: KeyEvent) -> bool {
 /// Accepts the shifted glyph `}` defensively in case a terminal pre-applies
 /// the shift.
 pub(super) fn is_terminal_cycle_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    (c == ']' || c == '}') && has_cmd(key.modifiers)
+    matches!(navigation_char(key), Some(']' | '}'))
+        || (matches!(key.code, KeyCode::Char(']' | '}')) && has_cmd(key.modifiers))
 }
 
-/// `Cmd+[`: cycle to the previous (left) terminal in the pane. Mirror of
+/// `Cmd+[` / `Alt+[`: cycle to the previous (left) terminal in the pane. Mirror of
 /// `is_terminal_cycle_key` for the reverse direction.
 pub(super) fn is_terminal_cycle_back_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    (c == '[' || c == '{') && has_cmd(key.modifiers)
+    matches!(navigation_char(key), Some('[' | '{'))
+        || (matches!(key.code, KeyCode::Char('[' | '{')) && has_cmd(key.modifiers))
 }
 
 /// Returns true if the given key event should trash the currently-selected

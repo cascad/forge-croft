@@ -1276,6 +1276,20 @@ fn every_cmd_chord_is_ctrl_off_macos_unless_linux_md_lists_it() {
             how: NoCtrl::Refused,
         },
         Row {
+            doc: "`Cmd`+`[` / `Cmd`+`]` editor history",
+            pred: "is_navigate_back_key",
+            code: &[KeyCode::Char('[')],
+            mods: &[KeyModifiers::NONE],
+            how: NoCtrl::Refused,
+        },
+        Row {
+            doc: "`Cmd`+`[` / `Cmd`+`]` editor history",
+            pred: "is_navigate_forward_key",
+            code: &[KeyCode::Char(']')],
+            mods: &[KeyModifiers::NONE],
+            how: NoCtrl::Refused,
+        },
+        Row {
             doc: "`Cmd`+`]` / `Cmd`+`[` next / previous terminal",
             pred: "is_terminal_cycle_key",
             code: &[KeyCode::Char(']'), KeyCode::Char('}')],

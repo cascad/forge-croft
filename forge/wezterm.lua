@@ -3,7 +3,8 @@ local act = wezterm.action
 local config = wezterm.config_builder()
 
 -- A window shadow can stall redraws on macOS Tahoe (wezterm/wezterm#7275).
-if wezterm.target_triple:find("apple-darwin", 1, true) then
+local macos = wezterm.target_triple:find("apple-darwin", 1, true) ~= nil
+if macos then
   config.window_decorations = "TITLE|RESIZE|MACOS_FORCE_DISABLE_SHADOW"
 end
 
@@ -76,21 +77,28 @@ config.keys = {
     mods = "CTRL|SHIFT",
     action = croft_shifted_letter("y", act.SendKey { key = "y", mods = "CTRL|SHIFT" }),
   },
-  {
-    key = "phys:LeftBracket",
-    mods = "ALT",
-    action = croft_key(croft_csi_u("[", 3), act.SendKey { key = "[", mods = "ALT" }),
-  },
-  {
-    key = "phys:RightBracket",
-    mods = "ALT",
-    action = croft_key(croft_csi_u("]", 3), act.SendKey { key = "]", mods = "ALT" }),
-  },
   { key = "PageUp", mods = "ALT", action = croft_key(act.SendString "\27[5;3~", act.SendKey { key = "PageUp", mods = "ALT" }) },
   { key = "PageDown", mods = "ALT", action = croft_key(act.SendString "\27[6;3~", act.SendKey { key = "PageDown", mods = "ALT" }) },
   { key = "phys:J", mods = "ALT", action = croft_key(croft_csi_u("j", 3), act.SendKey { key = "j", mods = "ALT" }) },
   { key = "phys:V", mods = "CTRL|SHIFT", action = act.PasteFrom "Clipboard" },
   { key = "phys:X", mods = "CTRL|SHIFT", action = act.ActivateCopyMode },
 }
+
+-- A legacy Alt+[ is just ESC [, the start of a CSI sequence. Send a complete
+-- key event for both directions, independent of the current keyboard layout.
+local function bind_brackets(mods, modifier)
+  for physical, char in pairs { LeftBracket = "[", RightBracket = "]" } do
+    table.insert(config.keys, {
+      key = "phys:" .. physical,
+      mods = mods,
+      action = croft_key(croft_csi_u(char, modifier), act.SendKey { key = char, mods = mods }),
+    })
+  end
+end
+
+bind_brackets("ALT", 3)
+if macos then
+  bind_brackets("CMD", 9)
+end
 
 return config

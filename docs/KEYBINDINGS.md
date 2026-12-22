@@ -678,6 +678,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `@`{a-z} / `@@` (vim Normal) | Replay a register, or repeat the last macro; `3@a` runs it three times. Replay aborts on the first key that errors; a replay longer than 100,000 keys is refused |
 | Command Palette "Macro: Start/Stop Recording" | The same recorder without vim mode; its macro is the one Replay Last and `@@` run. Registers and the palette share one store |
 | Command Palette "Macro: Replay Last" / "Macro: Replay N Times…" | Replay once, or prompt for a count. Replay aborts on the first key that errors; a replay longer than 100,000 keys is refused |
+| `Alt+[` / `Alt+]` or `Cmd+[` / `Cmd+]` | Go Back / Go Forward in the editor. The Forge WezTerm profile sends physical bracket keys on both English and Russian layouts. |
 | `Ctrl`+`-` | Go Back: return to the location before the last navigation jump or file switch (also on the editor right-click menu) |
 | `Ctrl`+`Shift`+`-` | Go Forward along the trail Go Back walked. Terminals without the extended keyboard protocol send `Ctrl`+`-`; use the palette there |
 | `Cmd+K` `Cmd+Q` | Go to Last Edit Location: jump to the most recent edit across the open editors |
@@ -1173,7 +1174,7 @@ Disabling takes effect immediately: a disabled PDF/CSV viewer opens that file ty
 | `Cmd+C` / `Ctrl+Shift+c` | Copy the terminal's selection (on a remote session, to the clipboard of the machine you are typing at). In a program that tracks the mouse, **Shift+drag** selects |
 | `Cmd+T` / `Ctrl+Shift+t` | Open another terminal beside the current one (each has its own PTY, scrollback, selection) |
 | `Cmd+W` / `Ctrl+Shift+w` | Close the active terminal (no-op when one is left; `Ctrl+T` hides the pane) |
-| `Cmd+]` / `Cmd+[` | Cycle to the next / previous terminal (or click one). Palette: "Terminal: Focus Next Terminal" / "Terminal: Focus Previous Terminal", from any pane |
+| `Cmd+]` / `Cmd+[` or `Alt+]` / `Alt+[` | Cycle to the next / previous terminal when the shell has focus. The palette offers "Terminal: Focus Next Terminal" / "Terminal: Focus Previous Terminal" from any pane. |
 | Click the `⌄` caret (beside `+`) | Open the terminal profile menu: pick a shell (from `/etc/shells` + `$SHELL`) to launch a new pane |
 | `Cmd+K` `R` | Rename the active terminal pane (a blank name clears it, restoring the auto label) |
 | `Cmd+K` `K` | Clear the active terminal's screen and scrollback |

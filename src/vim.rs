@@ -27,6 +27,17 @@ use std::collections::BTreeMap;
 const RUSSIAN_KEYS: &str = "ёйцукенгшщзхъфывапролджэячсмитьбюЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ";
 const QWERTY_KEYS: &str = "`qwertyuiop[]asdfghjkl;'zxcvbnm,.~QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>";
 
+/// Physical QWERTY position when the terminal reports a Russian character.
+pub(crate) fn russian_qwerty(c: char) -> Option<char> {
+    if c.is_ascii() {
+        return None;
+    }
+    RUSSIAN_KEYS
+        .chars()
+        .zip(QWERTY_KEYS.chars())
+        .find_map(|(russian, qwerty)| (russian == c).then_some(qwerty))
+}
+
 /// High-level mode shown in the status bar and used to decide whether keys
 /// reach the underlying editor (Insert) or are interpreted (everything else).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,15 +503,11 @@ impl VimState {
     pub(crate) fn command_key(&self, mut key: KeyEvent) -> KeyEvent {
         if let KeyCode::Char(c) = key.code
             && (key.modifiers - (KeyModifiers::SHIFT | KeyModifiers::CONTROL)).is_empty()
-            && let Some(mapped) = self.command_keys.get(&c).copied().or_else(|| {
-                if c.is_ascii() {
-                    return None;
-                }
-                RUSSIAN_KEYS
-                    .chars()
-                    .zip(QWERTY_KEYS.chars())
-                    .find_map(|(russian, qwerty)| (russian == c).then_some(qwerty))
-            })
+            && let Some(mapped) = self
+                .command_keys
+                .get(&c)
+                .copied()
+                .or_else(|| russian_qwerty(c))
         {
             key.code = KeyCode::Char(mapped);
         }

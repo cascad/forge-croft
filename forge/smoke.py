@@ -409,11 +409,17 @@ def check_navigation_history(demo: Demo) -> None:
         if file == "nav-origin.txt":
             demo.send_text("0ll")
             on_screen(demo, "Ln 1, Col 3")
-    demo.send_text("\x1b[91;3u")
-    on_screen(demo, "FORGE_NAV_ORIGIN")
-    on_screen(demo, "Ln 1, Col 3")
-    demo.send_text("\x1b[93;3u")
-    on_screen(demo, "FORGE_NAV_TARGET")
+    demo.send_text("0l")
+    on_screen(demo, "Ln 1, Col 2")
+    # CSI-u from the Forge profile, and hosts reporting the active layout.
+    for modifier in (3, 9):  # Alt, Cmd
+        for back, forward in ("[]", "хъ"):
+            demo.send_text(f"\x1b[{ord(back)};{modifier}u")
+            on_screen(demo, "FORGE_NAV_ORIGIN")
+            on_screen(demo, "Ln 1, Col 3")
+            demo.send_text(f"\x1b[{ord(forward)};{modifier}u")
+            on_screen(demo, "FORGE_NAV_TARGET")
+            on_screen(demo, "Ln 1, Col 2")
 
 
 def check_save_on_quit(demo: Demo) -> None:
@@ -451,6 +457,10 @@ def check_symbol_navigation(demo: Demo) -> None:
     demo.send_text("3G0l")
     on_screen(demo, "Ln 3, Col 2")
     demo.send_text(alt_j)
+    on_screen(demo, "Ln 1, Col 4")
+    demo.send_text("\x1b[91;9u")
+    on_screen(demo, "Ln 3, Col 2")
+    demo.send_text("\x1b[93;9u")
     on_screen(demo, "Ln 1, Col 4")
 
     demo.send_text("ll")
@@ -1457,7 +1467,7 @@ def main() -> int:
         ("Vim text objects, nested selections and substitute", check_vim_text_objects),
         ("Vim dd and p use the terminal clipboard without Linux helpers", check_vim_clipboard),
         ("Auto Save writes edits after a pause", check_auto_save),
-        ("Alt bracket keys navigate back and forward in code", check_navigation_history),
+        ("Alt/Cmd brackets navigate back and forward on EN and RU layouts", check_navigation_history),
         ("Alt+J jumps to a definition or offers references", check_symbol_navigation),
         ("Vim Ctrl+D and Ctrl+U scroll the editor by half a screen", check_vim_half_page),
         ("Vim gl shows line diagnostics and focuses their scrollable hover", check_vim_hover),

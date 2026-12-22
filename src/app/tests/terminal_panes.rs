@@ -1330,19 +1330,17 @@ fn add_button_wins_over_terminal_splitter_on_same_row() {
 }
 
 #[test]
-fn terminal_cycle_still_requires_super_off_termux() {
-    assert!(is_terminal_cycle_key(key(
-        KeyCode::Char(']'),
-        KeyModifiers::SUPER
-    )));
-    assert!(!is_terminal_cycle_key(key(
-        KeyCode::Char(']'),
-        KeyModifiers::CONTROL
-    )));
-    assert!(is_terminal_cycle_back_key(key(
-        KeyCode::Char('['),
-        KeyModifiers::SUPER
-    )));
+fn terminal_cycle_uses_alt_or_super_brackets_off_termux() {
+    for (back, forward) in [('[', ']'), ('х', 'ъ')] {
+        for mods in [KeyModifiers::ALT, KeyModifiers::SUPER] {
+            assert!(is_terminal_cycle_back_key(key(KeyCode::Char(back), mods)));
+            assert!(is_terminal_cycle_key(key(KeyCode::Char(forward), mods)));
+        }
+        for mods in [KeyModifiers::NONE, KeyModifiers::CONTROL] {
+            assert!(!is_terminal_cycle_back_key(key(KeyCode::Char(back), mods)));
+            assert!(!is_terminal_cycle_key(key(KeyCode::Char(forward), mods)));
+        }
+    }
 }
 
 #[test]
