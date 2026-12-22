@@ -54,10 +54,6 @@ esac
 export FORGE_CROFT_DATA_DIR="$prefix"
 export FORGE_CROFT_DEMO_DIR="$prefix/demo"
 if ((open_wezterm)); then
-    wezterm=$(find_wezterm) || { printf '%s\n' 'Install WezTerm or launch without --wezterm.' >&2; exit 1; }
-    exec "$wezterm" --config-file "$app/forge/wezterm.lua" start --always-new-process -- \
-        env TERM_PROGRAM=WezTerm TERM=xterm-256color COLORTERM=truecolor \
-        FORGE_CROFT_DATA_DIR="$prefix" FORGE_CROFT_DEMO_DIR="$prefix/demo" \
-        bash "$app/forge/croft.sh" "${project[@]+"${project[@]}"}"
+    launch_wezterm "$app" "${project[@]+"${project[@]}"}"
 fi
 exec bash "$app/forge/croft.sh" "${project[@]+"${project[@]}"}"

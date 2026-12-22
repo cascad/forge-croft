@@ -5,11 +5,23 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 binary="${FORGE_CROFT_BINARY:-$root/.forge/bin/croft}"
 export PATH="$root/.forge/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
-if [[ ${1:-} == --dev ]]; then
+dev=0
+open_wezterm=0
+while (($#)); do
+    case $1 in
+        --dev) dev=1 ;;
+        --wezterm) open_wezterm=1 ;;
+        *) break ;;
+    esac
     shift
-    if [[ ${1:-} == --windows-project && $# == 2 ]]; then set -- "$(wslpath -a -u "$2")"; fi
-    [[ $# -le 1 ]] || { echo 'Usage: bash forge/croft.sh --dev [DIRECTORY]' >&2; exit 2; }
-    bash "$root/forge/croft.sh" --build
+done
+if ((dev || open_wezterm)); then
+    if [[ ${1:-} == --windows-project && $# == 2 ]]; then
+        directory=$(wslpath -a -u "$2")
+        set -- "$directory"
+    fi
+    [[ $# -le 1 && ${1:-} != --* ]] || { echo 'Usage: bash forge/croft.sh [--dev] [--wezterm] [DIRECTORY]' >&2; exit 2; }
+    if ((dev)); then bash "$root/forge/croft.sh" --build; fi
 fi
 
 if [[ ${1:-} == --build ]]; then
@@ -28,8 +40,17 @@ if [[ ${1:-} == --build ]]; then
 fi
 
 if [[ ! -x $binary ]]; then
-    echo "Build Forge Croft first: forge-croft.cmd --build" >&2
+    echo "Build Forge Croft first with bash forge/croft.sh --build" >&2
     exit 1
+fi
+
+if ((open_wezterm)); then
+    source "$root/forge/installer-doctor.sh"
+    if (($#)); then
+        directory=$(cd -- "$1" && pwd -P)
+        set -- "$directory"
+    fi
+    launch_wezterm "$root" "$@"
 fi
 
 if [[ ${1:-} == --smoke ]]; then

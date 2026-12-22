@@ -1122,6 +1122,29 @@ def check_dev_launch(parent: Path) -> None:
     if log.read_text().strip() != str(project.resolve()):
         raise RuntimeError("checkout build did not launch the requested project")
     log.unlink()
+
+    # Simulate the Windows host, then run its guest command with the real
+    # checkout launcher. Use a distro name and project path that need quoting.
+    host = cargo.parent / "wezterm.exe"
+    host.write_text('#!/bin/sh\nset -eu\nprintf "%s\\n" "$@" > "$HOST_ARGS"\n'
+                    'shift 9\nexec "$@"\n')
+    host.chmod(0o755)
+    for tool, body in (("uname", "echo Linux"), ("wslpath", 'test "$1" = -w && printf "win:%s\\n" "$2"')):
+        stub = cargo.parent / tool
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    host_args = parent / "wezterm-args"
+    wsl_env = {**env, "WSL_DISTRO_NAME": "Forge Test", "HOST_ARGS": str(host_args)}
+    for flags in (["--dev", "--wezterm"], ["--wezterm"]):
+        subprocess.run(["bash", ROOT / "forge/croft.sh", *flags, project.name],
+                       env=wsl_env, cwd=parent, check=True, capture_output=True, timeout=10)
+        args = host_args.read_text().splitlines()
+        if args[:10] != ["--config-file", f"win:{ROOT}/forge/wezterm.lua", "start", "--always-new-process",
+                         "--", "wsl.exe", "--distribution", "Forge Test", "--exec", "env"]:
+            raise RuntimeError("WSL must open the Forge profile on Windows and reuse the current distro")
+        if "TERM_PROGRAM=WezTerm" not in args or log.read_text().strip() != str(project.resolve()):
+            raise RuntimeError("the WSL guest must enable Forge shortcuts and open the requested project")
+        log.unlink()
     failed.touch()
     if not subprocess.run(cmd, env=env, cwd=parent, capture_output=True).returncode or log.exists():
         raise RuntimeError("checkout launched an old binary after a build failure")

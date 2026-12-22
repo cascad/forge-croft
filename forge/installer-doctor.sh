@@ -13,6 +13,27 @@ find_wezterm() {
     return 1
 }
 
+# Used by both the checkout and the installed launcher. Only the profile
+# path crosses into Windows. The IDE and its project stay in the same distro.
+launch_wezterm() {
+    local app=$1 wezterm profile="$1/forge/wezterm.lua"
+    shift
+    local -a host=()
+    if [[ -n ${WSL_DISTRO_NAME:-} && $(uname -s) == Linux ]] && wezterm=$(command -v wezterm.exe); then
+        profile=$(wslpath -w "$profile")
+        host=(wsl.exe --distribution "$WSL_DISTRO_NAME" --exec)
+    elif ! wezterm=$(find_wezterm); then
+        echo 'Install WezTerm or launch without --wezterm.' >&2
+        return 1
+    fi
+    exec "$wezterm" --config-file "$profile" start --always-new-process -- \
+        "${host[@]+"${host[@]}"}" env TERM_PROGRAM=WezTerm TERM=xterm-256color COLORTERM=truecolor \
+        FORGE_CROFT_DATA_DIR="${FORGE_CROFT_DATA_DIR:-$app/.forge}" \
+        FORGE_CROFT_DEMO_DIR="${FORGE_CROFT_DEMO_DIR:-$app/forge/demo}" \
+        FORGE_CROFT_BINARY="${FORGE_CROFT_BINARY:-$app/.forge/bin/croft}" \
+        bash "$app/forge/croft.sh" "$@"
+}
+
 check_mac_shadow() {
     local output
     # Some WezTerm versions fall back to defaults after a Lua error and still
