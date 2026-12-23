@@ -43,38 +43,121 @@ try {
         }
     }
 
+    function Test-CheckoutMenu([string]$stub) {
+        $menuDir = Join-Path $fixture 'Menu Test'
+        New-Item -ItemType Directory -Path $menuDir | Out-Null
+        Copy-Item -LiteralPath (Join-Path $checkout 'forge-croft.cmd') -Destination $menuDir
+        Copy-Item -LiteralPath $stub -Destination (Join-Path $menuDir 'wsl.exe')
+        $previousPath = $env:Path
+        Push-Location -LiteralPath $menuDir
+        try {
+            $env:Path = "$menuDir;$previousPath"
+            # Run the actual cmd menu with an isolated WSL stub. The stub
+            # leaves the same files the updater and the builder create.
+            foreach ($case in @(
+                @{ Key = '0'; Expected = '' }
+                @{ Key = '2'; Expected = '--update-wezterm|--build|--wezterm' }
+                @{ Key = '1'; Expected = '--shell' }
+                @{ Key = '3'; Expected = '--wezterm .' }
+            )) {
+                $output = $case.Key | & .\forge-croft.cmd
+                $actions = @($output -match '^stub wsl ' -replace '^stub wsl ', '')
+                if ($LASTEXITCODE -ne 0 -or ($actions -join '|') -ne $case.Expected) {
+                    throw "Menu selection $($case.Key) routed to $actions. Expected $($case.Expected)."
+                }
+            }
+        } finally {
+            $env:Path = $previousPath
+            Pop-Location
+        }
+    }
+
     function Test-WezTermSetup {
-        # Isolate host detection and WinGet. The real WSL install still runs.
+        # Exercise the real ZIP import and installer without a network or GUI.
+        $source = Join-Path $fixture 'download'
+        $app = Join-Path $source 'WezTerm-windows-test'
+        New-Item -ItemType Directory -Force -Path $app | Out-Null
+        $build = Join-Path $fixture 'mock.ps1'
+        @'
+param([string]$Out)
+Add-Type -OutputAssembly $Out -OutputType ConsoleApplication -TypeDefinition @"
+[assembly: System.Reflection.AssemblyInformationalVersion("1.22.250204002")]
+public class TestTerminal {
+    public static void Main(string[] args) {
+        if (System.IO.Path.GetFileName(System.Reflection.Assembly.GetExecutingAssembly().Location) == "wsl.exe") {
+            int script = System.Array.IndexOf(args, "forge/croft.sh");
+            string action = args[script + 1];
+            string file = action == "--build" ? ".forge/bin/croft" :
+                action == "--update-wezterm" ? ".forge/wezterm/forge-archive.sha256" : null;
+            if (file != null) {
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file));
+                System.IO.File.WriteAllText(file, "fixture");
+            }
+            System.Console.WriteLine("stub wsl " + System.String.Join(" ", args, script + 1, args.Length - script - 1));
+        } else if (args.Length != 0 && args[0] == "--config-file") {
+            System.Console.WriteLine(System.String.Join("\n", args));
+        } else {
+            System.Console.WriteLine("WezTerm fixture");
+        }
+    }
+}
+"@
+'@ | Set-Content -LiteralPath $build -Encoding Ascii
+        $exe = Join-Path $app 'wezterm.exe'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $build $exe
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build the WezTerm test fixture.' }
+        Test-CheckoutMenu $exe
+        foreach ($name in 'OpenConsole.exe','conpty.dll','wezterm-gui.exe','wezterm-mux-server.exe') {
+            Copy-Item -LiteralPath $exe -Destination (Join-Path $app $name)
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $mockArchive = Join-Path $fixture 'bundle.zip'
+        [IO.Compression.ZipFile]::CreateFromDirectory($source, $mockArchive)
+        $log = Join-Path $fixture 'download.log'
+        $badHash = $false
+        function Invoke-WebRequest {
+            param($Uri, [switch]$UseBasicParsing, $OutFile)
+            Add-Content -LiteralPath $log -Value $Uri
+            if ($Uri -like '*/WezTerm-windows-nightly.zip.sha256') {
+                $hash = if ($badHash) { '0' * 64 } else { (Get-FileHash -LiteralPath $mockArchive).Hash }
+                Set-Content -LiteralPath $OutFile -Value $hash -Encoding Ascii
+            } elseif ($Uri -like '*/WezTerm-windows-nightly.zip') {
+                Copy-Item -LiteralPath $mockArchive -Destination $OutFile
+            } else { throw "Unexpected download: $Uri" }
+        }
         function Get-Command {
             [CmdletBinding()]
             param([string]$Name)
             if ($Name -ne 'wezterm.exe') { Microsoft.PowerShell.Core\Get-Command @PSBoundParameters }
         }
-        function winget.exe {
-            if (($args -join ' ') -notlike 'install --exact --id Wez.WezTerm --source winget*') {
-                throw "Unexpected WinGet arguments: $args"
-            }
-            Add-Content -LiteralPath $wingetLog -Value 'Wez.WezTerm'
-            $app = Join-Path $env:ProgramFiles 'WezTerm'
-            New-Item -ItemType Directory -Force -Path $app | Out-Null
-            New-Item -ItemType File -Path (Join-Path $app 'wezterm.exe') | Out-Null
-            $global:LASTEXITCODE = 0
-        }
         $originalProgramFiles = $env:ProgramFiles
-        $wingetLog = Join-Path $fixture 'winget.log'
         try {
             $env:ProgramFiles = Join-Path $fixture 'Program Files'
             & $installer @options -Check
-            if ((Test-Path -LiteralPath $options.InstallPath) -or (Test-Path -LiteralPath $wingetLog)) {
+            if ((Test-Path -LiteralPath $options.InstallPath) -or (Test-Path -LiteralPath $log)) {
                 throw 'Check performed an installation.'
             }
             & $installer @options -SkipWezTerm
-            if (Test-Path -LiteralPath $wingetLog) { throw '-SkipWezTerm invoked WinGet.' }
+            if (Test-Path -LiteralPath $log) { throw '-SkipWezTerm downloaded an archive.' }
             & $installer @options
             & $installer @options
-            if (@(Get-Content -LiteralPath $wingetLog).Count -ne 1) {
+            if (@(Get-Content -LiteralPath $log).Count -ne 2) {
                 throw 'Windows setup should install WezTerm once and reuse it on reinstall.'
             }
+            $badHash = $true
+            try {
+                & $installer @options -InstallWezTerm
+                throw 'Accepted an invalid WezTerm checksum.'
+            } catch {
+                if ($_.Exception.Message -notlike '*WezTerm SHA256 mismatch*') { throw }
+            }
+            Test-Doctor 0 'ConPTY 1.22.250204002'
+            $badHash = $false
+            $component = Join-Path $options.InstallPath 'wezterm\conpty.dll'
+            Remove-Item -LiteralPath $component
+            Test-Doctor 1 'Portable WezTerm needs a working ConPTY pair'
+            & $installer @options
+            if (-not (Test-Path -LiteralPath $component)) { throw 'Reinstall did not repair ConPTY.' }
         } finally {
             $env:ProgramFiles = $originalProgramFiles
         }
@@ -88,6 +171,11 @@ try {
     Test-Doctor 0 'Windows and WSL installation is ready.'
 
     $settings = Get-Content -LiteralPath $settingFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $shellArgs = & $launcher --shell $fixture
+    if ($LASTEXITCODE -ne 0 -or ($shellArgs -join '|') -ne
+        "--config-file|$($settings.wezterm)|start|--always-new-process|--|wsl.exe|--distribution|$Distribution|--cd|$fixture") {
+        throw "The installed Windows launcher did not open a shell with the Forge profile: $shellArgs"
+    }
     Set-Content -LiteralPath $settingFile -Value '{ broken JSON' -Encoding ASCII
     Test-Doctor 1 'Windows launcher settings'
     $settings | ConvertTo-Json | Set-Content -LiteralPath $settingFile -Encoding UTF8

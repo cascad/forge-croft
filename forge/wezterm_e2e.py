@@ -17,6 +17,10 @@ DISTRO = os.environ.get("WSL_DISTRO_NAME")
 SUFFIX = ".exe" if DISTRO else ""
 CLI = "wezterm" + SUFFIX
 SERVER = "wezterm-mux-server" + SUFFIX
+PORTABLE = ROOT / ".forge/wezterm"
+if DISTRO and (PORTABLE / "forge-archive.sha256").is_file():
+    CLI = str(PORTABLE / CLI)
+    SERVER = str(PORTABLE / SERVER)
 DEMO = """fn main() {
     let count = 1;
     let label = "demo";
@@ -64,7 +68,8 @@ def private_mux(project: Path, guest: list[str]):
             return subprocess.check_output([CLI, *conf, "cli", "--no-auto-start", "--prefer-mux", *args],
                                            stderr=subprocess.PIPE, timeout=5, env=env).decode()
 
-        server = subprocess.Popen([SERVER, *conf, "--", *guest], env=env, cwd=ROOT if DISTRO else project,
+        cwd = ROOT if DISTRO else project
+        server = subprocess.Popen([SERVER, *conf, "--cwd", host_path(cwd), "--", *guest], env=env, cwd=cwd,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         pane = None
         try:
@@ -77,9 +82,13 @@ def private_mux(project: Path, guest: list[str]):
                     panes = json.loads(cli("list", "--format", "json"))
                 except subprocess.CalledProcessError:
                     continue  # socket not ready
-                if len(panes) == 1 and project.name in panes[0]["title"]:
-                    pane = str(panes[0]["pane_id"])
-                    break
+                if len(panes) == 1:
+                    candidate = str(panes[0]["pane_id"])
+                    # Modern ConPTY can keep "wslhost.exe" as the title.
+                    # The Explorer root carries the same random project name.
+                    if project.name in panes[0]["title"] or project.name in cli("get-text", "--pane-id", candidate):
+                        pane = candidate
+                        break
             if pane is None:
                 raise RuntimeError("WezTerm did not open the isolated demo")
             yield cli, pane
@@ -178,6 +187,76 @@ def check_grid(cli, pane: str, document: Path) -> int:
     return steps
 
 
+def check_completion(cli, pane: str, home: Path, document: Path) -> int:
+    labels = r"forge(?:Alpha|Bravo|Charlie)"
+    selected = re.compile(rf"▎[^\S\n]+.*?({labels})")
+    steps = 0
+
+    def step(keys: str, expected: str | None, row: int, col: int, *, mode="INSERT") -> None:
+        nonlocal steps
+        if keys:
+            cli("send-text", "--pane-id", pane, "--no-paste", "--", keys)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            frame = cli("get-text", "--pane-id", pane)
+            lines = frame.splitlines()
+            choices = selected.findall(frame)
+            origin = next(((line.index("fn main() {"), y) for y, line in enumerate(lines)
+                           if "fn main() {" in line), None)
+            if (choices == ([] if expected is None else [expected])
+                    and "Search files by name" not in frame and "Untitled-" not in frame
+                    and origin and f"Ln {row}, Col {col} " in lines[-1] and mode in lines[-1]):
+                state = json.loads(cli("list", "--format", "json"))[0]
+                if (state["cursor_x"], state["cursor_y"]) == (origin[0] + col - 1, origin[1] + row - 1):
+                    steps += 1
+                    return
+            time.sleep(0.05)
+        raise RuntimeError(f"completion after {keys!r}: expected {expected!r} at {row}:{col}, "
+                           f"got {choices} and {frame.splitlines()[-1].strip()!r}")
+
+    deadline = time.monotonic() + 5
+    while not (home / "completion-lsp-open").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("completion fixture did not open the document in LSP")
+        time.sleep(0.05)
+
+    # CSI-u is the Ctrl+Space event sent by the Forge WezTerm profile.
+    step("2GA\x1b[32;5u", "forgeAlpha", 2, 10)
+    step("\x0e", "forgeBravo", 2, 10)  # Ctrl+N
+    step("\x10", "forgeAlpha", 2, 10)  # Ctrl+P
+    step(f"\x1b[{ord('т')};5u", "forgeBravo", 2, 10)
+    step(f"\x1b[{ord('з')};5u", "forgeAlpha", 2, 10)
+    step("\t", None, 2, 15)
+    # Starting a word in Insert automatically opens the same popup.
+    step("\x1b", None, 2, 14, mode="NORMAL")
+    step("3GAf", "forgeAlpha", 3, 6)
+    step("\x0e", "forgeBravo", 3, 6)
+    step("\x10", "forgeAlpha", 3, 6)
+    step(f"\x1b[{ord('т')};5u", "forgeBravo", 3, 6)
+    step(f"\x1b[{ord('з')};5u", "forgeAlpha", 3, 6)
+    step("\x1b", None, 3, 6)  # dismiss the popup and stay in Insert
+    cli("send-text", "--pane-id", pane, "--no-paste", "--", "\x10")
+    deadline = time.monotonic() + 5
+    while "Search files by name" not in cli("get-text", "--pane-id", pane):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Ctrl+P must open Quick Open after dismissing completion")
+        time.sleep(0.05)
+    steps += 1
+    step("\x1b", None, 3, 6)
+    step("\x1b[32;5u", "forgeAlpha", 3, 6)
+    step(f"\x1b[{ord('т')};5u", "forgeBravo", 3, 6)
+    step("\r", None, 3, 15)
+    step("\x1b", None, 3, 14, mode="NORMAL")
+    cli("send-text", "--pane-id", pane, "--no-paste", "--", ":w\r")
+    expected_text = "fn main() {\n    forgeAlpha\n    forgeBravo\n}\n"
+    deadline = time.monotonic() + 5
+    while document.read_text(encoding="utf-8") != expected_text:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("saved text differs after accepting suggestions with Tab and Enter")
+        time.sleep(0.05)
+    return steps
+
+
 def run(binary: Path, fake_tools) -> int:
     with tempfile.TemporaryDirectory(prefix="grid-") as tmp:
         home = Path(tmp)
@@ -199,4 +278,8 @@ def run(binary: Path, fake_tools) -> int:
         if DISTRO:
             guest.extend([f"WSL_DISTRO_NAME={DISTRO}", "LC_ALL=C.UTF-8"])
         with private_mux(project, [*guest, str(binary), ".", "--open-file", "src/main.rs"]) as (cli, pane):
-            return check_grid(cli, pane, document)
+            steps = check_grid(cli, pane, document)
+        document = project / "src/completion.rs"
+        document.write_text("fn main() {\n    forge\n    \n}\n", encoding="utf-8")
+        with private_mux(project, [*guest, str(binary), ".", "--open-file", "src/completion.rs"]) as (cli, pane):
+            return steps + check_completion(cli, pane, home, document)

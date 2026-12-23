@@ -1237,6 +1237,17 @@ impl App {
             self.handle_comment_focus_key(key);
             return Ok(());
         }
+        // A visible completion list owns Ctrl+N/P ahead of New File and
+        // Quick Open. Reuse the picker mapping for alternate layouts.
+        if self.focus == Pane::Editor
+            && self.editor_find.is_none()
+            && self.completion_popup.is_some()
+        {
+            let navigation = self.picker_navigation_key(key);
+            if navigation.code != key.code && self.handle_completion_popup_key(navigation) {
+                return Ok(());
+            }
+        }
         if matches!(key.code, KeyCode::F(1)) {
             self.open_shortcuts_modal();
             return Ok(());

@@ -1792,28 +1792,6 @@ fn frame_bytes_with(depth: crate::color_depth::ColorDepth, underline_colors: boo
     String::from_utf8_lossy(&bytes.borrow()).into_owned()
 }
 
-#[test]
-fn wezterm_conpty_fits_display_cells_without_moving_their_neighbours() {
-    use ratatui::buffer::Buffer;
-    use unicode_width::UnicodeWidthStr;
-
-    let mut buffer = Buffer::empty(Rect::new(0, 0, 32, 2));
-    let style = Style::default().add_modifier(Modifier::UNDERLINED);
-    buffer.set_string(0, 0, "▶\u{fe0e} Run | ⚙\u{fe0e} Debug", style);
-    buffer.set_string(0, 1, "е\u{308}👩‍💻!", style);
-    let before = buffer.clone();
-    super::super::frame::fit_conpty_cells(&mut buffer);
-    assert_eq!(buffer[(0, 0)].symbol(), "▶");
-    assert_eq!(buffer[(8, 0)].symbol(), "⚙");
-    assert_eq!(buffer[(0, 1)].symbol(), "ё");
-    assert_eq!(buffer[(1, 1)].symbol(), "👩‍💻");
-    assert_eq!(buffer[(3, 1)].symbol(), "!");
-    for (old, new) in before.content.iter().zip(&buffer.content) {
-        assert_eq!(old.symbol().width(), new.symbol().width());
-        assert_eq!(old.style(), new.style());
-    }
-}
-
 /// #1433: on a 256-colour terminal the frame carries no 24-bit colour
 /// sequence, only palette indexes.
 #[test]

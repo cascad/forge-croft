@@ -55,6 +55,10 @@ Building from source needs a Rust toolchain; see [INSTALL.md](docs/INSTALL.md#bu
 
 Чтобы собрать проект и открыть отдельное окно с профилем Forge, выполните `bash forge/croft.sh --dev --wezterm .`. В WSL команда запускает Windows-версию WezTerm и возвращается в тот же дистрибутив. Для уже собранного клона достаточно `bash forge/croft.sh --wezterm .`.
 
+На Windows откройте `forge-croft.cmd` без аргументов. В меню можно открыть обычную оболочку WSL, демо или репозиторий с профилем Forge. При первом запуске меню подготовит переносимый WezTerm в `.forge/wezterm`. [Меню Windows](forge/README.md#меню-windows)
+
+Если на Windows со старым WezTerm сдвигаются строки, из WSL выполните `bash forge/croft.sh --update-wezterm`, затем `bash forge/croft.sh --shell` или `bash forge/croft.sh --wezterm .`. [Обновление терминала в Windows и macOS](forge/README.md#обновление-wezterm)
+
 **Установка готовой IDE.** После публикации первого Forge Release однострочник скачивает бинарники Croft и zoxide для вашей ОС и архитектуры вместе с профилями и шрифтами. В Windows поиск проектов через zoxide работает внутри WSL сразу после установки. Для запуска Rust и Cargo не требуются.
 
 В терминале macOS или Linux выполните

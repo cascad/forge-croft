@@ -58,6 +58,7 @@ config.keys = {
   },
   { key = "phys:E", mods = "CTRL", action = act.SendKey { key = "e", mods = "CTRL" } },
   { key = "phys:T", mods = "CTRL", action = act.SendKey { key = "t", mods = "CTRL" } },
+  { key = "phys:Space", mods = "CTRL", action = croft_key(croft_csi_u(" ", 5), act.SendKey { key = "Space", mods = "CTRL" }) },
   { key = "phys:U", mods = "CTRL", action = croft_key(croft_csi_u("u", 5), act.SendKey { key = "u", mods = "CTRL" }) },
   { key = "phys:D", mods = "CTRL", action = croft_key(croft_csi_u("d", 5), act.SendKey { key = "d", mods = "CTRL" }) },
   {

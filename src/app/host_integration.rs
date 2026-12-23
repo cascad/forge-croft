@@ -5,36 +5,6 @@
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm};
 
-/// The Windows pseudo-console between a local WSL session and WezTerm
-/// interprets both text and image cursor positions before WezTerm sees them.
-pub(super) fn wezterm_conpty() -> bool {
-    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ACTIVE.get_or_init(|| {
-        std::env::var_os("WSL_DISTRO_NAME").is_some()
-            && std::env::var("TERM_PROGRAM").as_deref() == Ok("WezTerm")
-            && std::env::var_os("SSH_TTY").is_none()
-    })
-}
-
-/// DEC 2026 presents the diff and overlays together. Ratatui addresses rows
-/// explicitly. In ConPTY a zero-width character can count as a cell, so an
-/// implicit wrap would move every following row. Limit DECAWM to the frame.
-pub(super) fn begin_frame_seq() -> &'static [u8] {
-    if wezterm_conpty() {
-        b"\x1b[?2026h\x1b[?7l"
-    } else {
-        b"\x1b[?2026h"
-    }
-}
-
-pub(super) fn end_frame_seq() -> &'static [u8] {
-    if wezterm_conpty() {
-        b"\x1b[?7h\x1b[?2026l"
-    } else {
-        b"\x1b[?2026l"
-    }
-}
-
 /// Why Help: Update croft must not check for a release itself (#1844),
 /// for the same reasons the startup check stays off: a remote-launched
 /// croft is updated by the croft that launched it, and
@@ -1835,9 +1805,6 @@ pub(super) fn reexec_binary_path(
 pub(super) fn restore_host_terminal_state() {
     use std::io::Write;
     let mut out = stdout();
-    if wezterm_conpty() {
-        let _ = out.write_all(b"\x1b[?7h");
-    }
     let _ = out.write_all(TERMINAL_RESTORE_SEQ);
     let _ = out.flush();
 }
@@ -1966,8 +1933,8 @@ pub(super) fn install_terminal_restore_panic_hook() {
                 return;
             }
             let _ = disable_raw_mode();
-            restore_host_terminal_state();
             let mut out = stdout();
+            let _ = out.write_all(TERMINAL_RESTORE_SEQ);
             let _ = out.write_all(b"\x1b[?25h");
             let _ = out.flush();
             original(info);

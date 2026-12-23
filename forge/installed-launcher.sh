@@ -8,7 +8,7 @@ if [[ ${0##*/} == zoxide ]]; then
 fi
 
 if [[ ${1:-} == --help ]]; then
-    printf '%s\n' 'Forge Croft' 'forge-croft [--wezterm] [DIRECTORY | --demo] | --version | doctor [DIRECTORY] | uninstall [--yes]'
+    printf '%s\n' 'Forge Croft' 'forge-croft [--wezterm] [DIRECTORY | --demo] | --shell [DIRECTORY] | --version | doctor [DIRECTORY] | uninstall [--yes]'
     exit 0
 fi
 
@@ -31,6 +31,9 @@ if ! valid_release "$release"; then
     exit 1
 fi
 app="$prefix/releases/$release"
+if [[ ${1:-} == --shell ]]; then
+    launch_wezterm "$app" "$@"
+fi
 if [[ ${1:-} == --version ]]; then
     exec "$app/.forge/bin/croft" --version
 fi

@@ -969,6 +969,8 @@ while header := stdin.readline():
     uri = params.get("textDocument", {}).get("uri", "")
     if method == "textDocument/didOpen" and uri.endswith("/symbol-nav.rs"):
         (Path.home() / "symbol-lsp-open").touch()
+    if method == "textDocument/didOpen" and uri.endswith("/completion.rs"):
+        (Path.home() / "completion-lsp-open").touch()
     if method == "textDocument/didOpen" and uri.endswith("/hover-nav.rs"):
         message = "\n".join(["FORGE_HOVER_START", *[f"detail {i}" for i in range(39)],
                              "FORGE_HOVER_END"])
@@ -986,7 +988,11 @@ while header := stdin.readline():
     result = None
     if method == "initialize":
         result = {"capabilities": {"definitionProvider": True, "referencesProvider": True,
-                                   "hoverProvider": True, "textDocumentSync": 1, "codeLensProvider": {}}}
+                                   "hoverProvider": True, "textDocumentSync": 1, "codeLensProvider": {},
+                                   "completionProvider": {"triggerCharacters": ["."]}}}
+    if method == "textDocument/completion":
+        result = [{"label": label, "kind": 6} for label in
+                  ("forgeAlpha", "forgeBravo", "forgeCharlie")] if uri.endswith("/completion.rs") else []
     if method == "textDocument/codeLens":
         result = []
         if uri.endswith("/src/main.rs"):
@@ -1073,6 +1079,12 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
     args = (home / "wezterm.log").read_text().splitlines()
     if args[:2] != ["--config-file", str(profile)] or "MACOS_FORCE_DISABLE_SHADOW" not in profile.read_text():
         raise RuntimeError("macOS launch must use the installed profile with the shadow flag")
+    subprocess.run([command_dir / "forge-croft", "--shell", str(home)],
+                   env=env, check=True, capture_output=True)
+    if (home / "wezterm.log").read_text().splitlines() != [
+        "--config-file", str(profile), "start", "--always-new-process", "--cwd", str(home)
+    ]:
+        raise RuntimeError("installed --shell should open the configured terminal in the requested directory")
 
     (home / "bad-shadow").touch()
     result = subprocess.run([*setup, "--yes"], env=env, capture_output=True, text=True)
@@ -1133,6 +1145,7 @@ def check_dev_launch(parent: Path) -> None:
     # checkout launcher. Use a distro name and project path that need quoting.
     host = cargo.parent / "wezterm.exe"
     host.write_text('#!/bin/sh\nset -eu\nprintf "%s\\n" "$@" > "$HOST_ARGS"\n'
+                    'if [ "$9" = --cd ]; then exit 0; fi\n'
                     'shift 9\nexec "$@"\n')
     host.chmod(0o755)
     for tool, body in (("uname", "echo Linux"), ("wslpath", 'test "$1" = -w && printf "win:%s\\n" "$2"')):
@@ -1151,6 +1164,20 @@ def check_dev_launch(parent: Path) -> None:
         if "TERM_PROGRAM=WezTerm" not in args or log.read_text().strip() != str(project.resolve()):
             raise RuntimeError("the WSL guest must enable Forge shortcuts and open the requested project")
         log.unlink()
+    portable = Path(env["FORGE_CROFT_DATA_DIR"]) / "wezterm"
+    portable.mkdir(parents=True)
+    (portable / "forge-archive.sha256").touch()
+    shutil.copy2(host, portable / host.name)
+    host.unlink()  # The shell must use the portable build without a WezTerm on PATH.
+    for args, cwd in (([], project), ([project.name], parent)):
+        subprocess.run(["bash", ROOT / "forge/croft.sh", "--shell", *args],
+                       env={**wsl_env, "FORGE_CROFT_BINARY": str(parent / "unbuilt")},
+                       cwd=cwd, check=True, capture_output=True, timeout=10)
+        if host_args.read_text().splitlines() != [
+            "--config-file", f"win:{ROOT}/forge/wezterm.lua", "start", "--always-new-process",
+            "--", "wsl.exe", "--distribution", "Forge Test", "--cd", str(project.resolve())
+        ] or log.exists():
+            raise RuntimeError("--shell should launch a regular WSL shell without starting Croft")
     failed.touch()
     if not subprocess.run(cmd, env=env, cwd=parent, capture_output=True).returncode or log.exists():
         raise RuntimeError("checkout launched an old binary after a build failure")
@@ -1443,7 +1470,7 @@ def main() -> int:
             except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                 print(f"FAIL WezTerm visual regression. {error}", file=sys.stderr)
                 return 1
-            print(f"OK   WezTerm editor grid, cursor, selection, yank and saved text ({steps} steps)", flush=True)
+            print(f"OK   WezTerm editor grid, Vim edits and completion navigation ({steps} steps)", flush=True)
             if options.wezterm_only:
                 return 0
         elif options.wezterm_only:
