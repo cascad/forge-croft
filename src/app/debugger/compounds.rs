@@ -44,7 +44,7 @@ impl App {
         // Resolve first: a compound naming a configuration no
         // launch.json declares is a config error worth
         // reporting now, separately from the unbuilt feature.
-        // The un-deduped list: `debug_configs` is the picker's
+        // The un-deduped list: `debug.configs` is the picker's
         // display list and drops a lower-precedence duplicate by
         // name, which is the very entry a `.vscode` compound
         // naming that name has to bind.
@@ -160,7 +160,7 @@ impl App {
                 cfg.answers.extend(compound.answers.clone());
                 // One member has no siblings to stop, so its `stopAll` is set
                 // false rather than inherited from whatever ran before.
-                self.debug_stop_all = false;
+                self.debug.stop_all = false;
                 match compound.pre_launch_task.clone() {
                     // #318: the compound's own task runs
                     // first, and the member starts only if it
@@ -255,15 +255,15 @@ impl App {
         // every validation, spawn and attach failure alike, so reporting
         // `Launched` unconditionally counted members that never started and
         // made "N of M started" name an N the user does not have.
-        let before = self.debug_sessions.len();
+        let before = self.debug.sessions.len();
         let building = self.pending_cargo_launches.len();
-        let preparing = self.pending_python_debug.len();
+        let preparing = self.parked_setup_launches();
         self.launch_resolved_into_set(rc);
-        if self.debug_sessions.len() > before {
+        if self.debug.sessions.len() > before {
             MemberOutcome::Launched
         } else if self.pending_cargo_launches.len() > building {
             MemberOutcome::Building
-        } else if self.pending_python_debug.len() > preparing {
+        } else if self.parked_setup_launches() > preparing {
             MemberOutcome::Preparing
         } else {
             MemberOutcome::Failed
@@ -283,7 +283,7 @@ impl App {
         stop_all: bool,
     ) {
         self.debug_stop();
-        self.pending_debug_launch = None;
+        self.supersede_waiting_launches();
         let root = self.active_workspace_root();
         let tasks = crate::tasks::discover_tasks(&root);
         let task = match crate::tasks::find_task(tasks, task_label) {
@@ -387,108 +387,143 @@ impl App {
         stop_all: bool,
     ) {
         self.debug_stop();
-        self.debug_post_tasks.clear();
+        self.debug.post_tasks.clear();
         // Set only here, once the old set is gone: a compound refused before
         // this point leaves the running set untouched, and must leave its
         // `stopAll` out of it too (#567).
-        self.debug_stop_all = stop_all;
+        self.debug.stop_all = stop_all;
         // A launch supersedes any older one still parked behind its task:
         // left in place, that task's exit would launch its config and stop
         // this set (#567). The task-gated path reaches here via `take()`, so
         // this only ever drops a STALE parking.
-        self.pending_debug_launch = None;
-        self.debug_build = None;
+        self.supersede_waiting_launches();
+        self.debug.build = None;
         let total = members.len();
+        let mut started = 0usize;
         let mut building: Vec<String> = Vec::new();
         let mut preparing: Vec<String> = Vec::new();
         let mut unrun: Vec<String> = Vec::new();
         for cfg in members {
             match self.launch_member_into_set(&cfg) {
-                MemberOutcome::Launched => {}
+                MemberOutcome::Launched => started += 1,
                 MemberOutcome::Building => building.push(cfg.name.clone()),
                 MemberOutcome::Preparing => preparing.push(cfg.name.clone()),
                 MemberOutcome::TaskUnrun => unrun.push(cfg.name.clone()),
                 MemberOutcome::Failed => {}
             }
         }
-        if preparing.is_empty() {
-            self.report_compound_start(&compound, total, &unrun, &building, "building", None);
-        } else {
-            preparing.extend(building);
-            self.report_compound_start(&compound, total, &unrun, &preparing, "preparing", None);
-            self.pending_python_debug.push(Box::new(move |app, result| {
-                let building: Vec<_> = app
-                    .pending_cargo_launches
-                    .iter()
-                    .map(|(_, cfg, _, _)| cfg.name.clone())
-                    .collect();
-                app.report_compound_start(
-                    &compound,
-                    total,
-                    &unrun,
-                    &building,
-                    "building",
-                    result.as_ref().err(),
-                );
-            }));
-        }
-    }
-
-    fn report_compound_start(
-        &mut self,
-        compound: &str,
-        total: usize,
-        unrun: &[String],
-        pending: &[String],
-        action: &str,
-        setup_error: Option<&anyhow::Error>,
-    ) {
-        let started = self.debug_sessions.len();
-        let mut suffix = String::new();
-        if !unrun.is_empty() {
-            suffix.push_str(&format!(
-                " · {} needs its preLaunchTask run first",
-                unrun.join(", ")
-            ));
-        }
-        if let Some(err) = setup_error {
-            suffix.push_str(&format!(" · debugpy setup failed: {err:#}"));
-        }
-        if started == 0 && pending.is_empty() {
-            self.debug_compound = None;
-            self.debug_error(format!(
-                "compound \"{compound}\" started no sessions{suffix}"
-            ));
-            return;
-        }
-        self.debug_compound = Some(compound.to_string());
-        self.run_debug.feedback_is_error = started + pending.len() != total;
-        let progress = if pending.is_empty() {
+        // A member croft declined to launch without its own task is named
+        // on every line that reports the set, the waiting ones included: the
+        // user has to run that task themselves.
+        let skipped = if unrun.is_empty() {
             String::new()
         } else {
-            format!(" · {action} {}", pending.join(", "))
+            format!(" ({} needs its preLaunchTask run first)", unrun.join(", "))
         };
+        if started == 0 && building.is_empty() && !preparing.is_empty() {
+            // Every member that could start waits for its debugger to be
+            // set up (#2803): each joins the set when that is done.
+            self.debug.compound = Some(compound.clone());
+            let waiting = format!(
+                "setting up the debugger for {} \u{2014} sessions start when it is ready{skipped}",
+                preparing.join(", ")
+            );
+            self.run_debug.feedback = Some(format!("compound {compound}: {waiting}"));
+            self.run_debug.feedback_is_error = preparing.len() != total;
+            self.status = format!("compound \"{compound}\": {waiting}");
+            return;
+        }
+        if started == 0 && !building.is_empty() {
+            // Every member that could start is still building with cargo
+            // (#1392): each joins the set when its build lands.
+            self.debug.compound = Some(compound.clone());
+            // Members waiting for their debugger to be set up (#2803) join
+            // the same way, and are named with them.
+            let also = if preparing.is_empty() {
+                String::new()
+            } else {
+                format!("; setting up the debugger for {}", preparing.join(", "))
+            };
+            self.run_debug.feedback = Some(format!(
+                "compound {compound}: building {}{also} \u{2014} sessions start when cargo finishes{skipped}",
+                building.join(", ")
+            ));
+            self.run_debug.feedback_is_error = building.len() + preparing.len() != total;
+            self.status = format!(
+                "compound \"{compound}\": building {}{also} \u{2014} sessions start when cargo finishes{skipped}",
+                building.join(", ")
+            );
+            return;
+        }
         if started == 0 {
-            let msg = format!("compound \"{compound}\": 0 of {total} started{progress}{suffix}");
-            self.run_debug.feedback = Some(msg.clone());
-            self.status = msg;
+            // Nothing started. Each member has already said why, so this names
+            // the compound and, if that is the reason, the members croft
+            // declined to launch against a build it could not run.
+            let why = if unrun.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " — {} declares a preLaunchTask croft cannot run as part of a set, and starting it anyway would debug the last build",
+                    unrun.join(", ")
+                )
+            };
+            self.debug_error(format!("compound \"{compound}\" started no sessions{why}"));
             return;
         }
-        self.debug_sessions.focus(0);
-        let running = self.debug_sessions.names().join(", ");
-        let count = if started == total {
-            String::new()
+        // The FIRST member takes focus, not the last: a compound is usually
+        // written server-first, and landing the user on whichever happened to
+        // start last would put them in the wrong one.
+        self.debug.sessions.focus(0);
+        self.debug.compound = Some(compound.clone());
+        // Reveal FIRST, then write the feedback: `reveal_debug_view` runs
+        // `refresh_run_debug`, which clears `feedback` unconditionally, so
+        // doing it afterwards wiped every line built below - including the
+        // only place a skipped member is ever named - before it was drawn.
+        //
+        // Once for the compound, not once per member: each member's launch
+        // reveals the view too, and doing it per member clears the console
+        // and re-focuses the pane for every one of them.
+        self.reveal_debug_view();
+        // Name them. With one session "the debugger" was unambiguous; with
+        // several the user has to be told which are running and which one the
+        // call stack and variables belong to, or the view describes a session
+        // they cannot identify.
+        let mut running = self.debug.sessions.names().join(", ");
+        if !building.is_empty() {
+            // Not failed: they join the set when their cargo builds land.
+            running = format!("{running}; building {}", building.join(", "));
+        }
+        if !preparing.is_empty() {
+            // Not failed either: they join it once their debugger is set up.
+            running = format!(
+                "{running}; setting up the debugger for {}",
+                preparing.join(", ")
+            );
+        }
+        let started = started + building.len() + preparing.len();
+        self.run_debug.feedback = Some(if started == total {
+            format!("Debugging compound {compound}: {running}")
+        } else if unrun.is_empty() {
+            format!("Debugging compound {compound}: {running} ({started} of {total} started)")
         } else {
-            format!(" ({started} of {total} started)")
-        };
-        self.run_debug.feedback = Some(format!(
-            "Debugging compound {compound}: {running}{count}{progress}{suffix}"
-        ));
-        let focused = self.debug_sessions.focused_name().unwrap_or("?");
+            // Named, not silent: the member is absent because croft would
+            // otherwise debug an unbuilt binary, and the user has to know
+            // which one to run themselves.
+            format!(
+                "Debugging compound {compound}: {running} ({started} of {total}; {} needs its preLaunchTask run first)",
+                unrun.join(", ")
+            )
+        });
+        self.run_debug.feedback_is_error = started != total;
+        let focused = self
+            .debug
+            .sessions
+            .focused_name()
+            .unwrap_or("?")
+            .to_string();
         self.status = format!(
-            "Debugging compound {compound} — {started} session(s), showing {focused}{progress} · Shift+F5 stops all"
+            "Debugging compound {compound} — {started} session(s), showing {focused} · Shift+F5 stops all"
         );
-        self.refresh_debug_panel();
     }
 
     /// Continue a parked launch whose `preLaunchTask` has finished.
@@ -549,12 +584,11 @@ impl App {
         task_label: &str,
         member: crate::dap::configs::DebugConfig,
     ) {
-        if !self.debug_sessions.is_empty() {
+        if !self.debug.sessions.is_empty() {
             self.debug_stop();
         }
-        self.pending_debug_launch = None;
-        self.debug_build = None;
-        self.pending_python_debug.clear();
+        self.supersede_waiting_launches();
+        self.debug.build = None;
         let root = self.active_workspace_root();
         let tasks = crate::tasks::discover_tasks(&root);
         let task = match crate::tasks::find_task(tasks, task_label) {
@@ -587,20 +621,39 @@ impl App {
     /// session the view now shows, and every one still running. Without this
     /// both kept naming the ended session.
     pub(in crate::app) fn report_member_ended(&mut self, ended: &str) {
-        let running = self.debug_sessions.names().join(", ");
+        let running = self.debug.sessions.names().join(", ");
         let focused = self
-            .debug_sessions
+            .debug
+            .sessions
             .focused_name()
             .unwrap_or("?")
             .to_string();
         let what = self
-            .debug_compound
+            .debug
+            .compound
             .as_deref()
             .map_or_else(String::new, |c| format!(" compound {c}"));
         self.run_debug.feedback = Some(format!("Debugging{what}: {running} ({ended} ended)"));
         self.run_debug.feedback_is_error = false;
         self.status =
             format!("{ended} ended — showing {focused}; running: {running} · Shift+F5 stops all");
+    }
+
+    /// A member of the set ended before the rest started: they wait for
+    /// their debugger to be set up (#2803), and start when it is ready.
+    pub(in crate::app) fn report_member_ended_before_the_rest(&mut self, ended: &str) {
+        let what = self
+            .debug
+            .compound
+            .as_deref()
+            .map_or_else(String::new, |c| format!(" compound {c}"));
+        self.run_debug.feedback = Some(format!(
+            "Debugging{what}: {ended} ended; the rest start when their debugger is set up"
+        ));
+        self.run_debug.feedback_is_error = false;
+        self.status = format!(
+            "{ended} ended — the rest start when their debugger is set up · Shift+F5 stops all"
+        );
     }
 
     /// Move the UI to the session at `index` (#567). `events` holds what the
@@ -616,8 +669,8 @@ impl App {
         events: &mut Vec<crate::dap::session::DapEvent>,
     ) {
         use crate::dap::session::DapEvent;
-        let old = self.debug_sessions.focused_index();
-        if index == old || !self.debug_sessions.focus(index) {
+        let old = self.debug.sessions.focused_index();
+        if index == old || !self.debug.sessions.focus(index) {
             return;
         }
         let mut keep = Vec::new();
@@ -633,34 +686,48 @@ impl App {
             }
         }
         if let Some((_, named)) = self
-            .debug_sessions
+            .debug
+            .sessions
             .iter_named_mut_indexed()
             .find(|(i, _)| *i == old)
         {
             keep.append(&mut named.backlog);
             named.backlog = keep;
         }
-        *events = self.debug_sessions.take_focused_backlog();
+        *events = self.debug.sessions.take_focused_backlog();
+        self.clear_debug_handles();
+        self.watch_vals.clear();
+        self.watch_prev.clear();
+        if let Some(session) = self.debug.sessions.focused_mut()
+            && session.selected_frame.is_some()
+        {
+            // Rebuild the watch list for this session, even if it was
+            // already stopped before the switch.
+            session.take_watch_refresh();
+            self.refresh_watches();
+        }
         // The arrow belongs to the session that was focused; the phase pass
         // after the event loop redraws it for the new one.
-        self.editor.stop_line = None;
+        self.debug.revealed_stop = None;
+        self.clear_all_stop_lines();
     }
 
     /// Debug: Switch Session (#567): focus the next member of a compound, so
     /// one stopped in the background can be inspected. Its queued events
     /// replay on the next poll.
     pub(in crate::app) fn switch_debug_session(&mut self) {
-        if self.debug_sessions.len() < 2 {
+        if self.debug.sessions.len() < 2 {
             self.status = String::from("Only one debug session is running");
             return;
         }
-        let next = (self.debug_sessions.focused_index() + 1) % self.debug_sessions.len();
+        let next = (self.debug.sessions.focused_index() + 1) % self.debug.sessions.len();
         let mut none = Vec::new();
         self.refocus_debug_session(next, &mut none);
         // Nothing drained this tick belongs to the old session here, so the
         // new session's backlog goes back to wait for the next poll.
         if let Some((_, named)) = self
-            .debug_sessions
+            .debug
+            .sessions
             .iter_named_mut_indexed()
             .find(|(i, _)| *i == next)
         {
@@ -668,11 +735,12 @@ impl App {
             named.backlog = none;
         }
         let name = self
-            .debug_sessions
+            .debug
+            .sessions
             .focused_name()
             .unwrap_or("?")
             .to_string();
-        let running = self.debug_sessions.names().join(", ");
+        let running = self.debug.sessions.names().join(", ");
         self.status = format!("Debugging {name} · running: {running}");
         self.refresh_debug_panel();
     }
@@ -685,9 +753,9 @@ impl App {
         rc: &crate::dap::configs::ResolvedConfig,
     ) {
         if let Some(task) = &rc.post_debug_task
-            && !self.debug_post_tasks.contains(task)
+            && !self.debug.post_tasks.contains(task)
         {
-            self.debug_post_tasks.push(task.clone());
+            self.debug.post_tasks.push(task.clone());
         }
     }
 
@@ -695,7 +763,7 @@ impl App {
     /// A label no tasks.json declares is reported rather than skipped, the
     /// same contract `preLaunchTask` has.
     pub(in crate::app) fn run_post_debug_tasks(&mut self) {
-        let labels = std::mem::take(&mut self.debug_post_tasks);
+        let labels = std::mem::take(&mut self.debug.post_tasks);
         if labels.is_empty() {
             return;
         }

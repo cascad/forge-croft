@@ -101,8 +101,13 @@ pub enum CliCommand {
     /// external dependency); sessions started by an older croft under dtach keep
     /// reattaching through dtach until they end.
     Attach {
-        /// Workspace folder to open (defaults to the current directory).
+        /// Workspace folder to open (defaults to the current directory), or a
+        /// live session ID shown by `croft ls`.
         path: Option<PathBuf>,
+        /// Reattach to a specific live session ID shown by `croft ls` (for
+        /// example a detached per-window session like `0db7-a1b2`).
+        #[arg(long, conflicts_with_all = ["solo", "path"])]
+        session: Option<String>,
         /// Open an independent viewport on the workspace instead of joining
         /// the shared screen: your own croft process (scroll and navigate
         /// freely) with edits to shared files replicated between
@@ -194,6 +199,10 @@ pub enum CliCommand {
         /// Workspace recorded in the session sidecar for `croft ls`.
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// End the inner croft when the last local terminal window closes
+        /// without an explicit detach (`Cmd+K Shift+Q`).
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
         /// The inner command after `--` (the real croft invocation).
         #[arg(last = true)]
         inner: Vec<String>,
@@ -250,7 +259,8 @@ pub enum CliCommand {
         /// e.g. qwen3-coder:30b).
         #[arg(long)]
         model: Option<String>,
-        /// The name this collaborator's caret wears on peers' screens.
+        /// The name this collaborator's caret wears on peers' screens
+        /// (default: "claude", or "local" for a local endpoint).
         #[arg(long)]
         name: Option<String>,
         /// A first task for the --repl driver to send once seated.
@@ -260,14 +270,49 @@ pub enum CliCommand {
         #[arg(requires = "repl", hide = true)]
         task: Option<String>,
         /// Backend that seats the pilot: "claude" (default, the claude CLI)
-        /// or "ollama" (a direct Anthropic-compatible local endpoint —
-        /// Ollama, LM Studio, llama.cpp, vLLM; requires --model).
-        #[arg(long, value_parser = ["claude", "ollama"])]
+        /// or "local" (a direct local endpoint, Anthropic- or OpenAI-style:
+        /// Ollama, LM Studio, llama.cpp, vLLM, FastFlowLM; requires --model;
+        /// "ollama" is the older spelling).
+        #[arg(long, value_parser = ["claude", "local", "ollama"])]
         provider: Option<String>,
+        /// A server from `providers.toml` in croft's config directory (implies
+        /// --provider local): its address, wire, key variable and limits.
+        /// Flags given alongside still win.
+        #[arg(long, value_name = "NAME")]
+        endpoint: Option<String>,
         /// The local endpoint for --provider ollama (implies it); defaults
         /// to http://localhost:11434.
         #[arg(long)]
         base_url: Option<String>,
+        /// The local model's context window in tokens (what the server was
+        /// started with, e.g. 131072). croft trims the oldest part of the
+        /// conversation to stay inside it and refuses a turn that cannot fit.
+        #[arg(long, value_name = "TOKENS")]
+        context: Option<usize>,
+        /// Pin the local endpoint's wire: "openai" (`/chat/completions`) or
+        /// "anthropic" (`/messages`). Without it croft tries `/messages` and
+        /// switches on a route-level 404. Recorded with the workspace.
+        #[arg(long, value_parser = ["openai", "anthropic"])]
+        api: Option<String>,
+        /// The reply cap in tokens for the local endpoint (default 8192).
+        /// Reasoning models spend it on hidden thinking; raise it when a turn
+        /// ends "reply truncated". Recorded with the workspace.
+        #[arg(long, value_name = "TOKENS")]
+        max_tokens: Option<u64>,
+        /// How hard a reasoning model thinks (`reasoning_effort` on the
+        /// OpenAI wire): "low" answers faster and leaves more of the reply cap
+        /// for the answer. Without it the model's own default applies.
+        /// Recorded with the workspace.
+        #[arg(long, value_parser = ["none", "minimal", "low", "medium", "high", "xhigh", "max"])]
+        reasoning: Option<String>,
+        /// Total seconds one turn may take before croft gives up (default
+        /// 600). Raise it for a slow local model; lower it for a cloud
+        /// endpoint to cut a dead connection short. Recorded with the
+        /// workspace.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+        #[command(flatten)]
+        sampler: Box<SamplerArgs>,
         /// Deactivate the navigator for the workspace instead.
         #[arg(long, default_value_t = false)]
         off: bool,
@@ -365,16 +410,25 @@ pub enum CliCommand {
     // Issue #617.
     /// Open a workspace inside its dev container.
     ///
-    /// Reads `.devcontainer/devcontainer.json`, builds or pulls the image,
-    /// starts (or reuses) the container, runs `postCreateCommand` once,
-    /// installs croft into it and runs it there on this terminal.
+    /// Reads `.devcontainer/devcontainer.json`, or one of
+    /// `.devcontainer/<name>/devcontainer.json` when the workspace has
+    /// several. Builds or pulls the image, starts (or reuses) that config's
+    /// container, runs `postCreateCommand` once, installs croft into it, and
+    /// runs `postAttachCommand` on each attach before opening croft.
     Devcontainer {
         /// Workspace folder (default: the current directory).
         path: Option<std::path::PathBuf>,
+        /// Which config to use. See `devcontainer::list_configs`. Leaving this
+        /// off uses the only config, or lists the names.
+        #[arg(long, value_name = "NAME")]
+        config: Option<String>,
         /// Replace the existing container, discarding changes made inside
         /// it. Without it, an edited config keeps the container and says so.
         #[arg(long, default_value_t = false)]
         rebuild: bool,
+        /// Internal. Receive a batch of user settings on stdin as the container user.
+        #[arg(long, hide = true, conflicts_with_all = ["path", "config", "rebuild"])]
+        receive_config: bool,
     },
     // Issue #346.
     /// Route a coding agent's file edits through croft for approval.
@@ -437,9 +491,9 @@ pub enum CliCommand {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Configure Ghostty for Croft: forward every croft chord (Cmd+T, Cmd+W,
-    /// Cmd+[ / Cmd+], Cmd+1..9, etc.) to croft as a CSI-u sequence instead of
-    /// letting Ghostty's own keybinds (new_tab, goto_tab, ...) swallow them.
+    /// Configure Ghostty for Croft: forward croft chords as CSI-u sequences
+    /// instead of letting Ghostty's own keybinds swallow them (`Cmd` chords on
+    /// macOS; colliding `Ctrl+Shift` chords on Linux).
     SetupGhostty {
         /// Skip confirmation prompt
         #[arg(short, long, default_value_t = false)]
@@ -498,4 +552,52 @@ pub enum CliCommand {
         #[arg(short, long, default_value_t = false)]
         yes: bool,
     },
+    /// Sign this machine into Croft Cloud so running croft instances appear in
+    /// your remote web dashboard (end-to-end encrypted).
+    Login {
+        /// Control plane URL (default: https://app.croft.software, or CROFT_CLOUD_URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Display name for this machine in the dashboard (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// E2E Vault Passphrase (prefer the interactive prompt or CROFT_VAULT_PASSPHRASE).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Do not auto-host plain `croft` launches (only sync explicit `croft attach` sessions).
+        #[arg(long, default_value_t = false)]
+        no_auto_host: bool,
+    },
+    /// Sign this machine out of Croft Cloud, revoke its device token, and stop the daemon.
+    Logout,
+    /// Show Croft Cloud sign-in and daemon status for this machine.
+    Status,
+    /// Run the background Croft Cloud connector daemon for this machine.
+    Daemon,
+}
+
+/// Sampler settings for a local endpoint. Each is sent only when set (here,
+/// in `providers.toml` or as `CROFT_PAIR_<NAME>`), and only on the wire that
+/// supports it; recorded with the workspace.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct SamplerArgs {
+    /// Sampling temperature (the Anthropic wire caps it at 1).
+    #[arg(long, value_name = "T")]
+    pub(crate) temperature: Option<f64>,
+    /// Nucleus sampling mass.
+    #[arg(long, value_name = "P")]
+    pub(crate) top_p: Option<f64>,
+    /// Top-k sampling. A vLLM/llama.cpp extension on the OpenAI wire: sent
+    /// there only because you asked for it.
+    #[arg(long, value_name = "K")]
+    pub(crate) top_k: Option<u32>,
+    /// Sampling seed (OpenAI wire; best effort, not a determinism guarantee).
+    #[arg(long, value_name = "N")]
+    pub(crate) seed: Option<u64>,
+    /// Presence penalty (OpenAI wire).
+    #[arg(long, value_name = "X", allow_negative_numbers = true)]
+    pub(crate) presence_penalty: Option<f64>,
+    /// Frequency penalty (OpenAI wire).
+    #[arg(long, value_name = "X", allow_negative_numbers = true)]
+    pub(crate) frequency_penalty: Option<f64>,
 }

@@ -118,6 +118,7 @@ impl App {
             self.show_terminal = true;
         }
         self.focus_pane(Pane::Terminal);
+        self.terminal_session_unrestored = false;
         self.save_terminal_session();
     }
 
@@ -135,6 +136,17 @@ impl App {
     /// the per-workspace session store. Called on structural changes and at
     /// quit; the default single-pane layout prunes the record instead.
     pub fn save_terminal_session(&mut self) {
+        // Never persist throwaway demo scratch paths into the session store.
+        if self.tour.is_some() {
+            return;
+        }
+        // When startup skipped restoration (e.g. `--zen`) and the user has
+        // neither revealed nor explicitly replaced the terminal panel, leave
+        // any existing saved session on disk untouched instead of pruning it
+        // with the single deferred placeholder.
+        if self.terminal_session_unrestored {
+            return;
+        }
         let root = self.workspace_root().display().to_string();
         let triggers = self.triggers.clone();
         let panes = self
@@ -164,18 +176,12 @@ impl App {
                     // ALT_SCREEN guard of its own, so the check lives here.
                     Vec::new()
                 } else {
-                    let (lines, wraps, _) = t.grid_lines_wrapped();
-                    let end = lines
-                        .iter()
-                        .rposition(|l| !l.trim().is_empty())
-                        .map_or(0, |i| i + 1);
-                    // Masked before the cut, over wrapped rows joined, so a
-                    // secret straddling a wrap (or the cut) is still masked.
-                    // Persisted to disk and replayed next launch: every
-                    // redact rule applies (#360), as for the dump.
-                    let masked = crate::triggers::mask_rows(&lines[..end], &wraps, &triggers);
-                    let start = end.saturating_sub(crate::terminal_session::TRANSCRIPT_LINES);
-                    masked[start..end].to_vec()
+                    // Masked over wrapped rows joined, so a secret straddling
+                    // a wrap (or the cut) is still masked. Persisted to disk
+                    // and replayed next launch: every redact rule applies
+                    // (#360), as for the dump. Only the rows kept are read,
+                    // not the whole scrollback on every split and close.
+                    t.masked_transcript(crate::terminal_session::TRANSCRIPT_LINES, &triggers)
                 },
                 host: t.host_socket().map(|s| s.display().to_string()),
             })
@@ -216,6 +222,7 @@ impl App {
     /// shell fails to spawn is skipped. Focus returns to the pane that had
     /// it, or the first pane when that one was not brought back.
     pub(super) fn restore_terminal_session_with(&mut self, respawn: bool) {
+        self.terminal_session_unrestored = false;
         let map = crate::terminal_session::load(&self.terminal_session_path);
         let Some(rec) = map.get(&self.workspace_root().display().to_string()) else {
             return;
@@ -307,8 +314,12 @@ impl App {
         self.close_terminal_copy_mode();
         self.close_terminal_find();
         self.close_terminal_quick_select();
-        self.closed_terminals.clear();
-        self.terminals = terms;
+        for parked in std::mem::take(&mut self.closed_terminals) {
+            self.end_terminal(parked.term);
+        }
+        for outgoing in std::mem::replace(&mut self.terminals, terms) {
+            self.end_terminal(outgoing);
+        }
         self.active_terminal = active.min(self.terminals.len() - 1);
         self.sync_focus_flags();
         self.status = format!("Restored terminal session ({} panes)", self.terminals.len());
@@ -354,7 +365,8 @@ impl App {
     /// pane's dropdown would hang under the leftmost one. Falls back to the
     /// toolbar's top-right corner before the caret has been painted.
     pub(super) fn terminal_caret_origin(&self, pane: usize) -> (u16, u16) {
-        self.terminal_profile_buttons
+        self.panel_hits
+            .profile_buttons
             .get(pane)
             .filter(|c| c.width > 0)
             .map(|c| (c.x, c.y.saturating_add(1)))
@@ -466,11 +478,7 @@ impl App {
                 let lines = find_texts(self.terminals[idx].find_lines());
                 if let Some(state) = self.terminal_find.as_mut() {
                     state.set_match_count(
-                        crate::widgets::editor_find::count_matches(
-                            &lines,
-                            &state.query,
-                            state.opts,
-                        ),
+                        crate::find::count_matches(&lines, &state.query, state.opts),
                         false,
                     );
                     state.match_index = None;
@@ -491,6 +499,7 @@ impl App {
             label: String::from("Rename Terminal"),
             buffer: current,
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::RenameTerminal(idx),
             target_dir: PathBuf::new(),
             error: None,
@@ -528,6 +537,7 @@ impl App {
             label: String::from("Annotate Selection"),
             buffer,
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::AnnotateTerminal {
                 pane,
                 line: sr,
@@ -589,6 +599,15 @@ impl App {
         // map is keyed by uid, and an undo-close brings the pane back as an
         // ordinary one rather than re-seating an agent nobody asked for.
         self.lane_panes.remove(&term.uid());
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.pane_uid == term.uid())
+            && let Some(rec) = self.recording.take()
+        {
+            let secs = rec.started.elapsed().as_secs_f64();
+            self.status = format!("Stopped recording after {secs:.1}s (terminal closed)");
+        }
         self.closed_terminals.push(ClosedTerminal {
             term,
             idx,
@@ -816,24 +835,28 @@ impl App {
         self.terminals[idx].collapsed = false;
     }
 
-    /// Drop the rail's hit rects and its column. Both must go together: a
-    /// stale area would keep swallowing the wheel after the rail left screen.
-    pub(super) fn clear_terminal_rail(&mut self) {
-        self.terminal_rail_rects.clear();
-        self.terminal_rail_area = Rect::default();
+    /// Forget where every terminal pane was drawn, for a frame that does not
+    /// draw them (the panel hidden, or another of its views showing). A
+    /// pane's area must not outlive its cells, or `terminal_at_pos` would
+    /// match clicks meant for whatever now occupies them.
+    pub(super) fn hide_terminal_panes(&mut self) {
+        for t in self.terminals.iter_mut() {
+            t.last_area = Rect::default();
+            t.redacted_on_screen = 0;
+        }
     }
 
     /// Paint the maximize-mode rail: one row per terminal down the panel's
     /// right edge — the active one highlighted, the rest hover-lit — so the
     /// user can shuffle between maximized terminals. Records one hit rect
-    /// per row in `terminal_rail_rects`, index-aligned with `terminals`.
+    /// per row in `panel_hits.rail_rows`, index-aligned with `terminals`.
     pub(super) fn paint_terminal_rail(&mut self, frame: &mut ratatui::Frame, rail: Rect) {
-        self.terminal_rail_area = rail;
+        self.panel_hits.rail = rail;
         if rail.width == 0 || rail.height == 0 {
             return;
         }
         let brand = self.theme.gradient();
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         // Same selected-row treatment as the OPEN EDITORS list, so the rail
         // reads as the same family of chrome in both themes.
         let sel_bg = if brand {
@@ -864,7 +887,7 @@ impl App {
             // position in the vec keeps naming its terminal. `rect_contains`
             // rejects empty rects, so they can never phantom-match a click.
             if i < scroll || i >= scroll + rows {
-                self.terminal_rail_rects.push(Rect::default());
+                self.panel_hits.rail_rows.push(Rect::default());
                 continue;
             }
             let y = rail.y + (i - scroll) as u16;
@@ -919,7 +942,7 @@ impl App {
                     self.focus == Pane::Terminal,
                 );
             }
-            self.terminal_rail_rects.push(row);
+            self.panel_hits.rail_rows.push(row);
         }
     }
 
@@ -980,10 +1003,18 @@ impl App {
         self.terminal_session_dirty = true;
     }
 
-    /// Write the pane session if a reorder marked it pending. Called once per
-    /// tick so a drag costs one write instead of one per motion report.
+    /// Write the pane session if a reorder or deferred-pane promotion marked it
+    /// pending. Called once per tick so a drag costs one write instead of one
+    /// per motion report.
     pub fn flush_terminal_session(&mut self) {
-        if std::mem::take(&mut self.terminal_session_dirty) {
+        let mut promoted = false;
+        for t in &mut self.terminals {
+            promoted |= t.take_promoted_needs_session_save();
+        }
+        if promoted {
+            self.terminal_session_unrestored = false;
+        }
+        if std::mem::take(&mut self.terminal_session_dirty) || promoted {
             self.save_terminal_session();
         }
     }
@@ -1033,9 +1064,11 @@ impl App {
             self.status = format!("Could not start a new shell: {e}");
             return;
         }
-        if self.close_terminal_at(idx) {
+        if self.close_terminal_at(idx)
+            && let Some(parked) = self.closed_terminals.pop()
+        {
             // Not parked for undo-close: there is no shell to bring back.
-            self.closed_terminals.pop();
+            self.end_terminal(parked.term);
         }
         self.terminal_status(if last {
             String::from("Started a new shell")
@@ -1076,11 +1109,54 @@ impl App {
         self.terminal_status(msg);
     }
 
-    /// Drop parked closed panes whose grace window lapsed (their Drop kills
-    /// the child). Called from the drain tick.
+    /// End parked closed panes whose grace window lapsed, and let go of
+    /// the ones whose ending has finished. Called from the drain tick.
     pub(super) fn reap_closed_terminals(&mut self) {
-        self.closed_terminals
-            .retain(|p| p.closed_at.elapsed() <= UNDO_CLOSE_GRACE);
+        let expired: Vec<ClosedTerminal> = self
+            .closed_terminals
+            .extract_if(.., |p| p.closed_at.elapsed() > UNDO_CLOSE_GRACE)
+            .collect();
+        for parked in expired {
+            self.end_terminal(parked.term);
+        }
+        self.ending_terminals
+            .retain(|job| matches!(job.poll(), crate::jobs::Poll::Pending));
+    }
+
+    /// End `term` on a background job: kill and reap its shell and wait for
+    /// its reader, which takes 50 ms for a shell that leaves on hang-up and
+    /// over 200 ms for one that ignores it, so the UI never waits for it.
+    /// With no thread to spare it ends here, as every pane once did.
+    pub(super) fn end_terminal(&mut self, term: PtyTerminal) {
+        // A failed spawn drops the closure, and the pane with it, here.
+        if let Ok(job) =
+            crate::jobs::Job::spawn("pane-end", crate::jobs::Start::Now, move || drop(term))
+        {
+            self.ending_terminals.push(job);
+        }
+    }
+
+    /// End every pane at once and wait until all have ended: at quit, one
+    /// hang-up grace for the lot instead of one per pane, and no shell left
+    /// running after croft.
+    pub(super) fn end_all_terminals(&mut self) {
+        for parked in std::mem::take(&mut self.closed_terminals) {
+            self.end_terminal(parked.term);
+        }
+        for term in std::mem::take(&mut self.terminals) {
+            self.end_terminal(term);
+        }
+        self.wait_for_ending_terminals();
+    }
+
+    /// Wait for the panes already ending on jobs, and leave the live ones
+    /// alone: for a way out of croft that skips dropping the app (an exit,
+    /// or replacing the process), which would cut those jobs off and leave a
+    /// shell that ignores hang-up running after croft.
+    pub(super) fn wait_for_ending_terminals(&mut self) {
+        for job in self.ending_terminals.drain(..) {
+            let _ = job.wait();
+        }
     }
 
     /// Swap the per-host accent rules (config.json reload, and tests).
@@ -1136,20 +1212,33 @@ impl App {
 
     /// OR-fold dirty flags across all terminals while clearing each. Use `|`
     /// (not `||`) so every terminal's flag is consumed even after the first
-    /// dirty one is found.
+    /// dirty one is found. Only changes in the pinned recorded pane (#961)
+    /// append a frame to an open asciicast recording.
     pub fn drain_terminals_dirty(&mut self) -> bool {
-        let dirty = self
-            .terminals
-            .iter()
-            .fold(false, |acc, t| acc | t.take_dirty());
-        // A recording captures the SCREEN, not the byte stream (#356). The
-        // PTY bytes are consumed by the grid before the app sees them, so
-        // there is no text stream left to tee — and a cast of screens is
-        // what a player replays anyway. Sampled here because this fires
-        // exactly when something changed, so an idle session records
-        // nothing rather than a frame per tick.
-        if dirty && self.recording.is_some() {
-            self.record_active_screen();
+        let recorded_uid = self.recording.as_ref().map(|r| r.pane_uid);
+        let mut dirty = false;
+        let mut recorded_dirty = false;
+        let mut recorded_exists = false;
+        for t in &self.terminals {
+            let d = t.take_dirty();
+            dirty |= d;
+            if recorded_uid == Some(t.uid()) {
+                recorded_exists = true;
+                recorded_dirty |= d;
+            }
+        }
+        // A recording captures the SCREEN, not the byte stream (#356, #961).
+        // Only the pane that started the recording is snapshotted, so switching
+        // focus to another terminal pane never splices it into the cast.
+        if recorded_uid.is_some() {
+            if !recorded_exists {
+                if let Some(rec) = self.recording.take() {
+                    let secs = rec.started.elapsed().as_secs_f64();
+                    self.status = format!("Stopped recording after {secs:.1}s (terminal closed)");
+                }
+            } else if recorded_dirty {
+                self.record_active_screen();
+            }
         }
         dirty
     }
@@ -1157,21 +1246,23 @@ impl App {
     /// Write a resize event to the open recording (#356).
     pub(super) fn record_resize(&mut self, cols: u16, rows: u16) {
         use std::io::Write as _;
-        let Some((rec, file, started)) = self.recording.as_mut() else {
+        let Some(state) = self.recording.as_mut() else {
             return;
         };
-        let line = rec.line(&crate::asciicast::Event::Resize {
-            at: started.elapsed().as_secs_f64(),
+        let line = state.rec.line(&crate::asciicast::Event::Resize {
+            at: state.started.elapsed().as_secs_f64(),
             cols,
             rows,
         });
-        if writeln!(file, "{line}").is_err() {
+        if writeln!(state.file, "{line}").is_err() {
             self.recording = None;
             self.status = String::from("Recording stopped: could not write to the cast file");
         }
     }
 
-    /// Write the active terminal's current screen to the open recording.
+    /// Write the recorded terminal's current screen to the open recording
+    /// (#356, #961), always targeting the pinned pane (`pane_uid`) rather than
+    /// whichever terminal currently holds focus.
     ///
     /// Clear-and-redraw rather than a delta: `\u{1b}[H\u{1b}[2J` then the
     /// rows. A delta would need the previous screen and a diff that agrees
@@ -1187,31 +1278,52 @@ impl App {
     /// its colour, as the scrollback dump's rows do: a mask spliced between
     /// escapes could break them.
     pub(super) fn record_active_screen(&mut self) {
-        // Read everything the frame needs from the pane in ONE borrow, then
-        // write. The two writes below both take `&mut self`, so interleaving
-        // them with pane reads would need the pane borrowed twice around
-        // them — which compiles but reads as an accident rather than as a
-        // decision.
+        self.record_pinned_screen(None);
+    }
+
+    /// Core of [`Self::record_active_screen`]; when `at_override` is `Some(t)`,
+    /// stamps the frame at timestamp `t` (used at recording start so the
+    /// initial screen lands at `t = 0.0` instead of leaving the player blank
+    /// until the first keystroke, #961).
+    fn record_pinned_screen(&mut self, at_override: Option<f64>) {
+        let Some(pane_uid) = self.recording.as_ref().map(|r| r.pane_uid) else {
+            return;
+        };
+        // Read everything the frame needs from the pinned pane in ONE borrow,
+        // then write.
         let triggers = self.triggers.clone();
-        let Some((size, lines, cursor)) = self.terminals.get(self.active_terminal).map(|t| {
-            // The VISIBLE screen only, never the scrollback above it: writing
-            // history after a clear scrolls the live screen straight off the
-            // top, so the cast would show the tail of the history rather
-            // than what the user was looking at, at ~400 KB per frame.
-            let (rows, cursor) = t.screen_ansi_wrapped();
-            let plains: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
-            let wraps: Vec<bool> = rows.iter().map(|r| r.2).collect();
-            // Masked like a scrollback dump (#360): a cast is a file made to
-            // be shared, so every redact rule applies, and a reveal on
-            // screen never reaches it.
-            let masked = crate::triggers::mask_rows(&plains, &wraps, &triggers);
-            let lines: Vec<String> = rows
-                .into_iter()
-                .zip(masked)
-                .map(|((plain, ansi, _), masked)| if masked == plain { ansi } else { masked })
-                .collect();
-            ((t.last_inner.width, t.last_inner.height), lines, cursor)
-        }) else {
+        let Some((size, lines, cursor)) =
+            self.terminals
+                .iter()
+                .find(|t| t.uid() == pane_uid)
+                .map(|t| {
+                    // The VISIBLE screen only, never the scrollback above it: writing
+                    // history after a clear scrolls the live screen straight off the
+                    // top, so the cast would show the tail of the history rather
+                    // than what the user was looking at, at ~400 KB per frame.
+                    let (rows, cursor) = t.screen_ansi_wrapped();
+                    let plains: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+                    let wraps: Vec<bool> = rows.iter().map(|r| r.2).collect();
+                    // Masked like a scrollback dump (#360): a cast is a file made to
+                    // be shared, so every redact rule applies, and a reveal on
+                    // screen never reaches it.
+                    let masked = crate::triggers::mask_rows(&plains, &wraps, &triggers);
+                    let lines: Vec<String> = rows
+                        .into_iter()
+                        .zip(masked)
+                        .map(
+                            |((plain, ansi, _), masked)| {
+                                if masked == plain { ansi } else { masked }
+                            },
+                        )
+                        .collect();
+                    ((t.last_inner.width, t.last_inner.height), lines, cursor)
+                })
+        else {
+            if let Some(rec) = self.recording.take() {
+                let secs = rec.started.elapsed().as_secs_f64();
+                self.status = format!("Stopped recording after {secs:.1}s (terminal closed)");
+            }
             return;
         };
         // The resize goes FIRST, so a player has the new geometry before the
@@ -1224,7 +1336,7 @@ impl App {
         let mut frame = String::from("\u{1b}[H\u{1b}[2J");
         frame.push_str(&lines.join("\r\n"));
         frame.push_str(&cursor_suffix(cursor));
-        self.record_terminal_output(&frame);
+        self.record_terminal_output_at(&frame, at_override);
     }
 
     /// Like `drain_terminals_dirty` but does not clear the underlying flags.
@@ -1240,6 +1352,15 @@ impl App {
     /// capped. Peeks without clearing; `drain_terminals_dirty` resets it.
     pub fn peek_terminals_pending_bytes(&self) -> usize {
         self.terminals.iter().map(|t| t.peek_pending_bytes()).sum()
+    }
+
+    /// Monotonic wrapping sum of all PTY output bytes read across open
+    /// terminals, independent of `drain_terminals_dirty`.
+    pub(super) fn total_terminals_output_bytes(&self) -> u64 {
+        self.terminals
+            .iter()
+            .map(|t| t.total_output_bytes())
+            .fold(0u64, u64::wrapping_add)
     }
 
     pub(super) fn terminal_at_pos(&self, col: u16, row: u16) -> Option<usize> {
@@ -1283,8 +1404,8 @@ impl App {
     /// which happened.
     pub(super) fn toggle_session_recording(&mut self) {
         use std::io::Write as _;
-        if let Some((_, _, started)) = self.recording.take() {
-            let secs = started.elapsed().as_secs_f64();
+        if let Some(state) = self.recording.take() {
+            let secs = state.started.elapsed().as_secs_f64();
             self.status = format!("Stopped recording after {secs:.1}s");
             return;
         }
@@ -1298,6 +1419,7 @@ impl App {
         // two rows taller than the content was wrapped for. The player then
         // wraps every long line at the wrong column.
         let (cols, rows) = (term.last_inner.width, term.last_inner.height);
+        let pane_uid = term.uid();
         if cols == 0 || rows == 0 {
             // A zero-sized header makes a cast every player refuses, and the
             // error names the file rather than the moment it was started.
@@ -1324,8 +1446,17 @@ impl App {
                     return;
                 }
                 self.recorded_size = (cols, rows);
-                self.recording = Some((rec, f, std::time::Instant::now()));
+                self.recording = Some(SessionRecording {
+                    rec,
+                    file: f,
+                    started: std::time::Instant::now(),
+                    pane_uid,
+                });
                 self.status = format!("\u{25cf} REC to {}", path.display());
+                // Capture the starting screen at t=0 (#961) so players display
+                // the initial prompt/output immediately instead of sitting on a
+                // blank screen until the first keystroke.
+                self.record_pinned_screen(Some(0.0));
             }
             Err(e) => self.status = format!("Could not create {}: {e}", path.display()),
         }
@@ -1337,20 +1468,27 @@ impl App {
     /// process's, because a cast's first event should be at ~0 — a player
     /// given a first timestamp of 4000 seconds sits on a blank screen for
     /// over an hour before anything happens.
+    #[cfg(test)]
     pub(crate) fn record_terminal_output(&mut self, data: &str) {
+        self.record_terminal_output_at(data, None);
+    }
+
+    /// Core of [`Self::record_terminal_output`] with an optional explicit
+    /// timestamp (used for the initial `t = 0.0` screen capture, #961).
+    fn record_terminal_output_at(&mut self, data: &str, at_override: Option<f64>) {
         use std::io::Write as _;
-        let Some((rec, file, started)) = self.recording.as_mut() else {
+        let Some(state) = self.recording.as_mut() else {
             return;
         };
-        let line = rec.line(&crate::asciicast::Event::Output {
-            at: started.elapsed().as_secs_f64(),
+        let line = state.rec.line(&crate::asciicast::Event::Output {
+            at: at_override.unwrap_or_else(|| state.started.elapsed().as_secs_f64()),
             data: data.to_string(),
         });
         // A write failure STOPS the recording rather than being ignored: a
         // half-written cast that keeps growing is worse than one that ends,
         // and the user needs to know the file they are about to share is
         // truncated.
-        if writeln!(file, "{line}").is_err() {
+        if writeln!(state.file, "{line}").is_err() {
             self.recording = None;
             self.status = String::from("Recording stopped: could not write to the cast file");
         }
@@ -1506,7 +1644,7 @@ impl App {
         let mut build_scans: Vec<(u64, Option<PathBuf>, String, String)> = Vec::new();
         // Watch-matcher batches published mid-run (#252): (pane uid, cwd,
         // the cycle's diagnostics — empty clears the pane's entries).
-        let mut watch_installs: Vec<(u64, Option<PathBuf>, Vec<crate::build_matchers::BuildDiag>)> =
+        let mut watch_installs: Vec<(u64, Option<PathBuf>, crate::problem_matchers::ScannedBatch)> =
             Vec::new();
         // A preLaunchTask completing settles the parked debug launch (#250);
         // recorded here and acted on after the sweep (launching mutates self).
@@ -1534,8 +1672,10 @@ impl App {
                     && p.watch
                     && p.pane == t.uid()
                 {
+                    // Counted before the paths resolve: where the files
+                    // are does not change how many errors the build had.
                     let errors = batch
-                        .iter()
+                        .diags()
                         .filter(|d| d.severity == crate::lsp::manager::DiagnosticSeverity::Error)
                         .count();
                     settled_watch = Some(errors);
@@ -1581,35 +1721,44 @@ impl App {
             for f in t.drain_finished_commands() {
                 // Empty output included (#1488): see the scan loop below.
                 build_scans.push((t.uid(), f.cwd.clone(), f.cmd.clone(), f.output.clone()));
-                // Durable command history: every finished command with a
-                // known text is recorded (cwd, exit, duration, timestamp)
-                // for the Ctrl+Shift+R cross-session search.
-                if !f.cmd.trim().is_empty() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    self.command_history
-                        .append(crate::command_history::HistoryEntry {
-                            // The durable history is on disk and cross-
-                            // session: a typed `export KEY=…` is masked
-                            // like any other persisted text (#360).
-                            cmd: crate::triggers::mask_text(f.cmd.trim(), &self.triggers, false),
-                            cwd: f
-                                .cwd
-                                .as_deref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                            host: f.host.clone().unwrap_or_default(),
-                            exit: f.exit,
-                            dur_ms: f.dur.as_millis() as u64,
-                            ts,
-                        });
-                }
-                if let Some(p) = self.pending_debug_launch.as_ref()
-                    && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
-                {
-                    settled_launch = Some(f.exit);
+                // Durable command history and debug-launch settlement require
+                // OSC 133 marks authenticated by this pane's per-spawn nonce,
+                // so untrusted program output cannot poison cross-session
+                // history, hijack autosuggestions, or forge build success.
+                if f.authenticated {
+                    let clean_cmd = crate::command_history::sanitize_history_command(&f.cmd);
+                    if !clean_cmd.is_empty() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        // Use the completion-time cwd/host already verified against
+                        // the kernel at 133;D in the reader thread (so a later `cd`
+                        // before UI drain cannot misattribute earlier completions).
+                        let cwd = f
+                            .cwd
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let host = f.host.clone().unwrap_or_default();
+                        self.command_history
+                            .append(crate::command_history::HistoryEntry {
+                                // The durable history is on disk and cross-
+                                // session: a typed `export KEY=…` is masked
+                                // like any other persisted text (#360).
+                                cmd: crate::triggers::mask_text(&clean_cmd, &self.triggers, false),
+                                cwd,
+                                host,
+                                exit: f.exit,
+                                dur_ms: f.dur.as_millis() as u64,
+                                ts,
+                            });
+                    }
+                    if let Some(p) = self.pending_debug_launch.as_ref()
+                        && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
+                    {
+                        settled_launch = Some(f.exit);
+                    }
                 }
                 // The first command the pane finishes after the run was
                 // typed is the run's, as for a block's output capture.
@@ -1646,7 +1795,7 @@ impl App {
                     format!(
                         "Command in {} finished: exit {code} in {}",
                         t.label(),
-                        crate::widgets::terminal::human_duration(f.dur)
+                        crate::command_history::human_duration(f.dur)
                     ),
                 ));
             }
@@ -1723,12 +1872,12 @@ impl App {
         // FinishedCommand rescan cannot resurrect stale cycles.
         // A batch has no command line to read `-ftabstop=` from, so its
         // tabs count at the default stop.
-        for (pane, cwd, diags) in watch_installs {
+        for (pane, cwd, batch) in watch_installs {
             self.watch_published_panes.insert(pane);
-            build_changed |= self.install_build_diags(
+            build_changed |= self.install_scanned_diags(
                 pane,
                 cwd.as_deref(),
-                diags,
+                batch,
                 crate::build_matchers::DEFAULT_TABSTOP,
             );
         }
@@ -1745,6 +1894,9 @@ impl App {
             }
             build_changed |= self.apply_build_scan(pane, cwd.as_deref(), &cmd, &output);
         }
+        // Batches whose paths resolved off the UI loop (#1065), installed
+        // after this tick's own so a newer one retires them first.
+        build_changed |= self.drain_resolved_problems();
         // Captures collect silently (iTerm2's model: the panel is the
         // surface, not the status bar), but still trigger a redraw.
         let had_captures = !captured.is_empty()
@@ -1821,9 +1973,11 @@ impl App {
             if let Some(c) = code.filter(|&c| c != 0) {
                 exited.push_str(&format!(" with code {c}"));
             }
-            if self.close_terminal_at(idx) {
+            if self.close_terminal_at(idx)
+                && let Some(parked) = self.closed_terminals.pop()
+            {
                 // Not parked for undo-close: there is no shell to bring back.
-                self.closed_terminals.pop();
+                self.end_terminal(parked.term);
                 self.terminal_status(exited);
             } else {
                 self.status = format!("{exited}; press a key in it to start a new shell");
@@ -1912,7 +2066,7 @@ impl App {
                         let named: Vec<(i32, i32, String)> = targets
                             .into_iter()
                             .filter_map(|(sp, fg)| {
-                                crate::widgets::terminal::process_name(fg).map(|n| (sp, fg, n))
+                                crate::proc::info::process_name(fg).map(|n| (sp, fg, n))
                             })
                             .collect();
                         // The ssh-pane offer (#364) rides this thread: only a
@@ -1925,7 +2079,7 @@ impl App {
                             crate::remote::ssh_pane_samples(
                                 &named,
                                 crate::remote::discover_ssh_targets,
-                                crate::widgets::terminal::process_cmdline,
+                                crate::proc::info::process_cmdline,
                             )
                         });
                         // Only a script runtime pays the argv read (#1380): its
@@ -1934,7 +2088,7 @@ impl App {
                             .into_iter()
                             .map(|(sp, fg, n)| {
                                 let script = crate::agents::is_script_runtime(&n)
-                                    .then(|| crate::widgets::terminal::process_cmdline(fg))
+                                    .then(|| crate::proc::info::process_cmdline(fg))
                                     .flatten()
                                     .and_then(|argv| crate::agents::script_name(&argv));
                                 (sp, n, script)
@@ -2333,4 +2487,13 @@ pub(super) fn pasted_lines(payload: &[u8]) -> Vec<Vec<u8>> {
         lines.pop();
     }
     lines
+}
+
+impl Drop for App {
+    /// The panes end together, each on its own job, and croft waits for
+    /// them: dropped one after another, quitting with eight panes stopped
+    /// for eight hang-up graces in a row.
+    fn drop(&mut self) {
+        self.end_all_terminals();
+    }
 }

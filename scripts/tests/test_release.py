@@ -1203,16 +1203,47 @@ class Workflows(unittest.TestCase):
     """A rule nothing enforces is a suggestion: the steps themselves, taken
     from the workflow files, run against throwaway repos."""
 
-    def gate(self, repo: Repo) -> subprocess.CompletedProcess[str]:
+    def gate(self, repo: Repo, **env: str) -> subprocess.CompletedProcess[str]:
         run(repo.path, "git", "update-ref", "refs/remotes/origin/main", "main")
         return subprocess.run(
             ["bash", "-c", step_script(CI, GATE_STEP)],
             cwd=repo.path,
-            env={**os.environ, "PR_BASE_REF": "main"},
+            env={**os.environ, "PR_BASE_REF": "main", "PR_BASE_SHA": "", **env},
             capture_output=True,
             text=True,
             check=False,
         )
+
+    def work_with_a_fragment(self, tmp: str) -> Repo:
+        """A repo whose `work` branch, off `main`, ships a change with notes."""
+        repo = Repo(Path(tmp))
+        with_scripts(repo)
+        repo.commit()
+        repo.branch()
+        repo.write("src/lib.rs", SHIPPED.replace("/ 2", "/ 3"))
+        repo.write("src/release_notes/unreleased/860-width.md", "fix: Width.\n")
+        repo.commit()
+        return repo
+
+    def test_the_ci_step_compares_with_the_stacked_on_commit_once_its_branch_is_gone(self):
+        """A stacked pull request's base branch is deleted when it merges, and
+        a run that waited in the queue past that found no `origin/<base>` and
+        failed before looking at the change (#2774). It compares with the
+        commit the pull request was stacked on instead."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.work_with_a_fragment(tmp)
+            stacked_on = run(repo.path, "git", "rev-parse", "main").strip()
+            out = self.gate(repo, PR_BASE_REF="merged-and-deleted", PR_BASE_SHA=stacked_on)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_the_ci_step_compares_with_the_base_branch_while_it_is_there(self):
+        """Negative: while the branch exists it is what the step compares
+        with, wherever the event's commit points: a base that moved since the
+        event is compared at its head."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.work_with_a_fragment(tmp)
+            out = self.gate(repo, PR_BASE_SHA="0" * 40)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_the_ci_step_refuses_a_version_bump_and_wants_a_fragment(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1441,6 +1472,91 @@ class Workflows(unittest.TestCase):
             self.assertIn("::error::HEAD carries version 0.2.11, not 0.2.12", out.stderr)
             self.assertEqual(output.read_text(), "")
             self.assertEqual(head(repo), before)
+
+    def test_setting_commit_with_allow_ancestor_finds_historical_release_commit(self):
+        """When completing a crates.io upload for an already-released GitHub
+        version after later commits landed on main, --allow-ancestor locates
+        the exact commit that set that historical version."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            with_scripts(repo)
+            repo.commit()
+            repo.write("Cargo.toml", with_version("0.2.12"))
+            repo.commit()
+            commit_212 = head(repo)
+            repo.write("src/lib.rs", SHIPPED.replace("/ 2", "/ 3"))
+            repo.commit()
+            repo.write("Cargo.toml", with_version("0.2.13"))
+            repo.commit()
+            self.assertEqual(
+                release.setting_commit("0.2.12", cwd=repo.path, allow_ancestor=True),
+                commit_212,
+            )
+            with self.assertRaisesRegex(release.ReleaseError, "carries no version 0.2.99"):
+                release.setting_commit("0.2.99", cwd=repo.path, allow_ancestor=True)
+
+            output = Path(tmp) / "output.txt"
+            out = subprocess.run(
+                ["bash", "-c", step_script(PUBLISH_CRATE, SOURCE_STEP)],
+                cwd=repo.path,
+                env={
+                    **os.environ,
+                    "VERSION": "0.2.12",
+                    "RELEASED": "true",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn(f"commit={commit_212}\n", output.read_text())
+            self.assertEqual(head(repo), commit_212)
+
+    def test_cut_bumps_workspace_members_and_lockfile_in_lockstep(self):
+        """Workspace member Cargo.toml versions, root [workspace.dependencies]
+        exact pins, and all workspace [[package]] entries in Cargo.lock bump
+        together while workspace crates never appear as dependency updates."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates" / "croft-software-core").mkdir(parents=True)
+            (root / "src" / "release_notes" / "unreleased").mkdir(parents=True)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "croft-software"\nversion = "0.2.11"\n\n'
+                '[workspace]\nmembers = [".", "crates/croft-software-core"]\n\n'
+                '[workspace.dependencies]\n'
+                'croft-software-core = { version = "=0.2.11", path = "crates/croft-software-core" }\n'
+                'serde = "1"\n',
+                encoding="utf-8",
+            )
+            (root / "crates" / "croft-software-core" / "Cargo.toml").write_text(
+                '[package]\nname = "croft-software-core"\nversion = "0.2.11"\n',
+                encoding="utf-8",
+            )
+            lock = (
+                'version = 4\n\n'
+                '[[package]]\nname = "croft-software"\nversion = "0.2.11"\n\n'
+                '[[package]]\nname = "croft-software-core"\nversion = "0.2.11"\n\n'
+                '[[package]]\nname = "serde"\nversion = "1.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            )
+            (root / "Cargo.lock").write_text(lock, encoding="utf-8")
+            (root / "src" / "release_notes" / "unreleased" / "feat.md").write_text(
+                "feature: Split workspace.\n", encoding="utf-8"
+            )
+            new = release.cut(root, "patch", lock)
+            self.assertEqual(new, "0.2.12")
+            self.assertIn('version = "0.2.12"', (root / "Cargo.toml").read_text())
+            self.assertIn(
+                'croft-software-core = { version = "=0.2.12", path = "crates/croft-software-core" }',
+                (root / "Cargo.toml").read_text(),
+            )
+            self.assertIn(
+                'version = "0.2.12"',
+                (root / "crates" / "croft-software-core" / "Cargo.toml").read_text(),
+            )
+            new_lock = (root / "Cargo.lock").read_text()
+            self.assertEqual(new_lock.count('version = "0.2.12"'), 2)
+            self.assertEqual(release.dependency_updates(lock, new_lock), [])
 
 
 if __name__ == "__main__":

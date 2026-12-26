@@ -9,7 +9,7 @@ impl App {
     /// currently shows that file. Returns true when an overlay changed and
     /// the next frame should redraw.
     pub fn drain_lsp_semantic_tokens(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         // Collect first so the immutable borrow of `lsp` ends before the
@@ -27,7 +27,7 @@ impl App {
             // `is_full` cache store below would persist that under the NEW
             // content's key, replaying it on every future open.
             if !semantic_reply_is_current(
-                self.semantic_generation_seen.get(&u.path).copied(),
+                self.lsp.semantic_generation_seen.get(&u.path).copied(),
                 u.generation,
             ) {
                 continue;
@@ -50,22 +50,21 @@ impl App {
             // server's cold analysis. Only when a visible editor holds the file
             // unchanged, so the cache key matches the bytes the next open reads.
             if applied_anywhere {
-                self.semantic_generation_seen
+                self.lsp
+                    .semantic_generation_seen
                     .insert(u.path.clone(), u.generation);
             }
-            if u.is_full && applied_anywhere {
-                let mut clean_text = (self.editor.path.as_deref() == Some(u.path.as_path()))
-                    .then(|| self.editor.clean_cache_text())
-                    .flatten();
-                if clean_text.is_none() {
-                    clean_text = self
-                        .editor_layout
-                        .inactive_groups_mut()
-                        .find(|g| g.path.as_deref() == Some(u.path.as_path()))
-                        .and_then(|g| g.clean_cache_text());
-                }
-                if let Some(text) = clean_text {
-                    crate::lsp::semantic_cache::store(&u.path, &text, &u.legend, &u.data);
+            if u.is_full && applied_anywhere && !u.from_cache {
+                let is_clean = (self.editor.path.as_deref() == Some(u.path.as_path())
+                    && self.editor.edit_seq == u.seq
+                    && !self.editor.dirty)
+                    || self.editor_layout.inactive_groups_mut().any(|g| {
+                        g.path.as_deref() == Some(u.path.as_path())
+                            && g.edit_seq == u.seq
+                            && !g.dirty
+                    });
+                if is_clean && let Some(lsp) = self.lsp.manager.as_ref() {
+                    lsp.store_semantic_cache(u.path, u.seq, u.legend, u.data);
                 }
             }
         }
@@ -81,7 +80,7 @@ impl App {
     /// files the manager has open. The fresh full batch replaces the partial
     /// one via the editor's `is_full` guard.
     pub fn refresh_semantic_tokens_if_requested(&self) {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
         if !lsp.take_semantic_refresh() {
@@ -95,7 +94,7 @@ impl App {
         for p in paths {
             // Re-request at the seq the doc was last synced at, so a reply
             // arriving after an external reload is recognised as stale.
-            if let Some(&seq) = self.lsp_last_seen.get(&p) {
+            if let Some(&seq) = self.lsp.last_seen.get(&p) {
                 lsp.request_semantic_tokens(p, seq);
             }
         }

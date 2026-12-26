@@ -4,88 +4,37 @@
 
 use super::*;
 
-/// The interpreter that runs a Python project's own code: its `.venv` python
-/// (where the project's deps, pytest included, are importable) or the system
-/// python3. The debug venv's python is only the debugpy ADAPTER host — the
-/// debuggee must be this one, or a pytest module launch can't import pytest.
-pub(in crate::app) fn project_python(root: &Path) -> PathBuf {
-    project_python_on(root, std::env::var_os("PATH").as_deref())
-        .unwrap_or_else(|| PathBuf::from("python3"))
-}
-
-/// [`project_python`] with `path_var` as `PATH`, None where it would fall
-/// back to a bare `python3`: no `.venv` and no `python3` on `path_var`.
-pub(in crate::app) fn project_python_on(
-    root: &Path,
-    path_var: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    let venv = root.join(".venv").join("bin").join("python");
-    if venv.is_file() {
-        return Some(venv);
-    }
-    std::env::split_paths(path_var?)
-        .map(|dir| dir.join("python3"))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Walk from `start` up to and including `workspace_root` looking for a
-/// venv-style Python interpreter. Returns `(interpreter_path, owning_dir)`
-/// where `owning_dir` is the directory that contains the venv folder — the
-/// natural cwd for the run.
-///
-/// The walk stops at `workspace_root`: a venv that lives ABOVE the workspace
-/// would belong to a different project the user has not opened, and using it
-/// silently would surprise them.
+/// The venv nearest `start`, up to and including `workspace_root`
+/// ([`crate::python_env::nearest_venv`], which Run Test asks too, #2810):
+/// `(interpreter_path, owning_dir)`, where `owning_dir` is the directory
+/// that contains the venv folder, the natural cwd for the run.
 pub(in crate::app) fn find_python_venv(
     start: &Path,
     workspace_root: &Path,
 ) -> Option<(PathBuf, PathBuf)> {
-    let mut probe = start.to_path_buf();
-    loop {
-        for venv_name in [".venv", "venv", ".env"] {
-            let py = probe.join(venv_name).join("bin").join("python");
-            if py.is_file() {
-                return Some((py, probe));
-            }
-        }
-        if probe == workspace_root {
-            return None;
-        }
-        match probe.parent() {
-            Some(parent) if parent != probe => {
-                if !parent.starts_with(workspace_root) && parent != workspace_root {
-                    return None;
-                }
-                probe = parent.to_path_buf();
-            }
-            _ => return None,
-        }
-    }
+    crate::python_env::nearest_venv(start, workspace_root)
 }
 
-/// The interpreter that runs Python code in `dir`: the nearest venv up to
-/// `workspace_root` ([`find_python_venv`]), else [`project_python`]. Live
+/// Resolve a workspace choice, the nearest venv up to `workspace_root`,
+/// a discovered or configured environment, then system Python. Live
 /// Run and the debugger's program both use it, so a script debugs against
 /// the same installed packages it runs with (#864).
 pub(in crate::app) fn project_python_for(dir: &Path, workspace_root: &Path) -> PathBuf {
-    find_python_venv(dir, workspace_root)
-        .map(|(py, _)| py)
-        .unwrap_or_else(|| project_python(workspace_root))
+    crate::python_env::resolve_python_for(dir, workspace_root, std::env::var_os("PATH").as_deref())
+        .unwrap_or_else(|| PathBuf::from("python3"))
 }
 
 /// The interpreter a debugged Python program in `dir` runs under (#864):
-/// the one Run would use ([`project_python_for`]) when it exists, a venv or
-/// a `python3` on `path_var`. None otherwise, and the launch keeps the debug
-/// venv's own python, where the program always ran, rather than a bare
-/// `python3` that cannot start.
+/// the one Run would use ([`project_python_for`]) when it exists, a selected
+/// or discovered interpreter, a venv, or a `python3` on `path_var`. None
+/// otherwise, and the launch keeps the debug venv's own python, where the
+/// program always ran, rather than a bare `python3` that cannot start.
 pub(in crate::app) fn debuggee_python(
     dir: &Path,
     workspace_root: &Path,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    find_python_venv(dir, workspace_root)
-        .map(|(py, _)| py)
-        .or_else(|| project_python_on(workspace_root, path_var))
+    crate::python_env::resolve_python_for(dir, workspace_root, path_var)
 }
 
 /// What a Python debug launch says about the interpreter its program runs

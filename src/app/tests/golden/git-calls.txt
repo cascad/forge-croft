@@ -3,25 +3,11 @@
 git -C <repo>/dir rev-parse --show-toplevel
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## status::query
-git -C <repo> rev-parse --show-toplevel
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> symbolic-ref --short HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> status --porcelain -z --untracked-files=all
+git -C <repo> rev-parse --show-toplevel --show-prefix --git-dir --git-path MERGE_MSG --git-path SQUASH_MSG --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
-git -C <repo> rev-parse --show-prefix
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --symbolic-full-name @{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-list --left-right --count HEAD...@{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path MERGE_MSG --git-path SQUASH_MSG
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> status --porcelain=v2 --branch -z --untracked-files=all
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 git -C <repo> config --path commit.template
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> ls-files -z --others --ignored --directory --exclude-standard
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
@@ -29,10 +15,6 @@ git -C <repo> ls-files -z --others --ignored --directory --exclude-standard
 git -C <repo> rev-parse --show-toplevel
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> status --porcelain --untracked-files=all
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -c diff.autoRefreshIndex=false -C <repo> diff --cached --numstat -z
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -c diff.autoRefreshIndex=false -C <repo> diff --numstat -z
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## is_ignored
 git -C <repo> check-ignore -z --stdin
@@ -97,21 +79,17 @@ git -C <repo> check-attr filter -- a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> show HEAD:a.txt
-    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> cat-file --batch
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin pipe | stdout pipe | stderr nowhere | croft's session
 ## read_bytes_at_head
 git -C <repo> check-attr filter -- a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> show HEAD:a.txt
-    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## read_file_at_rev
 git -C <repo> check-attr filter -- a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
-    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> show v1:./a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## read_file_at_stage
 git -C <repo> check-attr filter -- a.txt
@@ -128,25 +106,11 @@ git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$
 git -C <repo> show :2:a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## status::query with changes
-git -C <repo> rev-parse --show-toplevel
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> symbolic-ref --short HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> status --porcelain -z --untracked-files=all
+git -C <repo> rev-parse --show-toplevel --show-prefix --git-dir --git-path MERGE_MSG --git-path SQUASH_MSG --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
-git -C <repo> rev-parse --show-prefix
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --symbolic-full-name @{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-list --left-right --count HEAD...@{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path MERGE_MSG --git-path SQUASH_MSG
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> status --porcelain=v2 --branch -z --untracked-files=all
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 git -C <repo> config --path commit.template
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> ls-files -z --others --ignored --directory --exclude-standard
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
@@ -175,7 +139,7 @@ git -C <repo> show --no-color --no-ext-diff c59cbc2d25b7cff77ef7bcd3426317cfc363
 git -C <repo> log --follow --first-parent -n10 --name-only --relative --format=%x1e%H -- a.txt
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## show_commit
-git -C <repo> show --no-color --no-ext-diff --stat --patch c59cbc2d25b7cff77ef7bcd3426317cfc363251d
+git -C <repo> show --no-color --no-ext-diff --stat --patch -m --first-parent c59cbc2d25b7cff77ef7bcd3426317cfc363251d
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## commit_graph
 git -C <repo> log --branches --tags HEAD --topo-order -n50 '--format=%H%h%P%D%s%an%ct'
@@ -303,6 +267,32 @@ git -C <repo> hash-object --stdin --no-filters
     in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr nowhere | croft's session
 git -C <repo> apply --whitespace=nowarn --cached -R -
     in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr pipe | croft's session
+## apply_hunk_to_index
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> show :0:a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> apply --whitespace=nowarn --cached -
+    in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr pipe | croft's session
+## apply_hunk_to_index unstage
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> check-attr filter -- a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> show :0:a.txt
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> apply --whitespace=nowarn --cached -
+    in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr pipe | croft's session
 ## stage_all
 git -C <repo> diff --no-relative --name-only --diff-filter=U -z
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
@@ -375,7 +365,14 @@ git -C <repo> symbolic-ref --short refs/remotes/origin/HEAD
 git -C <repo> rev-parse --verify --quiet main
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## list_branches
-git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname:short)%09%(HEAD)' refs/heads
+git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream)' refs/heads
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname)%09%(symref)' refs/remotes
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> remote
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+## list_branch_bases
+git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream)' refs/heads
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname)%09%(symref)' refs/remotes
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
@@ -403,7 +400,19 @@ git -C <repo> switch -c feature-local --track origin/feature
 git -C <repo> switch main
     in croft's folder | env GIT_TERMINAL_PROMPT=0 LANGUAGE=en | stdin nowhere | stdout pipe | stderr pipe | own session
 ## delete_branch
-git -C <repo> branch -d topic-renamed
+git -C <repo> branch -d -- topic-renamed
+    in croft's folder | env GIT_TERMINAL_PROMPT=0 LANGUAGE=en | stdin nowhere | stdout pipe | stderr pipe | own session
+## local_branch_tip
+git -C <repo> rev-parse --verify --quiet refs/heads/from-v1
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+## force_delete_branch
+git -C <repo> worktree list --porcelain -z
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> update-ref --no-deref -d refs/heads/from-v1 2f68ccfe2a228cc5375a4a21e14ae93d5d5d4180
+    in croft's folder | env GIT_TERMINAL_PROMPT=0 LANGUAGE=en | stdin nowhere | stdout pipe | stderr pipe | own session
+git -C <repo> worktree list --porcelain -z
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> config --remove-section branch.from-v1
     in croft's folder | env GIT_TERMINAL_PROMPT=0 | stdin nowhere | stdout pipe | stderr pipe | own session
 ## merge_branch
 git -C <repo> merge feature

@@ -10,7 +10,7 @@ impl App {
     pub fn drain_lsp_call_hierarchy(&mut self) -> bool {
         let mut result = None;
         {
-            let Some(lsp) = self.lsp.as_ref() else {
+            let Some(lsp) = self.lsp.manager.as_ref() else {
                 return false;
             };
             while let Some(r) = lsp.drain_call_hierarchy() {
@@ -70,6 +70,7 @@ impl App {
         items: Vec<(String, MenuAction)>,
         noun: &str,
     ) {
+        self.dismiss_stale_context_menu();
         if self.context_menu.is_some() {
             self.status = String::from("Call hierarchy ready, but another menu is open");
             return;
@@ -85,6 +86,7 @@ impl App {
         self.without_auto_hide(|app| app.focus_pane(Pane::Editor));
         let root = self.tree.root.clone();
         self.context_menu = Some(ContextMenu::flat(origin, items, root));
+        self.bind_context_menu_to_active_editor();
     }
 
     /// Request the callers (`incoming`) or callees of the symbol at the
@@ -96,7 +98,7 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        let Some(lsp) = self.lsp.as_mut() else {
+        let Some(lsp) = self.lsp.manager.as_mut() else {
             self.status = String::from("Call hierarchy: no language server for this file");
             return;
         };
@@ -113,7 +115,7 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        let Some(lsp) = self.lsp.as_mut() else {
+        let Some(lsp) = self.lsp.manager.as_mut() else {
             self.status = String::from("Type hierarchy: no language server for this file");
             return;
         };

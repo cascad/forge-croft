@@ -1,4 +1,4 @@
-//! Read-only viewers: the spreadsheet, CSV and SQLite grid, PDF, archives, hex, rendered
+//! Viewer controls for the spreadsheet, CSV and SQLite grid, PDF, archives, hex, rendered
 //! logs, and the Markdown preview with its scroll sync.
 
 use super::*;
@@ -249,9 +249,77 @@ impl App {
             self.run_markdown_block(idx);
             return true;
         }
+        let is_double =
+            self.editor_click
+                .is_double(std::time::Instant::now(), col, row, KeyModifiers::NONE);
+        let nb_click = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .filter(|m| m.notebook && rect_contains(m.last_area, col, row))
+            .map(|md| {
+                let vis = (row - md.last_area.y) as usize + md.scroll as usize;
+                let clicked_cell = md.notebook_cell_at_row(vis);
+                let editing_cell = md.notebook_editing.as_ref().map(|e| e.cell_index);
+                (vis, clicked_cell, editing_cell, md.last_area.x)
+            });
+        if let Some((vis, clicked_cell, editing_cell, area_x)) = nb_click {
+            self.focus_pane(Pane::Editor);
+            if let Some(cell) = clicked_cell {
+                if is_double {
+                    self.editor_click.clear();
+                } else {
+                    self.editor_click.record(
+                        std::time::Instant::now(),
+                        col,
+                        row,
+                        KeyModifiers::NONE,
+                    );
+                }
+                if let Some(ed_cell) = editing_cell {
+                    if ed_cell != cell {
+                        self.editor.commit_notebook_edit();
+                        self.notebook_select_cell(cell);
+                    } else if let Some(md) = self.editor.markdown_preview.as_mut()
+                        && let Some(ed) = md.notebook_editing.as_mut()
+                    {
+                        let first_vis = md
+                            .row_of_line
+                            .get(ed.first_edit_line)
+                            .copied()
+                            .unwrap_or(ed.first_edit_line);
+                        if let Some(target_row) = vis.checked_sub(first_vis)
+                            && target_row < ed.lines.len()
+                        {
+                            ed.place_caret(
+                                target_row,
+                                usize::from(col.saturating_sub(area_x)),
+                                md.last_area.width,
+                            );
+                            self.editor.refresh_notebook_edit();
+                        }
+                    }
+                    return true;
+                }
+                self.notebook_select_cell(cell);
+                if is_double {
+                    self.notebook_start_edit(Some(cell));
+                    return true;
+                }
+            }
+            if let Some(md) = self.editor.markdown_preview.as_mut()
+                && rect_contains(md.last_area, col, row)
+            {
+                let cell = (row - md.last_area.y, col - md.last_area.x);
+                md.selection = Some((cell, cell));
+                md.dragging = true;
+            }
+            return true;
+        }
         let Some(md) = self.editor.markdown_preview.as_mut() else {
             return false;
         };
+        md.links.focused = None;
         if !rect_contains(md.last_area, col, row) {
             // A press elsewhere drops the selection, like the editor's.
             if md.has_selection() {
@@ -278,6 +346,35 @@ impl App {
         }
         let visual = (row - md.last_area.y) as usize + md.scroll as usize;
         md.run_rows.iter().position(|r| *r == visual)
+    }
+
+    /// The keyboard uses the click handler's targets and scheme checks.
+    pub(super) fn preview_link_key(&mut self, key: KeyEvent) -> bool {
+        let Some(md) = self.editor.markdown_preview.as_mut() else {
+            return false;
+        };
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.status = match md.focus_link(shift || key.code == KeyCode::BackTab) {
+                    Some(dest) => format!("{dest} (Enter to follow, Esc to clear)"),
+                    None => "No links in this preview".into(),
+                };
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                let Some(index) = md.links.focused.take() else {
+                    return false;
+                };
+                self.follow_preview_link(index);
+            }
+            KeyCode::Esc if md.links.focused.take().is_some() => {
+                self.status = "Link selection cleared".into();
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Follow link `idx` of the open preview (#931), as VS Code's preview
@@ -435,7 +532,7 @@ impl App {
     /// moved anything.
     pub fn sync_markdown_scroll(&mut self) -> bool {
         let active = &*self.editor;
-        let Some(path) = active.path.clone() else {
+        let Some(path) = active.path.as_deref() else {
             self.md_scroll_synced = None;
             return false;
         };
@@ -447,10 +544,15 @@ impl App {
             },
             None => (false, active.scroll),
         };
-        let key = (path.clone(), leads_preview, line);
-        if self.md_scroll_synced.as_ref() == Some(&key) {
+        // Compared in place: a pass where neither pane moved copies nothing.
+        if self
+            .md_scroll_synced
+            .as_ref()
+            .is_some_and(|(p, l, n)| p == path && *l == leads_preview && *n == line)
+        {
             return false;
         }
+        let path = path.to_path_buf();
         let mut moved = false;
         for group in self.editor_layout.inactive_groups_mut() {
             let idx = group.active_index();
@@ -472,7 +574,7 @@ impl App {
                 _ => {}
             }
         }
-        self.md_scroll_synced = Some(key);
+        self.md_scroll_synced = Some((path, leads_preview, line));
         moved
     }
 
@@ -485,6 +587,21 @@ impl App {
     /// again. The preview's buffer is never touched, so it stays clean.
     /// Returns true when a preview was rebuilt.
     pub fn sync_markdown_side_previews(&mut self) -> bool {
+        // Most passes have no such preview in front of any pane: nothing to
+        // pair, and no list of the front tabs to build.
+        let side_preview = |ed: &crate::widgets::editor::Editor| {
+            ed.markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.doc_path.is_none())
+        };
+        if !self.editor_layout.all_groups(&self.editor).any(|group| {
+            group
+                .editors
+                .get(group.active_index())
+                .is_some_and(side_preview)
+        }) {
+            return false;
+        }
         let mut tabs: Vec<&mut crate::widgets::editor::Editor> = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
@@ -574,17 +691,18 @@ impl App {
 
     /// Wheel paging for the PDF preview. Differs from the key path twice
     /// over: it clamps at the document ends (no scroll wheel wraps a PDF),
-    /// and a same-direction repeat inside the cooldown is dropped - every
-    /// page step is a synchronous rasteriser run on the UI thread, so a
-    /// momentum flick's burst of wheel events must coalesce instead of
-    /// freezing the TUI for one render per event. A reversal is deliberate
+    /// and a same-direction repeat inside the cooldown is dropped - a
+    /// momentum flick's burst of wheel events must coalesce into one page
+    /// step, not race through a page per event. A reversal is deliberate
     /// and always passes.
     pub(super) fn wheel_pdf_page(&mut self, delta: i32) {
         let doc = self.editor.path.clone();
         if pdf_wheel_cooling(self.last_pdf_wheel.as_ref(), delta, &doc) {
             return;
         }
-        let Some(cur) = self.editor.pdf_page() else {
+        // From the page asked for last: the one on screen may still be
+        // rendering the previous step (#2824).
+        let Some(cur) = self.editor.pdf_target_page() else {
             return;
         };
         let target = if delta >= 0 {
@@ -593,11 +711,6 @@ impl App {
             cur.saturating_sub(delta.unsigned_abs()).max(1)
         };
         self.editor.set_pdf_page(target);
-        // Stamped AFTER the rasterise: the flick's remaining events queued
-        // while the render ran, so a stamp taken at entry had already aged
-        // by the render's duration when they were processed — a render
-        // slower than the cooldown let every queued event through, one
-        // blocking render each.
         self.last_pdf_wheel = Some((std::time::Instant::now(), delta.signum(), doc));
     }
 
@@ -606,8 +719,10 @@ impl App {
     }
 
     /// Resolve the PDF link under a click at screen cell (`col`, `row`) on
-    /// the focused PDF preview, extracting the current page's link regions
-    /// on first use (and caching them on the tab until the page changes).
+    /// the focused PDF preview, from the current page's link regions, kept
+    /// on the tab until the page changes. Before the first click on a page
+    /// they are read on a job (#2824), and the click acts when they are in
+    /// ([`Self::poll_pdf_previews`]).
     pub(super) fn pdf_link_target_at(
         &mut self,
         col: u16,
@@ -634,19 +749,110 @@ impl App {
                 (image.pixel_w, image.pixel_h),
             )?
         };
-        let pdf = self.editor.image.as_mut()?.pdf.as_mut()?;
-        if pdf.links.is_none() {
-            match crate::pdf::page_links(&pdf.source_path, pdf.current_page) {
-                Ok(links) => pdf.links = Some(links),
-                // Not cached: a mid-write extraction failure (pdflatex
-                // rebuilding the file) heals on the next click.
-                Err(e) => {
-                    self.status = format!("PDF links unavailable: {e}");
-                    return None;
+        let pdf = self.editor.image.as_ref()?.pdf.as_ref()?;
+        let Some(links) = pdf.links.as_ref() else {
+            self.editor.read_pdf_links_for(frac);
+            return None;
+        };
+        Some(links.link_at(frac)?.target.clone())
+    }
+
+    /// Settle the PDF previews' work that finished off the UI thread
+    /// (#2824): a page that landed is shown, and a click that waited for its
+    /// page's links acts now. Whether anything on screen changed.
+    pub(super) fn poll_pdf_previews(&mut self) -> bool {
+        let mut changed = false;
+        // What the tab in front says once its work lands: a page that would
+        // not render, or a file the PDF viewer turned away to the hex viewer.
+        // Its open said "Opened …" long before (#2829 review).
+        // Only the tab's own PDF work writes its status, so a tab with none
+        // running keeps what it said and it is not copied.
+        let said = self
+            .editor
+            .pdf_jobs
+            .busy()
+            .then(|| self.editor.status.clone());
+        // Whether a rebuild on disk finished rendering, said or not.
+        let mut rebuilt = false;
+        for (g, group) in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .enumerate()
+        {
+            let active = group.active_index();
+            for (i, editor) in group.editors.iter_mut().enumerate() {
+                let rebuilding = editor.pdf_jobs.reloading();
+                changed |= editor.poll_pdf_jobs();
+                rebuilt |= rebuilding && !editor.pdf_jobs.reloading();
+                // A click acts on the preview in front: one left waiting on
+                // a tab or group the user has since left is dropped, so it
+                // never fires on their return.
+                if (g, i) != (0, active) {
+                    editor.pdf_jobs.waiting_click = None;
                 }
             }
         }
-        Some(pdf.links.as_ref()?.link_at(frac)?.target.clone())
+        if said.is_some_and(|said| self.editor.status != said) {
+            self.status = self.editor.status.clone();
+            changed = true;
+        }
+        // A rebuild on disk that landed is said as the sweep says a reload
+        // (#2827).
+        let mut landed = self.editor.take_landed_reloads();
+        for group in self.editor_layout.inactive_groups_mut() {
+            let more = group.take_landed_reloads();
+            landed.reloaded.extend(more.reloaded);
+            landed.failed.extend(more.failed);
+        }
+        if !landed.is_empty() {
+            self.announce_external_changes(landed);
+            changed = true;
+        }
+        if rebuilt {
+            // The file may have been written again while it rendered, and
+            // the sweeps meanwhile left it alone (one rebuild at a time):
+            // look again now, or that write waits for some other change on
+            // disk to be noticed at all. A rebuild that failed quietly,
+            // because the file had moved on, is the likeliest case of all
+            // (#2830 review).
+            self.reload_open_file_after_external_change();
+            changed = true;
+        }
+        let links_in = self
+            .editor
+            .image
+            .as_ref()
+            .and_then(|i| i.pdf.as_ref())
+            .is_some_and(|pdf| pdf.links.is_some());
+        let clicked = links_in
+            .then(|| self.editor.pdf_jobs.waiting_click.take())
+            .flatten();
+        if let Some(frac) = clicked {
+            let target = self
+                .editor
+                .image
+                .as_ref()
+                .and_then(|i| i.pdf.as_ref())
+                .and_then(|pdf| pdf.links.as_ref())
+                .and_then(|links| links.link_at(frac))
+                .map(|link| link.target.clone());
+            if let Some(target) = target {
+                self.follow_pdf_link(target);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Follow a PDF link: an external URL opens in the browser (via the drop
+    /// relay on a remote session), an internal target flips to its page.
+    pub(super) fn follow_pdf_link(&mut self, target: crate::pdf::LinkTarget) {
+        match target {
+            crate::pdf::LinkTarget::Url(url) => {
+                self.open_web_url(&url, WebOpenOpts::default());
+            }
+            crate::pdf::LinkTarget::Page(page) => self.jump_pdf_page(page),
+        }
     }
 
     pub(super) fn focused_image_side(&self) -> usize {
@@ -690,33 +896,38 @@ impl App {
             .filter(|h| !h.is_empty())
             .cloned()
             .unwrap_or_else(|| format!("column {}", col + 1));
-        let ascending = data.sort_by_column(col);
-        sheet.dirty = true;
-        self.editor.mark_dirty();
+        sheet.commit_edit();
+        let ascending = sheet.sort_rows(col);
+        let dirty = sheet.dirty;
+        self.editor.set_dirty(dirty);
         self.status = format!(
             "Sorted by {name}, {}",
             if ascending { "ascending" } else { "descending" }
         );
     }
 
-    /// Keyboard navigation for spreadsheet preview tabs. All gestures are
-    /// scroll-only: arrows pan one row/column, PageUp/PageDown jump by a
-    /// full viewport, Home/End jump to the first/last row, Tab/Shift+Tab
-    /// switch worksheets. Anything else is swallowed so a stray keystroke
-    /// can't insert characters into a buffer the user can't see.
+    /// Navigate and edit sheets. Undo and redo share their command palette
+    /// routes, including while the grid has an unfinished entry.
     pub(super) fn handle_sheet_key(&mut self, key: KeyEvent) {
         let visible = sheet_visible_rows(self.editor.last_inner);
         let Some(sheet) = self.editor.sheet.as_mut() else {
             return;
         };
-        // Cell editing covers CSV/TSV and (via the umya write path,
-        // #178) xlsx; the legacy binary kinds stay read-only.
-        let editable = matches!(
-            sheet.kind,
-            crate::sheet::SheetKind::Csv
-                | crate::sheet::SheetKind::Tsv
-                | crate::sheet::SheetKind::Xlsx
-        );
+        let editable = sheet.editable();
+        if editable && !key.modifiers.contains(KeyModifiers::ALT) {
+            use crate::widgets::command_palette::Command;
+            if is_editor_undo_key(key) {
+                self.run_command(Command::Undo);
+                return;
+            }
+            if is_editor_redo_key(key)
+                || (key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('y' | 'Y')))
+            {
+                self.run_command(Command::Redo);
+                return;
+            }
+        }
         let total_sheets = sheet.sheets.len();
         let current = sheet.current_sheet;
         let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -867,7 +1078,7 @@ impl App {
             KeyCode::Enter | KeyCode::F(2) => {
                 if editable {
                     if row_count > 0 {
-                        let value = data.cell(data.cur_row, data.cur_col).to_string();
+                        let value = data.cell_value(data.cur_row, data.cur_col).to_string();
                         let cursor = value.len();
                         sheet.editing = Some(crate::sheet::CellEdit { value, cursor });
                     }
@@ -881,12 +1092,13 @@ impl App {
                 return;
             }
             KeyCode::Delete if editable && row_count > 0 => {
-                let (r, c) = (data.cur_row, data.cur_col);
-                data.set_cell(r, c, String::new());
-                if !sheet.cell_edits.contains(&(current, r, c)) {
-                    sheet.cell_edits.push((current, r, c));
-                }
-                sheet.dirty = true;
+                // Clearing a cell changes the edit set too. Discard consent
+                // for an earlier save just as typing a replacement does.
+                sheet.editing = Some(crate::sheet::CellEdit {
+                    value: String::new(),
+                    cursor: 0,
+                });
+                sheet.commit_edit();
                 self.editor.mark_dirty();
                 return;
             }
@@ -965,9 +1177,37 @@ impl App {
         }
     }
 
-    /// Extract the selected member into the session scratch dir and open
-    /// the extracted FILE through the standard dispatch, so text, images,
-    /// PDFs, sheets, and binaries all render with their real viewers.
+    /// Per-archive scratch extraction folder: keyed by the archive's canonical
+    /// path, size and mtime under the process temp dir, with the archive's
+    /// file name as the leaf directory so two archives containing the same
+    /// member path (e.g. `pkg-1.0.whl` vs `pkg-1.1.whl`) never collide on disk
+    /// and tab disambiguation naturally names the source archive (#1063).
+    pub(super) fn archive_extract_dir(archive_path: &Path) -> std::io::Result<PathBuf> {
+        use std::hash::{Hash, Hasher};
+        let canonical =
+            std::fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        canonical.hash(&mut h);
+        if let Ok(meta) = std::fs::metadata(&canonical) {
+            meta.len().hash(&mut h);
+            if let Ok(modified) = meta.modified() {
+                modified.hash(&mut h);
+            }
+        }
+        let archive_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\']))
+            .unwrap_or("archive");
+        Ok(crate::paths::archive_scratch_dir()?
+            .join(format!("{:016x}", h.finish()))
+            .join(archive_name))
+    }
+
+    /// Extract the selected member into a per-archive scratch dir and open
+    /// the extracted FILE read-only through the standard dispatch, so text,
+    /// images, PDFs, sheets, and binaries all render with their real viewers
+    /// and members from different archives never overwrite each other (#1063).
     pub(super) fn open_selected_archive_member(&mut self) {
         let Some((path, kind, member, dir)) = self.editor.archive.as_ref().and_then(|v| {
             let e = v.entries.get(v.selected)?;
@@ -979,15 +1219,38 @@ impl App {
             self.status = String::from("Directories only group members; open a file");
             return;
         }
-        // Session-unique (#198 review): a shared path let another croft
-        // instance overwrite a member between extraction and open.
-        let dest = std::env::temp_dir().join(format!("croft-archive-{}", std::process::id()));
+        let dest = match Self::archive_extract_dir(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Member open failed: {e}");
+                return;
+            }
+        };
+        let archive_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         match crate::archive::extract_member(&path, kind, &member, &dest) {
             Ok(extracted) => {
+                // Extracted copies live in temp scratch rather than the
+                // archive itself: mark them read-only and owner-only so
+                // accidental saves cannot silently write to a temp file and
+                // other local users cannot read them.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &extracted,
+                        std::fs::Permissions::from_mode(0o400),
+                    );
+                }
                 if let Err(e) = self.open_at(&extracted, 0, 0) {
                     self.status = format!("Member open failed: {e}");
                 } else {
-                    self.status = format!("Opened {member} (extracted copy)");
+                    // Pin the extracted member so opening a member from a
+                    // second archive keeps both versions open side by side.
+                    self.editor.pin_active();
+                    self.status = format!("Opened {member} from {archive_name} (read-only copy)");
                 }
             }
             Err(e) => self.status = format!("Member open failed: {e}"),
@@ -1158,44 +1421,17 @@ impl App {
             );
             return;
         }
-        view.editing = None;
+        use crate::sheet::StructureEdit;
+        let action = match cmd {
+            Cmd::SheetInsertRowBelow => StructureEdit::InsertRow,
+            Cmd::SheetDeleteRow => StructureEdit::DeleteRow,
+            Cmd::SheetInsertColRight => StructureEdit::InsertCol,
+            Cmd::SheetDeleteCol => StructureEdit::DeleteCol,
+            _ => return,
+        };
         let current = view.current_sheet;
-        let Some(data) = view.sheets.get_mut(current) else {
-            return;
-        };
-        let (r, c) = (data.cur_row, data.cur_col);
-        let changed = match cmd {
-            Cmd::SheetInsertRowBelow => {
-                let at = if data.row_count() == 0 { 0 } else { r + 1 };
-                data.insert_row(at);
-                data.cur_row = at;
-                true
-            }
-            Cmd::SheetDeleteRow => {
-                let did = data.delete_row(r);
-                data.cur_row = r.min(data.row_count().saturating_sub(1));
-                did
-            }
-            Cmd::SheetInsertColRight => {
-                let at = if data.col_count() == 0 { 0 } else { c + 1 };
-                data.insert_col(at);
-                data.cur_col = at;
-                true
-            }
-            Cmd::SheetDeleteCol => {
-                let did = data.delete_col(c);
-                data.cur_col = c.min(data.col_count().saturating_sub(1));
-                did
-            }
-            _ => false,
-        };
-        // Removing the only row that reached the last column shrinks the
-        // sheet's width too, so the caret column can be past the end (#1137).
-        let last_col = data.col_count().saturating_sub(1);
-        data.cur_col = data.cur_col.min(last_col);
-        data.scroll_col = data.scroll_col.min(data.cur_col);
-        if changed {
-            view.dirty = true;
+        let typed = view.commit_edit().is_some();
+        if view.change_structure(action) || typed {
             let visible = sheet_visible_rows(self.editor.last_inner);
             if let Some(view) = self.editor.sheet.as_mut() {
                 sheet_follow_cursor(view, current, visible);
@@ -1395,31 +1631,7 @@ pub(super) fn ceil_char(s: &str, i: usize) -> usize {
 /// `scroll_col` until the cumulative widths place `cur_col` inside the
 /// last painted body width (frame truth from the render).
 pub(super) fn sheet_follow_cursor(view: &mut crate::sheet::SheetView, idx: usize, visible: usize) {
-    let body_w = view.grid.body_w.max(8) as usize;
-    let Some(data) = view.sheets.get_mut(idx) else {
-        return;
-    };
-    if data.cur_row < data.scroll_row {
-        data.scroll_row = data.cur_row;
-    } else if visible > 0 && data.cur_row >= data.scroll_row + visible {
-        data.scroll_row = data.cur_row + 1 - visible;
-    }
-    if data.cur_col < data.scroll_col {
-        data.scroll_col = data.cur_col;
-    } else {
-        // Advance until the cursor column's right edge fits. `get`, since a
-        // caller that shrank the sheet may not have clamped the caret yet.
-        while data.scroll_col < data.cur_col {
-            let Some(span) = data.col_widths.get(data.scroll_col..=data.cur_col) else {
-                break;
-            };
-            let used: usize = span.iter().map(|&w| w as usize + 1).sum();
-            if used <= body_w {
-                break;
-            }
-            data.scroll_col += 1;
-        }
-    }
+    view.follow_cursor(idx, visible);
 }
 
 pub(super) fn sheet_visible_rows(inner: Rect) -> usize {
@@ -1514,6 +1726,7 @@ pub(super) fn seed_log_highlight_default_at_startup(on: bool) {
 pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenTabState> {
     let path = ed.path.clone()?;
     let (unsaved_text, sheet_cells) = ed.sheet_backup()?;
+    let sheet_formulas = ed.sheet_formula_backup();
     Some(crate::session_state::OpenTabState {
         path: Some(path),
         cursor_row: 0,
@@ -1522,6 +1735,8 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
+        workbook_coordinates: !sheet_cells.is_empty(),
         sheet_cells,
+        sheet_formulas,
     })
 }

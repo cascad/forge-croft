@@ -125,12 +125,22 @@ def check_welcome(demo: Demo) -> None:
     on_screen(demo, "Search files by name", visible=False)
     demo.ctrl_shift("p")
     on_screen(demo, "Type a command")
+    demo.send_text("Move Line")
+    on_screen(demo, "Move Line Up")
+    on_screen(demo, "Move Line Down")
+
+    def selection() -> str | None:
+        match = re.search(r"▎[^\S\n]+(Move Line (?:Up|Down))", demo.capture_text())
+        return match.group(1) if match else None
+
+    wait_for(lambda: selection() is not None, "command palette selects a matching command")
+    first = selection()
     demo.key("C-n")
-    wait_for(lambda: re.search(r"▎ +Move Line Down", demo.capture_text()) is not None,
-             "Ctrl+N should select the next command in the palette")
+    wait_for(lambda: selection() is not None and selection() != first,
+             "Ctrl+N should select the next matching command in the palette")
     demo.key("C-p")
-    wait_for(lambda: re.search(r"▎ +Move Line Up", demo.capture_text()) is not None,
-             "Ctrl+P should select the previous command in the palette")
+    wait_for(lambda: selection() == first,
+             "Ctrl+P should return to the first matching command in the palette")
     demo.key("Escape")
     on_screen(demo, "Type a command", visible=False)
     demo.key("C-e", "C-n")
@@ -563,7 +573,9 @@ def check_vim_hover(demo: Demo) -> None:
 
 
 def check_problems(demo: Demo) -> None:
-    empty = "No problems have been detected in the workspace"
+    def no_problems() -> None:
+        wait_for(lambda: re.search(r"No (?:problems in|workspace report yet)", demo.capture_text()) is not None,
+                 "Problems should show its empty state")
     log = demo.home / "tty.log"
 
     def focus_editor() -> None:
@@ -572,7 +584,7 @@ def check_problems(demo: Demo) -> None:
         cursor_style_after(log, offset, STEADY_BLOCK, "Normal")
 
     demo.ctrl_shift("m")
-    on_screen(demo, empty)
+    no_problems()
     focus_editor()
     flag = demo.project / ".smoke-error"
     flag.touch()
@@ -599,7 +611,7 @@ def check_problems(demo: Demo) -> None:
              "a clean build should clear its underline")
     wait_for(lambda: not error_background_present(), "a clean build should clear the error background")
     demo.ctrl_shift("m")
-    on_screen(demo, empty)
+    no_problems()
 
 
 def check_terminal_copy(demo: Demo) -> None:
@@ -654,7 +666,7 @@ def check_explorer_file_commands(demo: Demo) -> None:
     demo.key("C-e")
     demo.send_text("к")
     on_screen(demo, "Enter to rename")
-    demo.key(*(["BSpace"] * len(original.name)))
+    demo.key("C-a")  # The upstream rename prompt preselects only the stem.
     demo.send_text("note.txt")
     demo.key("Enter")
     renamed = demo.project / "note.txt"
@@ -785,7 +797,8 @@ def check_debugger_setup(demo: Demo) -> None:
 
 
 def check_debug_tree_navigation(demo: Demo) -> None:
-    on_screen(demo, "Program exited without hitting a breakpoint")
+    wait_for(lambda: re.search(r"Program exited without hitting a breakpoint|Debug session ended",
+                               demo.capture_text()) is not None, "the previous debug session should end")
     (demo.home / "debug-tree-smoke").touch()
     demo.key("F5")
     demo.ctrl_shift("d")
@@ -877,7 +890,9 @@ case "$1:$5" in
             echo 'smoke pip failure' >&2
             exit 1
         fi
-        touch "$HOME/debugpy-installed" ;;
+        package="$HOME/.croft/debug-venv/lib/python3.14/site-packages/debugpy"
+        mkdir -p "$package"
+        touch "$package/__init__.py" "$HOME/debugpy-installed" ;;
     *) exit 1 ;;
 esac
 """,
@@ -1127,7 +1142,9 @@ def check_dev_launch(parent: Path) -> None:
                      'cp "$PROBE" "$CARGO_TARGET_DIR/remote-fast/croft"\n')
     cargo.chmod(0o755)
     probe = parent / "probe"
-    probe.write_text('#!/bin/sh\nif test "$1" != --version; then pwd -P > "$LAUNCHED"; fi\n')
+    probe.write_text('#!/bin/sh\nif test "$1" != --version; then\n'
+                     '    test "$CROFT_NO_UPDATE_CHECK" = 1 || exit 4\n'
+                     '    pwd -P > "$LAUNCHED"\nfi\n')
     log = parent / "launched"
     project = parent / "dev project"
     project.mkdir()

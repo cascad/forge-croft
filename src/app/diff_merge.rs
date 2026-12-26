@@ -3,6 +3,87 @@
 
 use super::*;
 
+/// Why Compare with Saved refused a tab with no text buffer (#993).
+pub(super) const COMPARE_SAVED_TEXT_ONLY: &str =
+    "Compare with Saved: only text buffers can be compared";
+
+/// The history scrubber's own state (#371): where it stands, the
+/// historical view painted in place of the editor and what it was built
+/// for, its slider, and the texts, trees, names, views and outlines it
+/// keeps while scrubbing.
+pub(super) struct ScrubState {
+    /// The open history scrubber (#371), or `None` when the editor is
+    /// showing the live buffer. `Some` at `Position::Working` is a real
+    /// state: the scrubber is open and parked at the user's own edits.
+    pub(super) scrubber: Option<crate::scrubber::Scrubber>,
+    /// The active file as it was at the scrubber's commit (#371): a separate
+    /// read-only editor painted in place of the live one, which is never
+    /// touched. `None` at the working tree.
+    pub(super) view: Option<crate::widgets::editor::Editor>,
+    /// The file `view` was built for. Switching tabs while scrubbing
+    /// rebuilds the view for the new file rather than showing the old one's
+    /// history over it.
+    pub(super) view_for: Option<PathBuf>,
+    /// The file and commit the OUTLINE currently shows while scrubbing
+    /// (#371), so it is recomputed once per step, and so leaving the
+    /// scrubber knows to bring the live file's outline back.
+    pub(super) outline_key: Option<(PathBuf, String)>,
+    /// The scrubber slider's track, from the last frame (#371).
+    pub(super) slider: Rect,
+    /// File text per (commit, workspace-relative path) for the scrubber;
+    /// `None` records that the file did not exist there.
+    pub(super) cache: std::collections::HashMap<(String, String), Option<std::sync::Arc<str>>>,
+    /// Each scrubbed commit's tree under the workspace root, for the
+    /// Explorer's dimming (#371); `None` records that the listing failed.
+    pub(super) trees:
+        std::collections::HashMap<String, Option<std::sync::Arc<crate::git::CommitTree>>>,
+    /// Per workspace-relative path, the name the file had at each commit
+    /// the scrubber walks, so history before a rename reads the old name
+    /// (#1304). One `--follow` walk per file per scrub.
+    pub(super) names: std::collections::HashMap<
+        String,
+        std::sync::Arc<std::collections::HashMap<String, String>>,
+    >,
+    /// Builds highlighted historical views off the UI thread (#371),
+    /// started on the first step.
+    pub(super) builder: Option<crate::scrubber::ViewBuilder>,
+    /// Finished views near the scrubber's cursor, most recently used last,
+    /// at most `SCRUB_VIEWS_KEPT`.
+    pub(super) views: crate::scrubber::KeptViews,
+    /// Plain stand-ins near the cursor, ready for the next step, likewise.
+    pub(super) plain: crate::scrubber::KeptViews,
+    /// Each built view's outline, parsed with it off the UI thread, for the
+    /// OUTLINE to show while scrubbing. Dropped with the kept views.
+    pub(super) outlines: std::collections::HashMap<
+        crate::scrubber::ViewKey,
+        Vec<crate::lsp::manager::OutlineSymbol>,
+    >,
+    /// What `view` shows, and whether it is the finished view rather
+    /// than the plain stand-in awaiting one.
+    pub(super) view_key: Option<(crate::scrubber::ViewKey, bool)>,
+}
+
+impl ScrubState {
+    /// Closed, with nothing built or kept.
+    pub(super) fn new() -> Self {
+        Self {
+            scrubber: None,
+            view: None,
+            view_for: None,
+            outline_key: None,
+            slider: Rect::default(),
+            cache: std::collections::HashMap::new(),
+            trees: std::collections::HashMap::new(),
+            names: std::collections::HashMap::new(),
+            builder: None,
+            views: std::collections::VecDeque::new(),
+            plain: std::collections::VecDeque::new(),
+            outlines: std::collections::HashMap::new(),
+            view_key: None,
+        }
+    }
+}
+
 impl App {
     /// F7 / Shift+F7: move the caret to the next / previous conflict header,
     /// wrapping, and say which of how many the caret landed on.
@@ -526,6 +607,10 @@ impl App {
         };
         let mode = diff.ws_mode.next();
         diff.set_whitespace_mode(mode);
+        let active_idx = diff.active_find_index();
+        if self.editor_find.is_some() {
+            self.diff_find_apply(active_idx.unwrap_or(0));
+        }
         self.status = format!("Diff: ignore whitespace {}", mode.label());
     }
 
@@ -665,6 +750,169 @@ impl App {
             .open_diff_resolved(left, right, left_unsaved, right_unsaved)
     }
 
+    /// Every open non-diff tab holding `path`, in every split group, matched
+    /// by path or by canonical path.
+    fn open_tabs_of<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl Iterator<Item = &'a crate::widgets::editor::Editor> + 'a {
+        let canon = std::fs::canonicalize(path).ok();
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.iter_tabs())
+            .filter(move |tab| {
+                tab.diff.is_none()
+                    && tab.path.as_deref().is_some_and(|p| {
+                        p == path
+                            || canon.as_deref().is_some_and(|c| {
+                                std::fs::canonicalize(p).ok().as_deref() == Some(c)
+                            })
+                    })
+            })
+    }
+
+    /// Encoding of an open non-diff text tab for `path` across all groups,
+    /// defaulting to UTF-8 when no tab holds it.
+    fn encoding_of_open_tab(&self, path: &Path) -> &'static encoding_rs::Encoding {
+        self.open_tabs_of(path)
+            .next()
+            .map_or(encoding_rs::UTF_8, |tab| tab.encoding)
+    }
+
+    /// Whether `path` is open only in views without a text buffer (a sheet
+    /// grid, a hex view, an image): their pending edits have no text to diff,
+    /// so a comparison would show the disk against itself.
+    pub(super) fn only_non_text_tabs_hold(&self, path: &Path) -> bool {
+        let mut tabs = self.open_tabs_of(path).peekable();
+        tabs.peek().is_some() && tabs.all(|tab| tab.has_non_text_view())
+    }
+
+    /// Live buffer text of `path` from any open text tab (preferring dirty
+    /// buffers across all split groups), plus whether that text is unsaved.
+    /// Both kinds are the text a save would write, line endings included,
+    /// so a clean CRLF buffer matches its file byte for byte.
+    fn live_text_in_any_group(&self, path: &Path) -> Option<(String, bool)> {
+        if let Some(unsaved) = self.unsaved_text_in_any_group(path) {
+            return Some((unsaved, true));
+        }
+        self.open_tabs_of(path)
+            .find(|tab| !tab.has_non_text_view())
+            .map(|tab| (tab.content_for_disk(), false))
+    }
+
+    /// Diff the file on disk (read fresh, decoded with the buffer's encoding)
+    /// against the live buffer for `path` (#993).
+    pub(super) fn compare_file_with_saved(&mut self, path: &Path) {
+        if self.only_non_text_tabs_hold(path) {
+            self.status = String::from(COMPARE_SAVED_TEXT_ONLY);
+            return;
+        }
+        let enc = self.encoding_of_open_tab(path);
+        let bytes = match crate::widgets::editor::read_regular_text_bytes(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.status = format!("Compare with Saved failed: {e}");
+                return;
+            }
+        };
+        let disk_text = crate::widgets::editor::decode_blob(&bytes, enc)
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+        let (live_text, right_is_unsaved) = self
+            .live_text_in_any_group(path)
+            .unwrap_or_else(|| (disk_text.clone(), false));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let left_label = PathBuf::from(format!("{name} (on disk)"));
+        self.editor.open_compare_diff_tab(
+            left_label,
+            &disk_text,
+            &live_text,
+            path,
+            right_is_unsaved,
+            enc,
+        );
+        self.focus_pane(Pane::Editor);
+        self.status = format!("Diff: {name} (on disk) \u{2194} {name}");
+    }
+
+    /// **File: Compare Active File with Saved** (`Cmd+K Cmd+D`, #993): diff
+    /// the saved bytes on disk against the active buffer.
+    pub(super) fn compare_active_file_with_saved(&mut self) {
+        if self.editor.has_non_text_view() && self.editor.diff.is_none() {
+            self.status = String::from(COMPARE_SAVED_TEXT_ONLY);
+            return;
+        }
+        let Some(path) = self.editor.path.clone().filter(|_| !self.editor.scratch) else {
+            self.status = String::from("Compare with Saved: active buffer has no file on disk");
+            return;
+        };
+        self.compare_file_with_saved(&path);
+    }
+
+    /// **File: Compare Active File with Clipboard** (`Cmd+K Cmd+C`, #993): diff
+    /// the current clipboard text against the active text buffer.
+    pub(super) fn compare_active_file_with_clipboard(&mut self) {
+        if self.editor.has_non_text_view() && self.editor.diff.is_none() {
+            self.status = String::from("Compare with Clipboard: only text buffers can be compared");
+            return;
+        }
+        let Some(clip) = self.clipboard_text().filter(|s| !s.is_empty()) else {
+            self.status = String::from("Compare with Clipboard: clipboard is empty");
+            return;
+        };
+        let (right_path, live_text, right_is_unsaved, enc) = if self.editor.diff.is_some() {
+            let Some(path) = self.editor.path.clone() else {
+                self.status = String::from("Compare with Clipboard: no active text buffer");
+                return;
+            };
+            let enc = self.encoding_of_open_tab(&path);
+            let (text, unsaved) = match self.live_text_in_any_group(&path) {
+                Some(pair) => pair,
+                None => match crate::widgets::editor::read_regular_text_bytes(&path) {
+                    Ok(bytes) => (
+                        crate::widgets::editor::decode_blob(&bytes, enc)
+                            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+                        false,
+                    ),
+                    Err(e) => {
+                        self.status = format!("Compare with Clipboard failed: {e}");
+                        return;
+                    }
+                },
+            };
+            (path, text, unsaved, enc)
+        } else {
+            let path = self.editor.path.clone().unwrap_or_else(|| {
+                PathBuf::from(match self.editor.untitled {
+                    Some(n) => format!("Untitled-{n}"),
+                    None => String::from("untitled"),
+                })
+            });
+            (
+                path,
+                self.editor.document_text(),
+                self.editor.dirty,
+                self.editor.encoding,
+            )
+        };
+        let right_name = right_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| right_path.display().to_string());
+        self.editor.open_compare_diff_tab(
+            PathBuf::from("Clipboard"),
+            &clip,
+            &live_text,
+            &right_path,
+            right_is_unsaved,
+            enc,
+        );
+        self.focus_pane(Pane::Editor);
+        self.status = format!("Diff: Clipboard \u{2194} {right_name}");
+    }
+
     /// Rebuild every open diff view, in every split group, whose sides may
     /// have moved (#471), keeping each reader's viewport. Returns true when
     /// any view's content actually changed, so the caller owes a redraw.
@@ -712,6 +960,12 @@ impl App {
                 let Some(old) = ed.diff.as_ref() else {
                     continue;
                 };
+                // While editing, a watcher event must not silently replace
+                // unsaved text with disk contents. The text tab tracks
+                // conflicts. Its next save/discard releases this gate.
+                if old.right_buffer.is_some() && old.right_is_unsaved {
+                    continue;
+                }
                 let Some(mut fresh) = rebuild_diff_view(old, git_too, heads_moved, &touched) else {
                     continue;
                 };
@@ -771,16 +1025,16 @@ impl App {
         // first rather than HEAD, and stepping back from the working tree
         // lands on a commit the current branch may not even contain.
         let commits = crate::git::branch_history(self.workspace_root(), SCRUB_COMMIT_LIMIT);
-        self.scrub_view = None;
-        self.scrub_view_key = None;
+        self.scrub.view = None;
+        self.scrub.view_key = None;
         self.tree.scrub_tree = None;
-        self.scrub_names.clear();
+        self.scrub.names.clear();
         if commits.is_empty() {
             self.status = String::from("No commits to scrub through");
             return;
         }
         let n = commits.len();
-        self.scrubber = Some(crate::scrubber::Scrubber::new(commits));
+        self.scrub.scrubber = Some(crate::scrubber::Scrubber::new(commits));
         self.status = format!(
             "Scrubbing {n} commits — arrows step, Enter opens a commit's version, Home returns to your working tree"
         );
@@ -793,7 +1047,7 @@ impl App {
     /// not a mode that swallows the keyboard, so a key it does not use keeps
     /// its normal meaning rather than being silently eaten.
     pub(super) fn handle_scrubber_key(&mut self, code: KeyCode) -> bool {
-        let Some(scrub) = self.scrubber.as_mut() else {
+        let Some(scrub) = self.scrub.scrubber.as_mut() else {
             return false;
         };
         match code {
@@ -811,13 +1065,13 @@ impl App {
                 // Closing returns to the live buffer by construction: the
                 // scrubber never replaced it, so there is nothing to put
                 // back and no path where unsaved edits could be lost.
-                self.scrubber = None;
-                self.scrub_view = None;
-                self.scrub_view_key = None;
-                self.scrub_views.clear();
-                self.scrub_plain.clear();
-                self.scrub_outlines.clear();
-                self.scrub_builder = None;
+                self.scrub.scrubber = None;
+                self.scrub.view = None;
+                self.scrub.view_key = None;
+                self.scrub.views.clear();
+                self.scrub.plain.clear();
+                self.scrub.outlines.clear();
+                self.scrub.builder = None;
                 self.sync_scrub_tree();
                 self.status = String::from("Left the history scrubber");
                 return true;
@@ -827,7 +1081,7 @@ impl App {
         // git's own short hash, not a byte slice of the full one: that
         // slice is safe only while the string is ASCII hex, and the width
         // git abbreviates to is per-repo rather than always seven.
-        self.status = match self.scrubber.as_ref().and_then(|s| s.commit()) {
+        self.status = match self.scrub.scrubber.as_ref().and_then(|s| s.commit()) {
             Some(c) => format!("At {} — {}", c.short_hash, c.summary),
             None => String::from("At your working tree"),
         };
@@ -847,7 +1101,13 @@ impl App {
         crate::git::GraphCommit,
         Option<std::sync::Arc<str>>,
     )> {
-        let Some(commit) = self.scrubber.as_ref().and_then(|s| s.commit()).cloned() else {
+        let Some(commit) = self
+            .scrub
+            .scrubber
+            .as_ref()
+            .and_then(|s| s.commit())
+            .cloned()
+        else {
             self.status = String::from("Step the scrubber to a commit first");
             return None;
         };
@@ -865,7 +1125,8 @@ impl App {
         };
         let name = self.scrub_name_at(&rel, &commit.hash);
         let text = self
-            .scrub_cache
+            .scrub
+            .cache
             .entry((commit.hash.clone(), rel.clone()))
             .or_insert_with(|| {
                 crate::git::read_file_at_rev(&root, &commit.hash, &name)
@@ -878,13 +1139,13 @@ impl App {
 
     /// Leave the scrubber for a tab that shows what it was showing.
     pub(super) fn close_scrubber_for_tab(&mut self) {
-        self.scrubber = None;
-        self.scrub_view = None;
-        self.scrub_view_key = None;
-        self.scrub_views.clear();
-        self.scrub_plain.clear();
-        self.scrub_outlines.clear();
-        self.scrub_builder = None;
+        self.scrub.scrubber = None;
+        self.scrub.view = None;
+        self.scrub.view_key = None;
+        self.scrub.views.clear();
+        self.scrub.plain.clear();
+        self.scrub.outlines.clear();
+        self.scrub.builder = None;
         self.sync_scrub_tree();
         self.focus_pane(Pane::Editor);
     }
@@ -942,11 +1203,11 @@ impl App {
     /// Seek the scrubber to the stop under screen column `col` on the
     /// slider, and show that commit.
     pub(super) fn scrub_seek_column(&mut self, col: u16) {
-        let track = self.scrub_slider;
+        let track = self.scrub.slider;
         if track.width == 0 {
             return;
         }
-        let Some(scrub) = self.scrubber.as_mut() else {
+        let Some(scrub) = self.scrub.scrubber.as_mut() else {
             return;
         };
         let span = track.width.saturating_sub(1).max(1) as f32;
@@ -956,7 +1217,7 @@ impl App {
         if scrub.position() == before {
             return;
         }
-        self.status = match self.scrubber.as_ref().and_then(|s| s.commit()) {
+        self.status = match self.scrub.scrubber.as_ref().and_then(|s| s.commit()) {
             Some(c) => format!("At {} — {}", c.short_hash, c.summary),
             None => String::from("At your working tree"),
         };
@@ -969,8 +1230,8 @@ impl App {
     /// oldest loaded commit on the left to the working tree on the right,
     /// with the handle where the view is.
     pub(super) fn render_scrub_slider(&mut self, frame: &mut ratatui::Frame) {
-        self.scrub_slider = Rect::default();
-        let Some(scrub) = self.scrubber.as_ref() else {
+        self.scrub.slider = Rect::default();
+        let Some(scrub) = self.scrub.scrubber.as_ref() else {
             return;
         };
         let body = self.editor.last_body;
@@ -992,7 +1253,8 @@ impl App {
         let label = match (scrub.position(), scrub.commit()) {
             (crate::scrubber::Position::At(i), Some(c)) => {
                 let then = rel.as_ref().and_then(|rel| {
-                    self.scrub_names
+                    self.scrub
+                        .names
                         .get(rel)?
                         .get(&c.hash)
                         .filter(|n| *n != rel)
@@ -1039,14 +1301,14 @@ impl App {
                 Style::default().fg(fg).bg(bar_bg),
             );
         }
-        self.scrub_slider = track;
+        self.scrub.slider = track;
     }
 
     /// While a commit is on screen (#371), an Outline or breadcrumb jump
     /// lands in the historical view, whose symbols they list, not in the
     /// hidden live buffer. Returns whether it did.
     pub(super) fn jump_in_scrub_view(&mut self, line: u32) -> bool {
-        let Some(view) = self.scrub_view.as_mut() else {
+        let Some(view) = self.scrub.view.as_mut() else {
             return false;
         };
         let line = (line as usize).min(view.lines.len().saturating_sub(1));
@@ -1062,13 +1324,14 @@ impl App {
     /// listing is cached per commit like the file text, so stepping back
     /// over a visited commit costs no git process.
     pub(super) fn sync_scrub_tree(&mut self) {
-        let Some(commit) = self.scrubber.as_ref().and_then(|s| s.commit()) else {
+        let Some(commit) = self.scrub.scrubber.as_ref().and_then(|s| s.commit()) else {
             self.tree.scrub_tree = None;
             return;
         };
         let root = self.workspace_root().to_path_buf();
         let present = self
-            .scrub_trees
+            .scrub
+            .trees
             .entry(commit.hash.clone())
             .or_insert_with(|| crate::git::tree_paths(&root, &commit.hash).map(std::sync::Arc::new))
             .clone();
@@ -1081,20 +1344,26 @@ impl App {
     /// costs no git process.
     pub(super) fn rebuild_scrub_view(&mut self) {
         self.sync_scrub_tree();
-        self.scrub_for = self.editor.path.clone();
+        self.scrub.view_for = self.editor.path.clone();
         // Read before the view is parked: the next one looks where it did.
         let anchor = self.scrub_view_anchor();
         self.park_scrub_view();
-        let Some(commit) = self.scrubber.as_ref().and_then(|s| s.commit()).cloned() else {
-            self.scrub_view = None;
-            self.scrub_view_key = None;
+        let Some(commit) = self
+            .scrub
+            .scrubber
+            .as_ref()
+            .and_then(|s| s.commit())
+            .cloned()
+        else {
+            self.scrub.view = None;
+            self.scrub.view_key = None;
             // At the working tree: have the first steps back ready.
             self.prefetch_scrub_views();
             return;
         };
         let Some(path) = self.editor.path.clone() else {
-            self.scrub_view = None;
-            self.scrub_view_key = None;
+            self.scrub.view = None;
+            self.scrub.view_key = None;
             return;
         };
         let root = self.workspace_root().to_path_buf();
@@ -1102,8 +1371,8 @@ impl App {
             .strip_prefix(&root)
             .map(|p| p.to_string_lossy().into_owned())
         else {
-            self.scrub_view = None;
-            self.scrub_view_key = None;
+            self.scrub.view = None;
+            self.scrub.view_key = None;
             return;
         };
         let key = crate::scrubber::ViewKey {
@@ -1119,15 +1388,16 @@ impl App {
                 .and_then(|i| kept.remove(i))
                 .map(|(_, v)| v)
         };
-        let (view, finished) = match take(&mut self.scrub_views) {
+        let (view, finished) = match take(&mut self.scrub.views) {
             Some(v) => (Some(v), true),
-            None => (take(&mut self.scrub_plain), false),
+            None => (take(&mut self.scrub.plain), false),
         };
         // Neither ready (the first step, or a jump): build the stand-in here.
         let name = self.scrub_name_at(&rel, &commit.hash);
         let view = view.or_else(|| {
             let text = self
-                .scrub_cache
+                .scrub
+                .cache
                 .entry((commit.hash.clone(), rel.clone()))
                 .or_insert_with(|| {
                     crate::git::read_file_at_rev(&root, &commit.hash, &name)
@@ -1144,8 +1414,8 @@ impl App {
         });
         let Some(mut view) = view else { return };
         Self::align_scrub_view(&mut view, anchor);
-        self.scrub_view = Some(view);
-        self.scrub_view_key = Some((key, finished));
+        self.scrub.view = Some(view);
+        self.scrub.view_key = Some((key, finished));
         self.request_scrub_views(&root, &path, &rel);
     }
 
@@ -1155,16 +1425,17 @@ impl App {
         &mut self,
         rel: &str,
     ) -> std::sync::Arc<std::collections::HashMap<String, String>> {
-        if let Some(names) = self.scrub_names.get(rel) {
+        if let Some(names) = self.scrub.names.get(rel) {
             return std::sync::Arc::clone(names);
         }
-        let Some(scrub) = self.scrubber.as_ref() else {
+        let Some(scrub) = self.scrub.scrubber.as_ref() else {
             return Default::default();
         };
         let touched = crate::git::follow_names(self.workspace_root(), rel, SCRUB_COMMIT_LIMIT);
         let names =
             std::sync::Arc::new(crate::scrubber::names_by_commit(scrub.commits(), &touched));
-        self.scrub_names
+        self.scrub
+            .names
             .insert(rel.to_string(), std::sync::Arc::clone(&names));
         names
     }
@@ -1183,16 +1454,16 @@ impl App {
     /// `SCRUB_VIEWS_KEPT` (a big file's view holds its whole text and
     /// highlighting).
     pub(super) fn park_scrub_view(&mut self) {
-        let Some((key, finished)) = self.scrub_view_key.take() else {
+        let Some((key, finished)) = self.scrub.view_key.take() else {
             return;
         };
-        let Some(view) = self.scrub_view.take() else {
+        let Some(view) = self.scrub.view.take() else {
             return;
         };
         if finished {
             self.keep_scrub_view(key, view);
         } else {
-            Self::keep_view(&mut self.scrub_plain, key, view);
+            Self::keep_view(&mut self.scrub.plain, key, view);
         }
     }
 
@@ -1202,12 +1473,12 @@ impl App {
         view: crate::widgets::editor::Editor,
     ) {
         // Its stand-in is no longer needed.
-        if let Some(i) = self.scrub_plain.iter().position(|(k, _)| *k == key)
-            && let Some(stale) = self.scrub_plain.remove(i)
+        if let Some(i) = self.scrub.plain.iter().position(|(k, _)| *k == key)
+            && let Some(stale) = self.scrub.plain.remove(i)
         {
             fs_watch::offload_drop(stale);
         }
-        Self::keep_view(&mut self.scrub_views, key, view);
+        Self::keep_view(&mut self.scrub.views, key, view);
     }
 
     /// Keep `view` as the most recently used in `kept`, dropping the least
@@ -1252,7 +1523,7 @@ impl App {
     /// screen was looking (a symbol jump moves it), else where the live
     /// buffer is. `(scroll, cursor_row)`.
     pub(super) fn scrub_view_anchor(&self) -> (usize, usize) {
-        match self.scrub_view.as_ref() {
+        match self.scrub.view.as_ref() {
             Some(prev) if prev.path.is_some() && prev.path == self.editor.path => {
                 (prev.scroll, prev.cursor_row)
             }
@@ -1275,7 +1546,7 @@ impl App {
     /// and finished views for the ones without one; most urgent first.
     pub(super) fn request_scrub_views(&mut self, root: &Path, path: &Path, rel: &str) {
         let names = self.scrub_names(rel);
-        let Some(scrub) = self.scrubber.as_ref() else {
+        let Some(scrub) = self.scrub.scrubber.as_ref() else {
             return;
         };
         let jobs: Vec<crate::scrubber::ViewJob> = scrub
@@ -1299,22 +1570,23 @@ impl App {
                     .to_string(),
                 parent: c.parents.first().cloned(),
                 text: self
-                    .scrub_cache
+                    .scrub
+                    .cache
                     .get(&(c.hash.clone(), rel.to_string()))
                     .cloned(),
                 parent_text: c
                     .parents
                     .first()
-                    .and_then(|p| self.scrub_cache.get(&(p.clone(), rel.to_string())).cloned()),
+                    .and_then(|p| self.scrub.cache.get(&(p.clone(), rel.to_string())).cloned()),
             })
             .collect();
-        let shown = self.scrub_view_key.as_ref();
+        let shown = self.scrub.view_key.as_ref();
         let has_finished = |key: &crate::scrubber::ViewKey| {
-            self.scrub_views.iter().any(|(k, _)| k == key)
+            self.scrub.views.iter().any(|(k, _)| k == key)
                 || shown.is_some_and(|(k, f)| k == key && *f)
         };
         let has_plain = |key: &crate::scrubber::ViewKey| {
-            self.scrub_plain.iter().any(|(k, _)| k == key) || shown.is_some_and(|(k, _)| k == key)
+            self.scrub.plain.iter().any(|(k, _)| k == key) || shown.is_some_and(|(k, _)| k == key)
         };
         let finished: Vec<crate::scrubber::ViewJob> = jobs
             .iter()
@@ -1326,7 +1598,8 @@ impl App {
             .filter(|j| !has_finished(&j.key) && !has_plain(&j.key))
             .collect();
         let builder = self
-            .scrub_builder
+            .scrub
+            .builder
             .get_or_insert_with(|| crate::scrubber::ViewBuilder::start(root.to_path_buf()));
         builder.want(plain, finished);
     }
@@ -1335,50 +1608,52 @@ impl App {
     /// finished one in for the stand-in on screen. True when the screen
     /// changed.
     pub fn drain_scrub_views(&mut self) -> bool {
-        let Some(builder) = self.scrub_builder.as_ref() else {
+        let Some(builder) = self.scrub.builder.as_ref() else {
             return false;
         };
         let built = builder.drain();
         let mut changed = false;
         for b in built {
             let rel = b.key.rel.clone();
-            self.scrub_cache
+            self.scrub
+                .cache
                 .entry((b.key.hash.clone(), rel.clone()))
                 .or_insert(b.text);
             if let Some((parent, text)) = b.parent_text {
-                self.scrub_cache.entry((parent, rel)).or_insert(text);
+                self.scrub.cache.entry((parent, rel)).or_insert(text);
             }
             if let Some(outline) = b.outline {
                 // Symbols are small next to a view, but a long session visits
                 // many commits: keep a bounded set.
-                if self.scrub_outlines.len() >= SCRUB_OUTLINES_KEPT {
-                    self.scrub_outlines.clear();
+                if self.scrub.outlines.len() >= SCRUB_OUTLINES_KEPT {
+                    self.scrub.outlines.clear();
                 }
-                self.scrub_outlines.insert(b.key.clone(), outline);
+                self.scrub.outlines.insert(b.key.clone(), outline);
                 changed = true;
             }
             let mut view = b.view;
-            let on_screen = self.scrubber.is_some()
-                && self.scrub_view.is_some()
+            let on_screen = self.scrub.scrubber.is_some()
+                && self.scrub.view.is_some()
                 && self
-                    .scrub_view_key
+                    .scrub
+                    .view_key
                     .as_ref()
                     .is_some_and(|(k, _)| *k == b.key);
             if b.finished {
-                if on_screen && matches!(self.scrub_view_key, Some((_, false))) {
+                if on_screen && matches!(self.scrub.view_key, Some((_, false))) {
                     Self::align_scrub_view(&mut view, self.scrub_view_anchor());
-                    if let Some(stand_in) = self.scrub_view.replace(view) {
+                    if let Some(stand_in) = self.scrub.view.replace(view) {
                         fs_watch::offload_drop(stand_in);
                     }
-                    self.scrub_view_key = Some((b.key, true));
+                    self.scrub.view_key = Some((b.key, true));
                     changed = true;
                 } else if on_screen {
                     fs_watch::offload_drop(view);
                 } else {
                     self.keep_scrub_view(b.key, view);
                 }
-            } else if !on_screen && !self.scrub_views.iter().any(|(k, _)| *k == b.key) {
-                Self::keep_view(&mut self.scrub_plain, b.key, view);
+            } else if !on_screen && !self.scrub.views.iter().any(|(k, _)| *k == b.key) {
+                Self::keep_view(&mut self.scrub.plain, b.key, view);
             } else {
                 fs_watch::offload_drop(view);
             }
@@ -1409,22 +1684,29 @@ impl App {
     /// not only the focused one: the lens paints in every pane
     /// (`sync_focus_flags` carries the flag there), so a map restored onto
     /// the focused tab alone would leave a split showing blanks beside it.
-    pub(super) fn sync_provenance(&mut self) {
-        let root = self.history_root.clone();
+    ///
+    /// `true` when a map came back: the marks are on screen only after a
+    /// redraw, and the pass that restores one after a save is often a quiet
+    /// one (#2925 review).
+    pub(super) fn sync_provenance(&mut self) -> bool {
+        let root = &self.history_root;
         let groups = self.editor_layout.all_groups_mut(&mut self.editor);
+        let mut restored = false;
         for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-            Self::sync_provenance_for(&root, ed);
+            restored |= Self::sync_provenance_for(root, ed);
         }
+        restored
     }
 
-    /// The per-buffer body of [`Self::sync_provenance`].
-    pub(super) fn sync_provenance_for(root: &Path, ed: &mut crate::widgets::editor::Editor) {
-        let Some(path) = ed.path.clone() else {
-            return;
-        };
+    /// The per-buffer body of [`Self::sync_provenance`]: `true` when it
+    /// restored this buffer's map.
+    pub(super) fn sync_provenance_for(
+        root: &Path,
+        ed: &mut crate::widgets::editor::Editor,
+    ) -> bool {
         let seq = ed.edit_seq;
-        if ed.provenance_synced_seq == Some(seq) {
-            return;
+        if ed.provenance_synced_seq == Some(seq) || ed.path.is_none() {
+            return false;
         }
         // Not eligible yet is not the same as considered: a dirty buffer, one
         // that already knows its seats, or a viewer tab (the file shown
@@ -1433,38 +1715,47 @@ impl App {
         // leaves the marker unset, so a later tick, after a save or a swap
         // back to text, reconsiders instead of staying burnt for the session.
         if ed.dirty || ed.provenance.attributed() > 0 || ed.has_non_text_view() {
-            return;
+            return false;
         }
+        // Looked at once per buffer generation, whatever is found: a file
+        // with no history, or a snapshot with no record of who typed it, was
+        // looked up on disk on every pass of the loop, 125 times a second
+        // for every such tab (#2925). A save records its snapshot and then
+        // its sidecar from a worker thread; when it finishes, the drain of
+        // `history_done_rx` clears this marker on every tab of the file, so
+        // the new record is still picked up.
+        ed.provenance_synced_seq = Some(seq);
+        // Copied only now, past every check a pass makes for a tab it has
+        // nothing to do for, so an idle pass allocates nothing here (#2062).
+        let Some(path) = ed.path.clone() else {
+            return false;
+        };
         let Some(newest) = crate::history::entries_in(root, &path).into_iter().next() else {
-            return;
+            return false;
         };
         // The sidecar first: most files have a snapshot and no record, and
         // the reads below are only worth paying on the UI thread when there
-        // is a map to apply. Nothing above this point burns the marker: a
-        // save records its snapshot and then its sidecar from a worker
-        // thread, so a tick landing in that window must be free to look
-        // again rather than deciding this buffer has no map.
+        // is a map to apply.
         let Some(mut seats) = crate::history::seats_for(root, &path, newest.millis) else {
-            return;
+            return false;
         };
-        ed.provenance_synced_seq = Some(seq);
         // Then sizes: this runs on the render thread, and two whole-file
         // reads of a large file on the frame a tab is switched to would be a
         // visible stall for what is usually a mismatch.
         let (Ok(disk_meta), Ok(snap_meta)) =
             (std::fs::metadata(&path), std::fs::metadata(&newest.file))
         else {
-            return;
+            return false;
         };
         if disk_meta.len() != snap_meta.len() {
-            return;
+            return false;
         }
         let (Ok(on_disk), Ok(snapshot)) = (std::fs::read(&path), std::fs::read(&newest.file))
         else {
-            return;
+            return false;
         };
         if on_disk != snapshot {
-            return;
+            return false;
         }
         // And this buffer holds that very text. A clean buffer can still be
         // stale: when one tab of a split saves, the other keeps the pre-save
@@ -1473,10 +1764,11 @@ impl App {
         // both writes land inside one filesystem timestamp tick, so the
         // comparison is against the buffer's own bytes.
         if !ed.holds_exactly(&snapshot) {
-            return;
+            return false;
         }
         seats.truncate(ed.lines.len());
         ed.provenance = seats;
+        true
     }
 
     /// Record a local-history snapshot of a file that just hit the disk, and
@@ -1611,6 +1903,10 @@ impl App {
             return;
         }
         let row = self.editor.cursor_row;
+        if let Err(why) = self.editor.prepare_git_change() {
+            self.status = why.into();
+            return;
+        }
         match self.editor.git_change_from(row, forward) {
             Some(line) => {
                 self.editor.clear_selection();
@@ -1659,7 +1955,12 @@ impl App {
         let Some(j) = target else {
             return;
         };
-        match self.editor.open_pinned(&j.path) {
+        let opened = if self.focus_diff_file(&j.path) {
+            Ok(())
+        } else {
+            self.editor.open_pinned(&j.path)
+        };
+        match opened {
             Ok(()) => {
                 self.editor.goto_line(j.line);
                 self.focus_pane(Pane::Editor);
@@ -1684,6 +1985,9 @@ impl App {
             self.copy_editor_selection();
             return;
         }
+        if self.handle_diff_edit_key(key) {
+            return;
+        }
         // Enter opens the file under the caret at the matching line. The
         // caret is the selection head a click leaves behind; with no
         // selection yet we fall back to the top visible row.
@@ -1691,12 +1995,13 @@ impl App {
             self.jump_to_diff_file_under_caret();
             return;
         }
-        // Hunk actions on the change under the caret (VS Code's Stage /
-        // Unstage / Discard Selected Ranges, one keystroke each since the
-        // diff pane owns no text input). R is destructive and routes
-        // through the confirm popup.
+        // Bare letters remain shortcuts in review mode. After a right
+        // column click they type text, and Alt still reaches the hunk actions.
         if let KeyCode::Char(c) = key.code
-            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+            && matches!(
+                key.modifiers,
+                KeyModifiers::NONE | KeyModifiers::SHIFT | KeyModifiers::ALT
+            )
         {
             match c.to_ascii_lowercase() {
                 's' => {
@@ -1748,6 +2053,7 @@ impl App {
             KeyCode::End => diff.scroll_end(),
             KeyCode::Left => diff.scroll_left_by(4),
             KeyCode::Right => diff.scroll_right_by(4),
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => self.diff_read_only_hint(),
             _ => {}
         }
     }
@@ -1813,7 +2119,10 @@ pub(super) fn rebuild_diff_view(
             if !written(&old.right_path) && !old.sides_moved_on_disk() {
                 return None;
             }
-            let right = std::fs::read_to_string(&old.right_path).ok()?;
+            // Decoded as the view was opened (#1051): a UTF-16 working file
+            // is not UTF-8, and reading it as such kept the view stale.
+            let right = std::fs::read(&old.right_path).ok()?;
+            let right = crate::widgets::editor::decode_blob(&right, old.text_encoding)?;
             two_sided(left_text, &right)
         }
         DiffSource::TwoFiles => {
@@ -1822,12 +2131,7 @@ pub(super) fn rebuild_diff_view(
             }
             let left = std::fs::read_to_string(&old.left_path).ok()?;
             let right = std::fs::read_to_string(&old.right_path).ok()?;
-            DiffData::build(
-                old.left_path.clone(),
-                old.right_path.clone(),
-                lines(&left),
-                lines(&right),
-            )
+            two_sided(&left, &right)
         }
         DiffSource::GitCommand { root, kind } => {
             if !git_too {

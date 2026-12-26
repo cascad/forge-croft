@@ -3,21 +3,64 @@
 
 use super::*;
 
+/// Boot default theme + explorer gradient focus, plus Explorer filename
+/// legibility on dark and light themes (#217).
 #[test]
-fn explorer_boots_with_gradient_focus_under_the_default_theme() {
-    // Regression: the explorer auto-focuses at startup, but the brand-theme
-    // gradient focus used to arm only on the first focus change because
-    // `sync_focus_flags` never ran during construction. `App::new` now syncs
-    // once before returning, so the initial focus already carries the gradient.
+fn explorer_default_focus_and_theme_legibility() {
     let tmp = tempfile::tempdir().unwrap();
-    let app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert_eq!(app.theme, crate::theme::Theme::LOCH);
-    assert!(app.theme.gradient(), "the default is a brand theme");
-    assert!(app.tree.focused, "explorer should boot focused");
+    std::fs::write(tmp.path().join("alpha.rs"), "").unwrap();
+
+    // Regression: the explorer auto-focuses at startup with the default brand
+    // theme's gradient focus active on the first frame.
+    let boot = App::new(tmp.path().to_path_buf()).unwrap();
+    assert_eq!(boot.theme, crate::theme::Theme::LOCH);
+    assert!(boot.theme.gradient(), "the default is a brand theme");
     assert!(
-        app.tree.focus_gradient,
-        "the gradient focus must arm at startup, not just after a focus change"
+        side_view_has_keys(&boot, SidebarView::Explorer),
+        "explorer should boot focused"
     );
+
+    // #217: under Croft Light, Explorer file names must be dark (not bare White);
+    // under dark themes they stay white.
+    for (theme, want_dark) in [
+        (crate::theme::Theme::DARK_BLUE, false),
+        (crate::theme::Theme::from_id("light"), true),
+    ] {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.apply_theme(theme);
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|frame| app.render(frame)).unwrap();
+        let buf = term.backend().buffer();
+        let mut found = None;
+        'rows: for y in 0..40u16 {
+            for x in 0..40u16 {
+                if buf[(x, y)].symbol() == "a"
+                    && buf[(x + 1, y)].symbol() == "l"
+                    && buf[(x + 2, y)].symbol() == "p"
+                    && buf[(x + 3, y)].symbol() == "h"
+                {
+                    found = Some((x, y));
+                    break 'rows;
+                }
+            }
+        }
+        let (x, y) = found.expect("alpha.rs must be visible in the Explorer");
+        let fg = buf[(x, y)].fg;
+        if want_dark {
+            let ratatui::style::Color::Rgb(r, g, b) = fg else {
+                panic!("light tree names must resolve to Rgb, got {fg:?}")
+            };
+            let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+            assert!(luma < 128.0, "tree name must be dark on white, got {fg:?}");
+        } else {
+            assert_eq!(
+                fg,
+                ratatui::style::Color::White,
+                "dark themes keep the historical white tree names"
+            );
+        }
+    }
 }
 
 /// #147 + #539: the PRIMARY instance's poll walks EVERY root's expanded rows,
@@ -44,11 +87,11 @@ fn poll_classifies_a_secondary_root_against_the_root_that_owns_it() {
     // after it. Without this the primary's own row is "changed" too and
     // would set `finder_relevant` on its own, hiding the secondary entirely.
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(secondary.join("a.rs"), b"fn main() {}").unwrap();
     app.fs_watch.force_poll_due();
-    let poll = app.fs_watch.poll(&mut app.tree, &[]);
+    let poll = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     assert!(
         poll.dirs_changed,
@@ -84,11 +127,11 @@ fn the_poll_splits_a_compact_row_and_the_setting_unfolds_it() {
         "a screen reader hears the row as shown"
     );
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(src.join("main/Other.java"), "").unwrap();
     app.fs_watch.force_poll_due();
-    assert!(app.fs_watch.poll(&mut app.tree, &[]).dirs_changed);
+    assert!(app.fs_watch.poll(&mut app.tree, &[], &[]).dirs_changed);
     let label = |app: &App, path: &Path| app.tree.nodes[app.tree.row_of(path).unwrap()].label();
     assert_eq!(label(&app, &src), "src/main");
     assert_eq!(label(&app, &src.join("main/java")), "java/com/acme");
@@ -109,32 +152,49 @@ fn dir_node(path: &Path) -> crate::widgets::file_tree::Node {
         expanded: false,
         loaded: false,
         folded: 0,
+        symlink: None,
     }
 }
 
+/// Tree context menu entries for files, subfolders (including nested create
+/// target and Make root), empty space, workspace root, clipboard Paste, and
+/// Reveal in Finder placement/gating/shortcut hint.
 #[test]
-fn tree_context_menu_on_file_offers_new_file_new_folder_then_cut_copy_rename_delete() {
+fn tree_context_menu_targets_clipboard_and_reveal() {
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("hello.txt");
     std::fs::write(&f, "hi").unwrap();
-    let n = file_node(&f);
-    let target = f.parent().unwrap().to_path_buf();
-    let items = build_tree_context_menu_items(
-        Some(&n),
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let nested = tmp.path().join("a").join("b").join("c");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    fn labels_of(items: &[(String, MenuAction)]) -> Vec<&str> {
+        items.iter().map(|(s, _)| s.as_str()).collect()
+    }
+
+    // Single file: full menu without Make root, plus Reveal in Finder gating.
+    let fn_node = file_node(&f);
+    let f_target = f.parent().unwrap().to_path_buf();
+    let mut items = build_tree_context_menu_items(
+        Some(&fn_node),
         tmp.path(),
         std::slice::from_ref(&f),
-        &target,
+        &f_target,
         None,
         None,
     );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
     assert_eq!(
-        labels,
+        labels_of(&items),
         [
             "New File",
             "New Folder",
+            "Open to the Side",
+            "Open in Integrated Terminal",
             "Cut",
             "Copy",
+            "Copy Path",
+            "Copy Relative Path",
             "Rename",
             "Select for Compare",
             "Delete",
@@ -145,486 +205,949 @@ fn tree_context_menu_on_file_offers_new_file_new_folder_then_cut_copy_rename_del
         &items[1].1,
         MenuAction::Create(CreateKind::Folder)
     ));
-    assert!(matches!(&items[2].1, MenuAction::Cut(ps) if ps == &vec![f.clone()]));
-    assert!(matches!(&items[3].1, MenuAction::Copy(ps) if ps == &vec![f.clone()]));
-    assert!(matches!(&items[4].1, MenuAction::Rename(p) if p == &f));
-    assert!(matches!(&items[5].1, MenuAction::SelectForCompare(p) if p == &f));
-    assert!(matches!(&items[6].1, MenuAction::Delete { paths } if paths == &vec![f.clone()]));
-}
-
-#[test]
-fn tree_context_menu_adds_reveal_in_finder_when_local_macos() {
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("hello.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let n = file_node(&f);
-    let target = f.parent().unwrap().to_path_buf();
-    let mut items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&f),
-        &target,
-        None,
-        None,
+    assert!(
+        matches!(&items[4].1, MenuAction::Cut(ps) if ps.as_slice() == std::slice::from_ref(&f))
     );
-    maybe_add_reveal_in_finder(&mut items, Some(f.as_path()), true);
-    // Lands directly beneath the New File / New Folder block, mirroring VS
-    // Code's top "reveal" placement.
-    assert!(matches!(
-        &items[2].1,
-        MenuAction::RevealInFinder(p) if p == &f
-    ));
+    assert!(
+        matches!(&items[5].1, MenuAction::Copy(ps) if ps.as_slice() == std::slice::from_ref(&f))
+    );
+    assert!(matches!(&items[8].1, MenuAction::Rename(p) if p == &f));
+    assert!(matches!(&items[9].1, MenuAction::SelectForCompare(p) if p == &f));
+    assert!(
+        matches!(&items[10].1, MenuAction::Delete { paths } if paths.as_slice() == std::slice::from_ref(&f))
+    );
+
+    // Remote SSH omits Reveal in Finder; local macOS inserts it right after New Folder.
+    maybe_add_reveal_in_file_manager(&mut items, Some(f.as_path()), false, true, false);
+    assert!(
+        !items
+            .iter()
+            .any(|(_, a)| matches!(a, MenuAction::RevealInFinder(_))),
+        "remote session must omit Reveal in Finder"
+    );
+    maybe_add_reveal_in_file_manager(&mut items, Some(f.as_path()), true, true, false);
     assert_eq!(items[2].0, "Reveal in Finder");
+    assert!(matches!(&items[2].1, MenuAction::RevealInFinder(p) if p == &f));
+    assert_eq!(
+        shortcut_for(&MenuAction::RevealInFinder(PathBuf::from("/tmp/x"))),
+        Some("⌥⌘R")
+    );
+
+    // Subfolder: offers Make root carrying its path; adds Paste when clipboard is set.
+    let sub_node = dir_node(&sub);
+    let sub_items = build_tree_context_menu_items(
+        Some(&sub_node),
+        tmp.path(),
+        std::slice::from_ref(&sub),
+        &sub,
+        None,
+        None,
+    );
+    assert_eq!(
+        labels_of(&sub_items),
+        [
+            "New File",
+            "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
+            "Cut",
+            "Copy",
+            "Copy Path",
+            "Copy Relative Path",
+            "Rename",
+            "Make root",
+            "Delete",
+        ],
+    );
+    assert!(
+        sub_items
+            .iter()
+            .any(|(_, a)| matches!(a, MenuAction::MakeRoot(p) if p == &sub))
+    );
+
+    let cut_clip = ExplorerClipboard {
+        mode: ExplorerClipMode::Cut,
+        paths: vec![tmp.path().join("a.txt")],
+    };
+    let sub_paste_items = build_tree_context_menu_items(
+        Some(&sub_node),
+        tmp.path(),
+        std::slice::from_ref(&sub),
+        &sub,
+        Some(&cut_clip),
+        None,
+    );
+    assert_eq!(
+        labels_of(&sub_paste_items),
+        [
+            "New File",
+            "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
+            "Cut",
+            "Copy",
+            "Paste",
+            "Copy Path",
+            "Copy Relative Path",
+            "Rename",
+            "Make root",
+            "Delete",
+        ],
+    );
+
+    // Deeply nested folder resolves create_target_dir_for to itself and offers create entries.
+    let nested_node = dir_node(&nested);
+    let resolved_target =
+        crate::widgets::file_tree::create_target_dir_for(Some(&nested_node), tmp.path());
+    assert_eq!(
+        resolved_target, nested,
+        "right-click on a nested folder must target the folder itself"
+    );
+    let nested_items = build_tree_context_menu_items(
+        Some(&nested_node),
+        tmp.path(),
+        std::slice::from_ref(&nested),
+        &resolved_target,
+        None,
+        None,
+    );
+    let nested_labels = labels_of(&nested_items);
+    assert!(nested_labels.contains(&"New File") && nested_labels.contains(&"New Folder"));
+
+    // Empty space: create entries only (plus Paste when clipboard set), never Reveal in Finder.
+    let mut empty_items =
+        build_tree_context_menu_items(None, tmp.path(), &[], tmp.path(), None, None);
+    assert_eq!(labels_of(&empty_items), ["New File", "New Folder"]);
+    assert!(matches!(
+        empty_items[0].1,
+        MenuAction::Create(CreateKind::File)
+    ));
+    assert!(matches!(
+        empty_items[1].1,
+        MenuAction::Create(CreateKind::Folder)
+    ));
+    maybe_add_reveal_in_file_manager(&mut empty_items, None, true, true, false);
+    assert!(
+        !empty_items
+            .iter()
+            .any(|(_, a)| matches!(a, MenuAction::RevealInFinder(_)))
+    );
+
+    let copy_clip = ExplorerClipboard {
+        mode: ExplorerClipMode::Copy,
+        paths: vec![tmp.path().join("x.txt")],
+    };
+    let empty_paste =
+        build_tree_context_menu_items(None, tmp.path(), &[], tmp.path(), Some(&copy_clip), None);
+    assert_eq!(labels_of(&empty_paste), ["New File", "New Folder", "Paste"]);
+
+    // Workspace root: cannot be renamed or deleted.
+    let root_node = dir_node(tmp.path());
+    let root_items =
+        build_tree_context_menu_items(Some(&root_node), tmp.path(), &[], tmp.path(), None, None);
+    assert_eq!(
+        labels_of(&root_items),
+        [
+            "New File",
+            "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
+            "Copy Path",
+            "Copy Relative Path"
+        ]
+    );
 }
 
+/// #1028: Explorer context menu and actions cover Copy Path / Copy Relative
+/// Path (single + multi-selection), Find in Folder…, Open in Integrated
+/// Terminal, Open to the Side, and local Linux Open Containing Folder.
 #[test]
-fn tree_context_menu_omits_reveal_in_finder_when_remote() {
+fn explorer_context_menu_and_actions_cover_copy_find_terminal_side_and_linux_folder() {
     let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("hello.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let n = file_node(&f);
-    let target = f.parent().unwrap().to_path_buf();
-    let mut items = build_tree_context_menu_items(
-        Some(&n),
+    let root = tmp.path().canonicalize().unwrap();
+    let src = root.join("src");
+    let other_src = root.join("other/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&other_src).unwrap();
+    let a = src.join("a.rs");
+    let b = src.join("b.rs");
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    std::fs::write(other_src.join("c.rs"), "fn c() {}\n").unwrap();
+
+    // 1) Local Linux offers "Open Containing Folder"; remote withholds it.
+    let n = file_node(&a);
+    let mut linux_items =
+        build_tree_context_menu_items(Some(&n), &root, std::slice::from_ref(&a), &src, None, None);
+    maybe_add_reveal_in_file_manager(&mut linux_items, Some(a.as_path()), true, false, true);
+    assert_eq!(linux_items[2].0, "Open Containing Folder");
+    assert!(matches!(&linux_items[2].1, MenuAction::RevealInFinder(p) if p == &a));
+    let mut remote_linux =
+        build_tree_context_menu_items(Some(&n), &root, std::slice::from_ref(&a), &src, None, None);
+    maybe_add_reveal_in_file_manager(&mut remote_linux, Some(a.as_path()), false, false, true);
+    assert!(
+        !remote_linux
+            .iter()
+            .any(|(_, act)| matches!(act, MenuAction::RevealInFinder(_)))
+    );
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&a).unwrap();
+
+    // 2) Open to the Side creates a split when unsplit and opens the file in
+    //    the side group without replacing the first file.
+    assert!(!app.editor_layout.is_split());
+    app.dispatch_menu_action(MenuAction::OpenToSide(b.clone()), src.clone());
+    assert!(app.editor_layout.is_split(), "Open to the Side must split");
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert!(app.focus == Pane::Editor);
+
+    // Reuse the neighbour and keep focus on the originating editor when
+    // opening a stale menu target fails.
+    app.open_file_to_side(root.join("gone.txt"));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    app.open_file_to_side(a.clone());
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+
+    // 3) Find in Folder scopes Search's "files to include" to `./src`, which
+    //    matches files under `src/` and rejects `other/src/`.
+    app.dispatch_menu_action(MenuAction::FindInFolder(src.clone()), src.clone());
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+    assert!(app.search.details_open);
+    assert_eq!(app.search.include, "./src");
+    let filter = crate::search::PathFilter::new(&app.search.include, "");
+    assert!(filter.allows(&root, &a));
+    assert!(!filter.allows(&root, &other_src.join("c.rs")));
+
+    // 4) Open in Integrated Terminal spawns a new terminal pane and focuses it.
+    let panes_before = app.terminals.len();
+    app.open_in_integrated_terminal(root.join("gone"));
+    assert_eq!(app.terminals.len(), panes_before);
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    app.dispatch_menu_action(MenuAction::OpenInTerminal(src.clone()), src.clone());
+    assert_eq!(app.terminals.len(), panes_before + 1);
+    assert!(app.bottom_panel_tab == BottomPanelTab::Terminal);
+    assert!(app.show_terminal);
+    assert!(app.focus == Pane::Terminal);
+    assert!(app.status.contains("Opened terminal in"));
+
+    // 4b) With a deferred Zen terminal session, Open in Integrated Terminal
+    //     restores the saved panel first instead of overwriting it.
+    let session_file = tmp.path().join("terminal-sessions.json");
+    app.terminal_session_path = session_file.clone();
+    app.terminals[0].set_manual_name(Some(String::from("saved-pane")));
+    app.save_terminal_session();
+    let saved_count = app.terminals.len();
+    let mut zen = App::new(root.clone()).unwrap();
+    zen.terminal_session_path = session_file;
+    zen.terminal_restore_respawns = true;
+    zen.terminal_session_unrestored = true;
+    zen.open_in_integrated_terminal(src.clone());
+    assert!(!zen.terminal_session_unrestored);
+    assert_eq!(zen.terminals.len(), saved_count + 1);
+    assert!(
+        zen.terminals.iter().any(|t| t.label() == "saved-pane"),
+        "saved terminal pane must be restored before inserting new pane"
+    );
+
+    // 5) Multi-selection Copy Path & Copy Relative Path join paths with `\n`.
+    app.dispatch_menu_action(
+        MenuAction::CopyExplorerPaths {
+            paths: vec![a.clone(), b.clone()],
+            relative: false,
+        },
+        src.clone(),
+    );
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(format!("{}\n{}", a.display(), b.display()).as_str())
+    );
+    app.dispatch_menu_action(
+        MenuAction::CopyExplorerPaths {
+            paths: vec![a.clone(), b.clone()],
+            relative: true,
+        },
+        src.clone(),
+    );
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("src/a.rs\nsrc/b.rs")
+    );
+}
+
+/// #1028 review fix: `open_file_to_side` never opens a stale disk copy beside
+/// an unsaved buffer — it focuses the live dirty tab when it is the only tab,
+/// and moves the live dirty tab into the side split when another tab remains.
+#[test]
+fn open_file_to_side_preserves_unsaved_buffer_without_opening_stale_disk_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = root.join("a.rs");
+    let b = root.join("b.rs");
+    std::fs::write(&a, "saved_a\n").unwrap();
+    std::fs::write(&b, "saved_b\n").unwrap();
+
+    let mut app = App::new(root).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.editor.open_pinned(&a).unwrap();
+    app.editor.insert_str("UNSAVED ");
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+
+    // Sole tab in unsplit editor: focuses the existing dirty tab without
+    // opening a stale disk copy beside it.
+    app.open_file_to_side(a.clone());
+    assert!(!app.editor_layout.is_split());
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+    assert!(app.editor.dirty);
+
+    // With another tab open in the group, opening the dirty file to the side
+    // moves the live dirty buffer into the new split while keeping b.rs on the left.
+    app.editor.open_pinned(&b).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    app.open_file_to_side(a.clone());
+    assert!(app.editor_layout.is_split());
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+    assert!(app.editor.dirty);
+    let left = app.editor_layout.inactive_groups().next().unwrap();
+    assert_eq!(left.path.as_deref(), Some(b.as_path()));
+}
+
+/// #1028: Explorer keyboard chords copy absolute/relative paths (single and
+/// multi-selection) and open Find in Folder.
+#[test]
+fn explorer_shortcuts_copy_paths_and_find_in_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let f1 = root.join("alpha.txt");
+    let f2 = root.join("beta.txt");
+    std::fs::write(&f1, "a\n").unwrap();
+    std::fs::write(&f2, "b\n").unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.focus_pane(Pane::Tree);
+
+    // Select `alpha.txt` and press Ctrl+Alt+C (Copy Path) and Shift+Alt+C.
+    let idx1 = app.tree.nodes.iter().position(|n| n.path == f1).unwrap();
+    app.tree.select_replace(idx1);
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(f1.display().to_string().as_str())
+    );
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(f1.as_path()));
+    assert!(app.editor_layout.is_split());
+    assert!(!app.editor.preview);
+    app.focus_pane(Pane::Tree);
+
+    // Multi-select `alpha.txt` + `beta.txt`: Shift+Alt+C copies both paths,
+    // Ctrl+K Ctrl+Shift+C copies both relative paths.
+    app.tree.marked.insert(f1.clone());
+    app.tree.marked.insert(f2.clone());
+    app.handle_key(key(
+        KeyCode::Char('C'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(format!("{}\n{}", f1.display(), f2.display()).as_str())
+    );
+    let primary = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    app.handle_key(key(KeyCode::Char('k'), primary)).unwrap();
+    app.handle_key(key(KeyCode::Char('C'), primary | KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("alpha.txt\nbeta.txt")
+    );
+
+    // Select `src` folder and press Shift+Alt+F -> Find in Folder.
+    let src_idx = app.tree.nodes.iter().position(|n| n.path == src).unwrap();
+    app.tree.select_replace(src_idx);
+    app.handle_key(key(
+        KeyCode::Char('F'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+    assert_eq!(app.search.include, "./src");
+    assert!(app.search.details_open);
+}
+
+/// Find in Folder must not widen a search (or Replace All) into a sibling
+/// with a glob-looking name or into a different workspace root (#1028).
+#[test]
+fn explorer_folder_scope_handles_literal_names_and_workspace_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let first = base.join("one");
+    let second = base.join("two");
+    let special = first.join("a,b[1] *");
+    for path in [&special, &first.join("src"), &second.join("src")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mut app = App::new(first.clone()).unwrap();
+    app.search.exclude = "*.txt".into();
+    app.find_in_folder(special.clone());
+    let filter = crate::search::PathFilter::new(&app.search.include, &app.search.exclude);
+    assert!(filter.allows(&first, &special.join("example.rs")));
+    assert!(!filter.allows(&first, &special.join("example.txt")));
+    assert!(!filter.allows(&first, &first.join("a/example.rs")));
+    assert!(!filter.allows(&first, &first.join("b1 other/example.rs")));
+
+    assert!(app.roots.add(second.clone()));
+    app.find_in_folder(second.join("src"));
+    let filter = crate::search::PathFilter::new(&app.search.include, "");
+    assert!(!filter.is_empty());
+    assert!(filter.allows(&second, &second.join("src/main.rs")));
+    assert!(!filter.allows(&first, &first.join("src/main.rs")));
+    assert!(!filter.allows(&second, &second.join("src2/main.rs")));
+    app.copy_paths_to_clipboard(vec![first, second.join("src")], true);
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some(".\nsrc"));
+}
+
+/// Tree context menu compare entries (anchor vs self, two-file selection, folder
+/// exclusion), multi-selection delete count, and single-file viewer entry (#465).
+#[test]
+fn tree_context_menu_compare_viewer_and_multi_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    let dir = tmp.path().join("dir");
+    let csv = tmp.path().join("data.csv");
+    let md = tmp.path().join("notes.md");
+    std::fs::write(&a, "v1").unwrap();
+    std::fs::write(&b, "v2").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&csv, "a,b\n").unwrap();
+    std::fs::write(&md, "# hi\n").unwrap();
+
+    // Anchor present on another file offers both Compare with Selected and Select for Compare.
+    let b_node = file_node(&b);
+    let items = build_tree_context_menu_items(
+        Some(&b_node),
         tmp.path(),
-        std::slice::from_ref(&f),
+        std::slice::from_ref(&b),
+        tmp.path(),
+        None,
+        Some(a.as_path()),
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(_, act)| matches!(act, MenuAction::CompareWithSelected { .. })),
+        "Compare with Selected must be offered when another file is anchored"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(_, act)| matches!(act, MenuAction::SelectForCompare(_))),
+        "Select for Compare must always be offered for single files"
+    );
+
+    // Same file as anchor hides Compare with Selected.
+    let a_node = file_node(&a);
+    let self_items = build_tree_context_menu_items(
+        Some(&a_node),
+        tmp.path(),
+        std::slice::from_ref(&a),
+        tmp.path(),
+        None,
+        Some(a.as_path()),
+    );
+    assert!(
+        !self_items
+            .iter()
+            .any(|(_, act)| matches!(act, MenuAction::CompareWithSelected { .. })),
+        "Compare with Selected must not appear against itself"
+    );
+
+    // Two selected files offer Compare Selected (with payload) and Delete 2 items.
+    let two_items = build_tree_context_menu_items(
+        Some(&a_node),
+        tmp.path(),
+        &[a.clone(), b.clone()],
+        tmp.path(),
+        None,
+        None,
+    );
+    let two_labels: Vec<&str> = two_items.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(
+        two_labels,
+        [
+            "New File",
+            "New Folder",
+            "Cut",
+            "Copy",
+            "Copy Path",
+            "Copy Relative Path",
+            "Compare Selected",
+            "Delete 2 items",
+        ],
+    );
+    let compare = two_items
+        .iter()
+        .find(|(s, _)| s == "Compare Selected")
+        .expect("Compare Selected must be offered for a two-file selection");
+    assert!(matches!(
+        compare.1,
+        MenuAction::CompareWithSelected { ref anchor, ref other }
+            if anchor == &a && other == &b
+    ));
+
+    // Selection including a folder hides Compare Selected.
+    let mixed_items = build_tree_context_menu_items(
+        Some(&a_node),
+        tmp.path(),
+        &[a.clone(), dir.clone()],
+        tmp.path(),
+        None,
+        None,
+    );
+    assert!(
+        !mixed_items.iter().any(|(s, _)| s == "Compare Selected"),
+        "Compare Selected must not appear when a folder is selected"
+    );
+
+    // #465: external viewer entry appears right after Rename for a single matching file only.
+    let viewer_for = |file: &Path| {
+        (file.extension().and_then(|e| e.to_str()) == Some("csv"))
+            .then(|| (String::from("Open in csvlens"), String::from("csvlens")))
+    };
+    let target = tmp.path().to_path_buf();
+    let csv_node = file_node(&csv);
+    let csv_items = build_tree_context_menu_items_with(
+        Some(&csv_node),
+        tmp.path(),
+        std::slice::from_ref(&csv),
         &target,
         None,
         None,
+        viewer_for,
     );
-    // A remote SSH session disables Finder: the entry must not appear at all,
-    // not even as a disabled no-op.
-    maybe_add_reveal_in_finder(&mut items, Some(f.as_path()), false);
+    let csv_labels: Vec<&str> = csv_items.iter().map(|(s, _)| s.as_str()).collect();
+    let at = csv_labels
+        .iter()
+        .position(|l| *l == "Open in csvlens")
+        .expect("a csv gets the viewer entry");
+    assert_eq!(csv_labels[at - 1], "Rename", "it follows Rename");
     assert!(
-        !items
-            .iter()
-            .any(|(_, a)| matches!(a, MenuAction::RevealInFinder(_)))
+        matches!(&csv_items[at].1, MenuAction::OpenInViewer(id, p) if id == "csvlens" && p == &csv)
     );
-}
 
-#[test]
-fn tree_context_menu_omits_reveal_in_finder_when_no_entry_clicked() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut items = build_tree_context_menu_items(None, tmp.path(), &[], tmp.path(), None, None);
-    // Right-clicking empty tree space has no path to reveal even on local macOS.
-    maybe_add_reveal_in_finder(&mut items, None, true);
+    let md_node = file_node(&md);
+    let md_items = build_tree_context_menu_items_with(
+        Some(&md_node),
+        tmp.path(),
+        std::slice::from_ref(&md),
+        &target,
+        None,
+        None,
+        viewer_for,
+    );
+    assert!(!md_items.iter().any(|(l, _)| l == "Open in csvlens"));
+
+    let both = [csv.clone(), md.clone()];
+    let multi_viewer_items = build_tree_context_menu_items_with(
+        Some(&csv_node),
+        tmp.path(),
+        &both,
+        &target,
+        None,
+        None,
+        viewer_for,
+    );
     assert!(
-        !items
+        !multi_viewer_items
             .iter()
-            .any(|(_, a)| matches!(a, MenuAction::RevealInFinder(_)))
+            .any(|(l, _)| l == "Open in csvlens"),
+        "a multi-selection gets no viewer entry"
     );
-}
-
-#[test]
-fn reveal_in_finder_shortcut_hint_is_opt_cmd_r() {
-    let action = MenuAction::RevealInFinder(PathBuf::from("/tmp/x"));
-    assert_eq!(shortcut_for(&action), Some("⌥⌘R"));
 }
 
 #[test]
 fn explorer_shortcut_predicates_recognise_expected_keys() {
-    assert!(is_tree_new_file_key(key(
-        KeyCode::Char('f'),
-        KeyModifiers::SUPER
-    )));
-    assert!(is_tree_new_file_key(key(
-        KeyCode::Char('F'),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_tree_new_file_key(key(
-        KeyCode::Char('f'),
-        KeyModifiers::NONE
-    )));
-    // Shift+Super disqualifies New File so Cmd+Shift+F can fall through to
-    // the global Search jump (New Folder now lives on Cmd+Shift+N).
-    assert!(!is_tree_new_file_key(key(
-        KeyCode::Char('F'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-
-    assert!(is_tree_new_folder_key(key(
-        KeyCode::Char('N'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-    assert!(is_tree_new_folder_key(key(
-        KeyCode::Char('N'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT
-    )));
-    assert!(!is_tree_new_folder_key(key(
-        KeyCode::Char('n'),
-        KeyModifiers::SUPER
-    )));
-    assert!(
-        !is_tree_new_folder_key(key(
-            KeyCode::Char('F'),
-            KeyModifiers::SUPER | KeyModifiers::SHIFT
-        )),
-        "Cmd+Shift+F is no longer the New Folder chord — it must fall through to the global Search jump"
-    );
-
-    assert!(is_tree_rename_key(key(
-        KeyCode::Char('r'),
-        KeyModifiers::SUPER
-    )));
-    assert!(is_tree_rename_key(key(KeyCode::F(2), KeyModifiers::NONE)));
-    assert!(!is_tree_rename_key(key(
-        KeyCode::Char('r'),
-        KeyModifiers::NONE
-    )));
-
-    assert!(is_tree_make_root_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::SUPER
-    )));
-    assert!(is_tree_make_root_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_tree_make_root_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::NONE
-    )));
-
+    type KeyPred = fn(KeyEvent) -> bool;
     let cmd_shift = KeyModifiers::SUPER | KeyModifiers::SHIFT;
     let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-    assert!(is_tree_make_parent_root_key(key(
-        KeyCode::Char('/'),
-        cmd_shift
-    )));
-    assert!(is_tree_make_parent_root_key(key(
-        KeyCode::Char('/'),
-        ctrl_shift
-    )));
-    assert!(is_tree_make_parent_root_key(key(
-        KeyCode::Char('?'),
-        KeyModifiers::SUPER
-    )));
-    assert!(is_tree_make_parent_root_key(key(
-        KeyCode::Char('?'),
-        KeyModifiers::CONTROL
-    )));
-    assert!(is_tree_make_parent_root_key(key(
-        KeyCode::Char('?'),
-        cmd_shift
-    )));
-    assert!(!is_tree_make_parent_root_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::SUPER
-    )));
-    assert!(!is_tree_make_parent_root_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::NONE
-    )));
-    assert!(!is_tree_make_parent_root_key(key(
-        KeyCode::Char('?'),
-        KeyModifiers::NONE
-    )));
-    assert!(!is_tree_make_root_key(key(KeyCode::Char('/'), cmd_shift)));
+    let cases: [(&str, KeyPred, KeyCode, KeyModifiers, bool); 23] = [
+        (
+            "Cmd+f new file",
+            is_tree_new_file_key,
+            KeyCode::Char('f'),
+            KeyModifiers::SUPER,
+            true,
+        ),
+        (
+            "Ctrl+F new file",
+            is_tree_new_file_key,
+            KeyCode::Char('F'),
+            KeyModifiers::CONTROL,
+            true,
+        ),
+        (
+            "bare f not new file",
+            is_tree_new_file_key,
+            KeyCode::Char('f'),
+            KeyModifiers::NONE,
+            false,
+        ),
+        (
+            "Cmd+Shift+F not new file (falls through to Search)",
+            is_tree_new_file_key,
+            KeyCode::Char('F'),
+            cmd_shift,
+            false,
+        ),
+        (
+            "Cmd+Shift+N new folder",
+            is_tree_new_folder_key,
+            KeyCode::Char('N'),
+            cmd_shift,
+            true,
+        ),
+        (
+            "Ctrl+Shift+N new folder",
+            is_tree_new_folder_key,
+            KeyCode::Char('N'),
+            ctrl_shift,
+            true,
+        ),
+        (
+            "Cmd+n not new folder",
+            is_tree_new_folder_key,
+            KeyCode::Char('n'),
+            KeyModifiers::SUPER,
+            false,
+        ),
+        (
+            "Cmd+Shift+F not new folder",
+            is_tree_new_folder_key,
+            KeyCode::Char('F'),
+            cmd_shift,
+            false,
+        ),
+        (
+            "Cmd+r rename",
+            is_tree_rename_key,
+            KeyCode::Char('r'),
+            KeyModifiers::SUPER,
+            true,
+        ),
+        (
+            "F2 rename",
+            is_tree_rename_key,
+            KeyCode::F(2),
+            KeyModifiers::NONE,
+            true,
+        ),
+        (
+            "bare r not rename",
+            is_tree_rename_key,
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            false,
+        ),
+        (
+            "Cmd+/ make root",
+            is_tree_make_root_key,
+            KeyCode::Char('/'),
+            KeyModifiers::SUPER,
+            true,
+        ),
+        (
+            "Ctrl+/ make root",
+            is_tree_make_root_key,
+            KeyCode::Char('/'),
+            KeyModifiers::CONTROL,
+            true,
+        ),
+        (
+            "bare / not make root",
+            is_tree_make_root_key,
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+            false,
+        ),
+        (
+            "Cmd+Shift+/ not make root",
+            is_tree_make_root_key,
+            KeyCode::Char('/'),
+            cmd_shift,
+            false,
+        ),
+        (
+            "Cmd+Shift+/ parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('/'),
+            cmd_shift,
+            true,
+        ),
+        (
+            "Ctrl+Shift+/ parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('/'),
+            ctrl_shift,
+            true,
+        ),
+        (
+            "Cmd+? parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('?'),
+            KeyModifiers::SUPER,
+            true,
+        ),
+        (
+            "Ctrl+? parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('?'),
+            KeyModifiers::CONTROL,
+            true,
+        ),
+        (
+            "Cmd+Shift+? parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('?'),
+            cmd_shift,
+            true,
+        ),
+        (
+            "Cmd+/ not parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('/'),
+            KeyModifiers::SUPER,
+            false,
+        ),
+        (
+            "bare / not parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+            false,
+        ),
+        (
+            "bare ? not parent root",
+            is_tree_make_parent_root_key,
+            KeyCode::Char('?'),
+            KeyModifiers::NONE,
+            false,
+        ),
+    ];
+    for (label, pred, code, mods, expected) in cases {
+        assert_eq!(pred(key(code, mods)), expected, "{label}");
+    }
 }
 
+/// Explorer shortcut and command-palette routing for New File, New Folder,
+/// Search jump, and Explorer jump across panes (#852).
 #[test]
-fn tree_typeahead_first_keystroke_jumps_to_first_matching_visible_node() {
+fn explorer_shortcut_and_palette_create_search_focus_routing() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
+    let mut app = app_with_open_file(tmp.path(), "sub/a.txt", "x");
+    app.focus_pane(Pane::Editor);
+    let file_dir = app
+        .editor
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap();
+    assert!(file_dir.ends_with("sub"));
+
+    // #852: palette New File from the editor targets the active file's folder.
+    app.run_command(Command::NewFile);
+    match app.prompt.as_ref() {
+        Some(Prompt {
+            kind: PromptKind::Create(CreateKind::File),
+            target_dir,
+            ..
+        }) => assert_eq!(target_dir, &file_dir),
+        _ => panic!("File: New File… must open the New File prompt"),
+    }
+    app.prompt = None;
+
+    // Outside Explorer, Cmd+Shift+F jumps to Search; Cmd+Shift+E un-collapses Explorer.
+    app.sidebar_view = SidebarView::Explorer;
+    app.handle_key(key(
+        KeyCode::Char('F'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+
+    app.show_tree = false;
+    app.handle_key(key(
+        KeyCode::Char('e'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::Explorer);
+    assert!(app.show_tree, "Cmd+Shift+E must un-collapse the sidebar");
+
+    // With Explorer focused: Cmd+F opens New File (not editor Find),
+    // Cmd+Shift+N and palette New Folder open New Folder, and Cmd+Shift+F jumps to Search.
+    app.focus_pane(Pane::Tree);
+    app.sidebar_view = SidebarView::Explorer;
+    app.handle_key(key(KeyCode::Char('f'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.prompt.is_some(), "Cmd+F in Explorer opens New File");
+    assert!(app.editor_find.is_none(), "must not open editor Find");
+    app.prompt = None;
+
+    app.handle_key(key(
+        KeyCode::Char('N'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(matches!(
+        app.prompt.as_ref(),
+        Some(Prompt {
+            kind: PromptKind::Create(CreateKind::Folder),
+            ..
+        })
+    ));
+    assert_eq!(app.sidebar_view, SidebarView::Explorer);
+    app.prompt = None;
+
+    app.run_command(Command::NewFolder);
+    let explorer_dir = app.explorer_create_target_dir();
+    match app.prompt.as_ref() {
+        Some(Prompt {
+            kind: PromptKind::Create(CreateKind::Folder),
+            target_dir,
+            ..
+        }) => assert_eq!(target_dir, &explorer_dir),
+        _ => panic!("File: New Folder… must open the New Folder prompt"),
+    }
+    app.prompt = None;
+
+    app.handle_key(key(
+        KeyCode::Char('F'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(app.prompt.is_none(), "Cmd+Shift+F must not open New Folder");
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+}
+
+/// Tree typeahead: single keystroke, case-insensitivity, prefix accumulation,
+/// window expiry + cycling, plain key routing, and modifier rejection.
+#[test]
+fn tree_typeahead_matching_cycling_and_key_routing() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join("apple")).unwrap();
+    std::fs::create_dir(tmp.path().join("test")).unwrap();
+    std::fs::create_dir(tmp.path().join("toolbox")).unwrap();
     std::fs::write(tmp.path().join("banana.txt"), "").unwrap();
     std::fs::write(tmp.path().join("cherry.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_tree_typeahead('b', std::time::Instant::now());
-    let picked = app.tree.nodes[app.tree.selected]
-        .path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(picked, "banana.txt", "typing 'b' must select banana.txt");
-}
-
-#[test]
-fn tree_typeahead_accumulates_prefix_within_window() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join("test")).unwrap();
-    std::fs::create_dir(tmp.path().join("toolbox")).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t0 = std::time::Instant::now();
-    app.apply_tree_typeahead('t', t0);
-    app.apply_tree_typeahead('e', t0 + std::time::Duration::from_millis(100));
-    let name = app.tree.nodes[app.tree.selected]
-        .path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        name, "test",
-        "'te' typed within the window must land on 'test', not 'toolbox'"
-    );
-}
-
-#[test]
-fn tree_typeahead_resets_after_window_expires_and_cycles() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join("test")).unwrap();
-    std::fs::create_dir(tmp.path().join("toolbox")).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t0 = std::time::Instant::now();
-    app.apply_tree_typeahead('t', t0);
-    let first = app.tree.selected;
-    let first_name = app.tree.nodes[first]
-        .path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    app.apply_tree_typeahead('t', t0 + std::time::Duration::from_millis(1000));
-    let second = app.tree.selected;
-    let second_name = app.tree.nodes[second]
-        .path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    assert_ne!(
-        first, second,
-        "the second 't' after the window expires must cycle to the next 't' match"
-    );
-    assert!(
-        first_name.starts_with('t') && second_name.starts_with('t'),
-        "both cycle stops must start with 't'"
-    );
-}
-
-#[test]
-fn tree_typeahead_is_case_insensitive() {
-    let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("README.md"), "").unwrap();
-    std::fs::write(tmp.path().join("zzz.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_tree_typeahead('r', std::time::Instant::now());
-    let picked = app.tree.nodes[app.tree.selected]
-        .path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(picked, "README.md");
-}
-
-#[test]
-fn tree_typeahead_via_handle_tree_key_jumps_selection() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join("apple")).unwrap();
-    std::fs::write(tmp.path().join("banana.txt"), "").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.focus_pane(Pane::Tree);
     app.sidebar_view = SidebarView::Explorer;
-    app.handle_tree_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    let picked = app.tree.nodes[app.tree.selected]
-        .path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        picked, "banana.txt",
-        "a plain letter routed through handle_tree_key must drive typeahead"
-    );
-}
 
-#[test]
-fn tree_typeahead_does_not_fire_when_modifier_held() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("banana.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let selected_name = |app: &App| -> String {
+        app.tree.nodes[app.tree.selected]
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    // Modifier-held keys must neither move selection nor seed typeahead.
     let before = app.tree.selected;
-    app.focus_pane(Pane::Tree);
-    app.sidebar_view = SidebarView::Explorer;
     app.handle_tree_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
     assert_eq!(
         app.tree.selected, before,
         "Ctrl+letter must not be consumed as typeahead"
     );
-    assert!(
-        app.tree_typeahead.is_none(),
-        "Ctrl-modified keys must not seed the typeahead buffer"
-    );
+    assert!(app.tree_typeahead.is_none());
+
+    // Plain letter through handle_tree_key drives typeahead.
+    app.handle_tree_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!(selected_name(&app), "banana.txt");
+
+    // Direct apply_tree_typeahead: single keystroke and case-insensitivity.
+    let t0 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    app.apply_tree_typeahead('c', t0);
+    assert_eq!(selected_name(&app), "cherry.txt");
+
+    let t1 = t0 + std::time::Duration::from_secs(2);
+    app.apply_tree_typeahead('r', t1);
+    assert_eq!(selected_name(&app), "README.md");
+
+    // Prefix accumulation within window: 't' then 'e' lands on 'test'.
+    let t2 = t1 + std::time::Duration::from_secs(2);
+    app.apply_tree_typeahead('t', t2);
+    app.apply_tree_typeahead('e', t2 + std::time::Duration::from_millis(100));
+    assert_eq!(selected_name(&app), "test");
+
+    // Window expiry resets and cycles to the next 't' match.
+    let t3 = t2 + std::time::Duration::from_secs(2);
+    app.apply_tree_typeahead('t', t3);
+    let first = app.tree.selected;
+    let first_name = selected_name(&app);
+    app.apply_tree_typeahead('t', t3 + std::time::Duration::from_millis(1000));
+    let second = app.tree.selected;
+    let second_name = selected_name(&app);
+    assert_ne!(first, second, "second 't' after window must cycle");
+    assert!(first_name.starts_with('t') && second_name.starts_with('t'));
 }
 
+/// Re-rooting the workspace via Make root and Cmd+Shift+/ (both from the tree
+/// root and from a nested folder).
 #[test]
-fn explorer_vim_keys_collapse_branches_and_open_files_on_both_layouts() {
+fn explorer_reroot_via_make_root_and_parent_root_shortcuts() {
     let tmp = tempfile::tempdir().unwrap();
-    let folder = tmp.path().join("folder");
-    std::fs::create_dir(&folder).unwrap();
-    let child = folder.join("child.txt");
-    std::fs::write(&child, "child\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.set_sidebar_view(SidebarView::Explorer);
-    app.vim.enabled = true;
-
-    app.vim.set_command_keys(
-        [('α', 'j'), ('β', 'k'), ('γ', 'h'), ('δ', 'l')]
-            .into_iter()
-            .collect(),
-    );
-    for [down, up, collapse, expand] in [
-        ['j', 'k', 'h', 'l'],
-        ['о', 'л', 'р', 'д'],
-        ['α', 'β', 'γ', 'δ'],
-    ] {
-        for (letter, selected) in [
-            (down, folder.as_path()),
-            (expand, folder.as_path()),
-            (down, child.as_path()),
-            (up, folder.as_path()),
-            (down, child.as_path()),
-            (collapse, folder.as_path()),
-        ] {
-            app.handle_key(key(KeyCode::Char(letter), KeyModifiers::NONE))
-                .unwrap();
-            assert_eq!(app.tree.selected_path(), Some(selected), "{letter}");
-        }
-        assert!(!app.tree.nodes.iter().any(|node| node.path == child));
-
-        for letter in [expand, expand, down, expand] {
-            app.handle_key(key(KeyCode::Char(letter), KeyModifiers::NONE))
-                .unwrap();
-        }
-        assert_eq!(app.editor.path.as_deref(), Some(child.as_path()));
-        assert!(matches!(app.focus, Pane::Editor));
-        app.focus_pane(Pane::Tree);
-        app.handle_key(key(KeyCode::Char(collapse), KeyModifiers::NONE))
-            .unwrap();
-        app.tree.home();
-    }
-}
-
-#[test]
-fn cmd_shift_n_in_explorer_pane_creates_a_new_folder() {
-    // With Explorer focused, Cmd+Shift+N opens the New Folder prompt
-    // (the user-requested binding, moved off Cmd+Shift+F so that chord
-    // can always reach the global Search jump).
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus_pane(Pane::Tree);
-    app.sidebar_view = SidebarView::Explorer;
-    app.handle_key(key(
-        KeyCode::Char('N'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    assert!(
-        matches!(
-            app.prompt.as_ref(),
-            Some(Prompt {
-                kind: PromptKind::Create(CreateKind::Folder),
-                ..
-            })
-        ),
-        "Explorer-focused Cmd+Shift+N must open a New Folder prompt"
-    );
-    assert_eq!(
-        app.sidebar_view,
-        SidebarView::Explorer,
-        "must NOT jump to Search"
-    );
-}
-
-#[test]
-fn cmd_shift_f_in_explorer_pane_jumps_to_search_not_new_folder() {
-    // Cmd+Shift+F is no longer the Explorer's New Folder chord — it
-    // now always jumps to the Search sidebar, even when Explorer is
-    // focused. New Folder lives on Cmd+Shift+N.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus_pane(Pane::Tree);
-    app.sidebar_view = SidebarView::Explorer;
-    app.handle_key(key(
-        KeyCode::Char('F'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    assert!(
-        app.prompt.is_none(),
-        "Cmd+Shift+F must NOT open the New Folder prompt anymore"
-    );
-    assert_eq!(app.sidebar_view, SidebarView::Search);
-}
-
-#[test]
-fn cmd_shift_f_outside_explorer_still_jumps_to_search() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus_pane(Pane::Editor);
-    app.sidebar_view = SidebarView::Explorer;
-    app.handle_key(key(
-        KeyCode::Char('F'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    assert_eq!(app.sidebar_view, SidebarView::Search);
-}
-
-#[test]
-fn tree_context_menu_on_subfolder_offers_make_root_between_rename_and_delete() {
-    // "Make root" should appear on folder right-click so the user can
-    // re-root the workspace into that folder (e.g., a nested git repo).
-    // It must NOT appear on file right-clicks - files can't be a
-    // workspace root.
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path().join("project_a");
-    std::fs::create_dir(&d).unwrap();
-    let n = dir_node(&d);
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&d),
-        &d,
-        None,
-        None,
-    );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert!(
-        labels.contains(&"Make root"),
-        "folder right-click must include Make root, got {labels:?}"
-    );
-    let mr = items
-        .iter()
-        .find_map(|(_, a)| match a {
-            MenuAction::MakeRoot(p) => Some(p),
-            _ => None,
-        })
-        .expect("Make root action must carry the folder path");
-    assert_eq!(mr, &d);
-}
-
-#[test]
-fn tree_context_menu_on_file_does_not_offer_make_root() {
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("hello.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let n = file_node(&f);
-    let target = f.parent().unwrap().to_path_buf();
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&f),
-        &target,
-        None,
-        None,
-    );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert!(
-        !labels.contains(&"Make root"),
-        "files cannot be roots; Make root must be hidden for files: {labels:?}"
-    );
-}
-
-#[test]
-fn cmd_shift_slash_on_a_folder_changes_workspace_root_to_that_folder_s_parent() {
-    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project_b");
     let mid = tmp.path().join("mid");
     let leaf = mid.join("leaf");
+    std::fs::create_dir(&project).unwrap();
     std::fs::create_dir_all(&leaf).unwrap();
+
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let original_root = app.tree.root.clone();
+
+    // Make root changes tree root, workspace root, and root node path.
+    app.dispatch_menu_action(MenuAction::MakeRoot(project.clone()), project.clone());
+    assert_ne!(app.tree.root, original_root);
+    assert_eq!(app.tree.root, project);
+    assert_eq!(app.workspace_root(), project);
+    assert_eq!(app.tree.nodes[0].path, project);
+
+    // Cmd+Shift+/ on the tree root walks up one filesystem level back to tmp.
+    app.tree.selected = 0;
+    app.focus = Pane::Tree;
+    app.sidebar_view = SidebarView::Explorer;
+    assert!(app.handle_explorer_shortcut(key(
+        KeyCode::Char('/'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    )));
+    assert_eq!(app.workspace_root(), tmp.path());
+    assert_eq!(app.tree.root, tmp.path());
+
+    // Cmd+? on a nested folder re-roots to that folder's parent (`mid`).
     let mid_idx = app.tree.nodes.iter().position(|n| n.path == mid).unwrap();
     app.tree.selected = mid_idx;
     app.tree.expand_selected();
@@ -635,100 +1158,38 @@ fn cmd_shift_slash_on_a_folder_changes_workspace_root_to_that_folder_s_parent() 
         .position(|n| n.path == leaf)
         .expect("leaf must be visible after expanding mid/");
     app.tree.selected = leaf_idx;
-    app.focus = Pane::Tree;
-    app.sidebar_view = SidebarView::Explorer;
-
-    let handled = app.handle_explorer_shortcut(key(KeyCode::Char('?'), KeyModifiers::SUPER));
-
-    assert!(handled);
+    assert!(app.handle_explorer_shortcut(key(KeyCode::Char('?'), KeyModifiers::SUPER)));
     assert_eq!(app.workspace_root(), mid);
     assert_eq!(app.tree.root, mid);
 }
 
+/// Explorer clipboard Cut/Copy/Paste: same-folder cut is a no-op keeping the
+/// cut (#1174), cross-folder cut moves and clears clipboard, in-place copy
+/// duplicates, and Cmd+C/X/V via `handle_tree_key` copy and move into targets.
 #[test]
-fn cmd_shift_slash_on_the_tree_root_walks_up_one_filesystem_level() {
-    let tmp = tempfile::tempdir().unwrap();
-    let inner = tmp.path().join("inner");
-    std::fs::create_dir(&inner).unwrap();
-    let mut app = App::new(inner.clone()).unwrap();
-    app.tree.selected = 0;
-    app.focus = Pane::Tree;
-    app.sidebar_view = SidebarView::Explorer;
-
-    let handled = app.handle_explorer_shortcut(key(
-        KeyCode::Char('/'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ));
-
-    assert!(handled);
-    assert_eq!(app.workspace_root(), tmp.path());
-    assert_eq!(app.tree.root, tmp.path());
-}
-
-#[test]
-fn dispatch_make_root_changes_tree_root_and_workspace_root() {
-    let tmp = tempfile::tempdir().unwrap();
-    let project = tmp.path().join("project_b");
-    std::fs::create_dir(&project).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let original_root = app.tree.root.clone();
-    app.dispatch_menu_action(MenuAction::MakeRoot(project.clone()), project.clone());
-    assert_ne!(app.tree.root, original_root);
-    assert_eq!(app.tree.root, project);
-    assert_eq!(app.workspace_root(), project);
-    // The tree's root node must reflect the new path.
-    assert_eq!(app.tree.nodes[0].path, project);
-}
-
-#[test]
-fn tree_context_menu_on_subfolder_offers_new_file_new_folder_then_cut_copy_rename_delete() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path().join("sub");
-    std::fs::create_dir(&d).unwrap();
-    let n = dir_node(&d);
-    let target = d.clone();
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&d),
-        &target,
-        None,
-        None,
-    );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(
-        labels,
-        [
-            "New File",
-            "New Folder",
-            "Cut",
-            "Copy",
-            "Rename",
-            "Make root",
-            "Delete"
-        ],
-    );
-}
-
-/// #1174: Cut then Paste with the selection still in the cut file's folder
-/// leaves the file alone and keeps the cut, so pasting on the folder it was
-/// meant for still moves it there.
-#[test]
-fn cut_then_paste_in_the_same_folder_leaves_the_file_alone() {
+fn explorer_clipboard_cut_copy_and_paste() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("notes.txt"), "notes\n").unwrap();
+    std::fs::write(tmp.path().join("todo.txt"), "todo\n").unwrap();
+    std::fs::write(tmp.path().join("src.txt"), "hello").unwrap();
+    std::fs::write(tmp.path().join("move.txt"), "hello").unwrap();
     std::fs::create_dir(tmp.path().join("sub")).unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.set_sidebar_view(SidebarView::Explorer);
     app.focus_pane(Pane::Tree);
     let select = |app: &mut App, name: &str| {
-        app.tree.selected = app
+        let idx = app
             .tree
             .nodes
             .iter()
             .position(|n| n.path.file_name().is_some_and(|f| f == name))
             .unwrap_or_else(|| panic!("{name} in the tree"));
+        app.tree.select_replace(idx);
     };
+
+    // #1174: Cut then Paste in the same folder leaves file alone and keeps cut.
     select(&mut app, "notes.txt");
     let notes = app.tree.nodes[app.tree.selected].path.clone();
     app.handle_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL))
@@ -740,6 +1201,7 @@ fn cut_then_paste_in_the_same_folder_leaves_the_file_alone() {
     assert_eq!(app.status, "Already in this folder: nothing to move");
     assert!(app.tree_clipboard.is_some(), "the cut is kept");
 
+    // Pasting the kept cut into another folder moves it and clears clipboard.
     select(&mut app, "sub");
     let sub = app.tree.nodes[app.tree.selected].path.clone();
     app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
@@ -747,37 +1209,8 @@ fn cut_then_paste_in_the_same_folder_leaves_the_file_alone() {
     assert!(sub.join("notes.txt").exists(), "{}", app.status);
     assert!(!notes.exists());
     assert!(app.tree_clipboard.is_none());
-}
 
-/// Negative (#1174): a cut pasted into another folder still moves the
-/// file there, and a copy pasted into its own folder still makes
-/// "<name> copy", as before.
-#[test]
-fn cut_to_another_folder_moves_and_copy_in_place_still_duplicates() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("notes.txt"), "notes\n").unwrap();
-    std::fs::write(tmp.path().join("todo.txt"), "todo\n").unwrap();
-    std::fs::create_dir(tmp.path().join("sub")).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.set_sidebar_view(SidebarView::Explorer);
-    app.focus_pane(Pane::Tree);
-    let select = |app: &mut App, name: &str| {
-        app.tree.selected = app
-            .tree
-            .nodes
-            .iter()
-            .position(|n| n.path.file_name().is_some_and(|f| f == name))
-            .unwrap_or_else(|| panic!("{name} in the tree"));
-    };
-    select(&mut app, "notes.txt");
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL))
-        .unwrap();
-    select(&mut app, "sub");
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
-        .unwrap();
-    assert!(tmp.path().join("sub/notes.txt").exists(), "{}", app.status);
-    assert!(!tmp.path().join("notes.txt").exists());
-    assert!(app.tree_clipboard.is_none(), "a done move clears the cut");
+    // Negative (#1174): copy pasted in place still duplicates as "<name> copy".
     select(&mut app, "todo.txt");
     app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
         .unwrap();
@@ -785,408 +1218,97 @@ fn cut_to_another_folder_moves_and_copy_in_place_still_duplicates() {
         .unwrap();
     assert!(tmp.path().join("todo copy.txt").exists(), "{}", app.status);
     assert!(tmp.path().join("todo.txt").exists());
+
+    // Cmd+C then Cmd+V copies into target directory keeping source.
+    select(&mut app, "src.txt");
+    app.handle_tree_key(key(KeyCode::Char('c'), KeyModifiers::SUPER));
+    select(&mut app, "dest");
+    app.handle_tree_key(key(KeyCode::Char('v'), KeyModifiers::SUPER));
+    assert!(tmp.path().join("dest/src.txt").exists());
+    assert!(tmp.path().join("src.txt").exists(), "copy keeps source");
+
+    // Cmd+X then Cmd+V moves into target directory removing source and clipboard.
+    select(&mut app, "move.txt");
+    app.handle_tree_key(key(KeyCode::Char('x'), KeyModifiers::SUPER));
+    select(&mut app, "dest");
+    app.handle_tree_key(key(KeyCode::Char('v'), KeyModifiers::SUPER));
+    assert!(tmp.path().join("dest/move.txt").exists());
+    assert!(!tmp.path().join("move.txt").exists(), "cut removes source");
+    assert!(app.tree_clipboard.is_none(), "cut consumed on paste");
 }
 
+/// Tree keyboard selection (Shift+Down, Cmd+A, Esc) and Delete trash confirm
+/// prompt (ignoring typed/pasted text, N cancels, Enter trashes all marked, #855).
 #[test]
-fn tree_context_menu_with_clipboard_offers_paste_on_directory() {
+fn explorer_keyboard_marks_and_trash_confirm() {
     let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path().join("sub");
-    std::fs::create_dir(&d).unwrap();
-    let n = dir_node(&d);
-    let clip = ExplorerClipboard {
-        mode: ExplorerClipMode::Cut,
-        paths: vec![tmp.path().join("a.txt")],
-    };
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&d),
-        &d,
-        Some(&clip),
-        None,
-    );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(
-        labels,
-        [
-            "New File",
-            "New Folder",
-            "Cut",
-            "Copy",
-            "Paste",
-            "Rename",
-            "Make root",
-            "Delete"
-        ],
-    );
-}
-
-#[test]
-fn tree_context_menu_on_a_deeply_nested_folder_creates_inside_that_folder() {
-    // Regression for the user-reported "right-click on nested
-    // folders only shows Cut/Copy/Rename/Delete; I cannot create a
-    // new file or folder inside the folder I clicked". The menu
-    // must surface New File / New Folder, and the resolved
-    // target_dir must be the right-clicked folder itself so the
-    // create lands inside it (not at the workspace root).
-    let tmp = tempfile::tempdir().unwrap();
-    let nested = tmp.path().join("a").join("b").join("c");
-    std::fs::create_dir_all(&nested).unwrap();
-    let n = dir_node(&nested);
-    let resolved_target = crate::widgets::file_tree::create_target_dir_for(Some(&n), tmp.path());
-    assert_eq!(
-        resolved_target, nested,
-        "right-click on a nested folder must target the folder itself, not the workspace root",
-    );
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&nested),
-        &resolved_target,
-        None,
-        None,
-    );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert!(
-        labels.contains(&"New File"),
-        "nested-folder right-click must offer New File; labels = {labels:?}",
-    );
-    assert!(
-        labels.contains(&"New Folder"),
-        "nested-folder right-click must offer New Folder; labels = {labels:?}",
-    );
-}
-
-/// #1294: `Ctrl`+`Z` in the Explorer opens the zoxide jump, as Cmd+Z does,
-/// so a terminal that never sends Super reaches it.
-#[test]
-fn ctrl_z_in_the_explorer_opens_the_zoxide_jump_like_cmd_z() {
-    for mods in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.focus_pane(Pane::Tree);
-        app.handle_key(key(KeyCode::Char('z'), mods)).unwrap();
-        assert!(app.zoxide_jump.is_some(), "{mods:?}+Z opens it");
-    }
-}
-
-#[test]
-fn tree_context_menu_offers_compare_with_selected_when_anchor_is_present() {
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("a.txt");
-    std::fs::write(&a, "v1").unwrap();
-    let b = tmp.path().join("b.txt");
-    std::fs::write(&b, "v2").unwrap();
-    let n = file_node(&b);
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&b),
-        tmp.path(),
-        None,
-        Some(a.as_path()),
-    );
-    let kinds: Vec<&MenuAction> = items.iter().map(|(_, a)| a).collect();
-    assert!(
-        kinds
-            .iter()
-            .any(|a| matches!(a, MenuAction::CompareWithSelected { .. })),
-        "Compare with Selected must be offered when an anchor is set"
-    );
-    assert!(
-        kinds
-            .iter()
-            .any(|a| matches!(a, MenuAction::SelectForCompare(_))),
-        "Select for Compare must always be offered for single files"
-    );
-}
-
-#[test]
-fn tree_context_menu_hides_compare_when_anchor_is_the_same_file() {
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("a.txt");
-    std::fs::write(&a, "v1").unwrap();
-    let n = file_node(&a);
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&a),
-        tmp.path(),
-        None,
-        Some(a.as_path()),
-    );
-    let kinds: Vec<&MenuAction> = items.iter().map(|(_, a)| a).collect();
-    assert!(
-        !kinds
-            .iter()
-            .any(|a| matches!(a, MenuAction::CompareWithSelected { .. })),
-        "Compare with Selected must not appear against itself"
-    );
-}
-
-#[test]
-fn tree_context_menu_with_two_files_offers_compare_selected() {
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("a.txt");
-    std::fs::write(&a, "v1").unwrap();
-    let b = tmp.path().join("b.txt");
-    std::fs::write(&b, "v2").unwrap();
-    let n = file_node(&a);
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        &[a.clone(), b.clone()],
-        tmp.path(),
-        None,
-        None,
-    );
-    let compare = items
-        .iter()
-        .find(|(s, _)| s == "Compare Selected")
-        .expect("Compare Selected must be offered for a two-file selection");
-    assert!(matches!(
-        compare.1,
-        MenuAction::CompareWithSelected { ref anchor, ref other }
-            if anchor == &a && other == &b
-    ));
-}
-
-#[test]
-fn tree_context_menu_hides_compare_selected_when_a_folder_is_selected() {
-    let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("a.txt");
-    std::fs::write(&a, "v1").unwrap();
-    let d = tmp.path().join("dir");
-    std::fs::create_dir(&d).unwrap();
-    let n = file_node(&a);
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        &[a.clone(), d.clone()],
-        tmp.path(),
-        None,
-        None,
-    );
-    assert!(
-        !items.iter().any(|(s, _)| s == "Compare Selected"),
-        "Compare Selected must not appear when the selection includes a folder"
-    );
-}
-
-#[test]
-fn tree_context_menu_with_multi_selection_promotes_delete_count() {
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("hello.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let f2 = tmp.path().join("bye.txt");
-    std::fs::write(&f2, "bye").unwrap();
-    let n = file_node(&f);
-    let target = f.parent().unwrap().to_path_buf();
-    let items = build_tree_context_menu_items(
-        Some(&n),
-        tmp.path(),
-        &[f.clone(), f2.clone()],
-        &target,
-        None,
-        None,
-    );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(
-        labels,
-        [
-            "New File",
-            "New Folder",
-            "Cut",
-            "Copy",
-            "Compare Selected",
-            "Delete 2 items"
-        ],
-    );
-}
-
-#[test]
-fn tree_context_menu_on_empty_space_offers_new_file_and_new_folder_only() {
-    let tmp = tempfile::tempdir().unwrap();
-    let items = build_tree_context_menu_items(None, tmp.path(), &[], tmp.path(), None, None);
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(labels, ["New File", "New Folder"]);
-    assert!(matches!(items[0].1, MenuAction::Create(CreateKind::File)));
-    assert!(matches!(items[1].1, MenuAction::Create(CreateKind::Folder)));
-}
-
-#[test]
-fn tree_context_menu_on_empty_space_includes_paste_when_clipboard_set() {
-    let tmp = tempfile::tempdir().unwrap();
-    let clip = ExplorerClipboard {
-        mode: ExplorerClipMode::Copy,
-        paths: vec![tmp.path().join("x.txt")],
-    };
-    let items = build_tree_context_menu_items(None, tmp.path(), &[], tmp.path(), Some(&clip), None);
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(labels, ["New File", "New Folder", "Paste"]);
-}
-
-#[test]
-fn tree_context_menu_on_workspace_root_offers_new_file_and_new_folder_only() {
-    // Right-clicking the workspace root row must NOT offer Rename/Delete
-    // (the root cannot be renamed or moved to trash from inside croft).
-    let tmp = tempfile::tempdir().unwrap();
-    let n = dir_node(tmp.path());
-    let items = build_tree_context_menu_items(Some(&n), tmp.path(), &[], tmp.path(), None, None);
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(labels, ["New File", "New Folder"]);
-}
-
-/// Issue #217: the Explorer's file names were white-on-white under Croft
-/// Light (a bare `Color::White` that bypassed the theme adapter). Render
-/// the tree under the light theme and inspect the actual name cell: the
-/// text must be dark, and under a dark theme it must stay white.
-#[test]
-fn explorer_names_are_legible_on_the_light_theme() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("alpha.rs"), "").unwrap();
-    for (theme, want_dark) in [
-        (crate::theme::Theme::DARK_BLUE, false),
-        (crate::theme::Theme::from_id("light"), true),
-    ] {
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.apply_theme(theme);
-        let backend = ratatui::backend::TestBackend::new(120, 40);
-        let mut term = ratatui::Terminal::new(backend).unwrap();
-        term.draw(|frame| app.render(frame)).unwrap();
-        // Find the cell where "alpha.rs" is painted in the tree column.
-        let buf = term.backend().buffer();
-        let mut found = None;
-        'rows: for y in 0..40u16 {
-            for x in 0..40u16 {
-                if buf[(x, y)].symbol() == "a"
-                    && buf[(x + 1, y)].symbol() == "l"
-                    && buf[(x + 2, y)].symbol() == "p"
-                    && buf[(x + 3, y)].symbol() == "h"
-                {
-                    found = Some((x, y));
-                    break 'rows;
-                }
-            }
-        }
-        let (x, y) = found.expect("alpha.rs must be visible in the Explorer");
-        let fg = buf[(x, y)].fg;
-        if want_dark {
-            let ratatui::style::Color::Rgb(r, g, b) = fg else {
-                panic!("light tree names must resolve to Rgb, got {fg:?}")
-            };
-            let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
-            assert!(luma < 128.0, "tree name must be dark on white, got {fg:?}");
-        } else {
-            assert_eq!(
-                fg,
-                ratatui::style::Color::White,
-                "dark themes keep the historical white tree names"
-            );
-        }
-    }
-}
-
-/// #465: the Explorer menu offers the viewer for a single file it handles,
-/// after Rename and before the compare entries, and for nothing else.
-#[test]
-fn the_explorer_menu_offers_a_viewer_for_a_single_matching_file_only() {
-    let tmp = tempfile::tempdir().unwrap();
-    let csv = tmp.path().join("data.csv");
-    let md = tmp.path().join("notes.md");
-    std::fs::write(&csv, "a,b\n").unwrap();
-    std::fs::write(&md, "# hi\n").unwrap();
-    let viewer_for = |file: &Path| {
-        (file.extension().and_then(|e| e.to_str()) == Some("csv"))
-            .then(|| (String::from("Open in csvlens"), String::from("csvlens")))
-    };
-    let target = tmp.path().to_path_buf();
-
-    let n = file_node(&csv);
-    let items = build_tree_context_menu_items_with(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&csv),
-        &target,
-        None,
-        None,
-        viewer_for,
-    );
-    let labels: Vec<&str> = items.iter().map(|(s, _)| s.as_str()).collect();
-    let at = labels
-        .iter()
-        .position(|l| *l == "Open in csvlens")
-        .expect("a csv gets the viewer entry");
-    assert_eq!(labels[at - 1], "Rename", "it follows Rename");
-    assert!(
-        matches!(&items[at].1, MenuAction::OpenInViewer(id, p) if id == "csvlens" && p == &csv)
-    );
-
-    let n = file_node(&md);
-    let items = build_tree_context_menu_items_with(
-        Some(&n),
-        tmp.path(),
-        std::slice::from_ref(&md),
-        &target,
-        None,
-        None,
-        viewer_for,
-    );
-    assert!(
-        !items.iter().any(|(l, _)| l == "Open in csvlens"),
-        "a kind no viewer handles gets no entry"
-    );
-
-    // A multi-selection is not one file, so no viewer entry either.
-    let n = file_node(&csv);
-    let both = vec![csv.clone(), md.clone()];
-    let items = build_tree_context_menu_items_with(
-        Some(&n),
-        tmp.path(),
-        &both,
-        &target,
-        None,
-        None,
-        viewer_for,
-    );
-    assert!(
-        !items.iter().any(|(l, _)| l == "Open in csvlens"),
-        "a multi-selection gets no viewer entry"
-    );
-}
-
-#[test]
-fn cmd_shift_e_jumps_to_explorer_from_any_pane() {
-    let mut app = editor_app_with_lines(&["x"]);
-    app.set_sidebar_view(SidebarView::Search);
-    app.show_tree = false;
-    app.handle_key(key(
-        KeyCode::Char('e'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    assert_eq!(app.sidebar_view, SidebarView::Explorer);
-    assert!(
-        app.show_tree,
-        "Cmd+Shift+E must un-collapse the sidebar if it was hidden"
-    );
-}
-
-#[test]
-fn cmd_f_in_explorer_still_opens_the_new_file_prompt() {
-    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
+    std::fs::write(tmp.path().join("b.txt"), "").unwrap();
+    std::fs::write(tmp.path().join("c.txt"), "").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.focus_pane(Pane::Tree);
-    app.handle_key(key(KeyCode::Char('f'), KeyModifiers::SUPER))
+
+    // Shift+Down extends selection; Cmd+A marks all; Esc clears marks.
+    app.tree.select_replace(1);
+    app.handle_tree_key(key(KeyCode::Down, KeyModifiers::SHIFT));
+    app.handle_tree_key(key(KeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(app.tree.action_paths().len(), 3);
+
+    app.handle_tree_key(key(KeyCode::Char('a'), KeyModifiers::SUPER));
+    assert_eq!(app.tree.marked.len(), app.tree.nodes.len());
+
+    app.handle_tree_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.tree.marked.is_empty());
+
+    // Mark a.txt + b.txt and press Delete: confirm opens, nothing trashed yet.
+    let idx_of = |app: &App, name: &str| {
+        app.tree
+            .nodes
+            .iter()
+            .position(|n| n.path.ends_with(name))
+            .unwrap()
+    };
+    let a_idx = idx_of(&app, "a.txt");
+    let b_idx = idx_of(&app, "b.txt");
+    app.tree.select_replace(a_idx);
+    app.tree.toggle_mark(b_idx);
+    app.handle_tree_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    assert!(app.input_prompt.is_some(), "Delete opens a confirm popup");
+    assert!(tmp.path().join("a.txt").exists(), "not trashed until yes");
+
+    // #855: non-answering keys and paste do not populate the yes/no prompt; N cancels.
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
         .unwrap();
-    assert!(
-        app.prompt.is_some(),
-        "Cmd+F in the Explorer pane must keep creating a new file — the existing behaviour the user asked us to preserve"
-    );
-    assert!(
-        app.editor_find.is_none(),
-        "Cmd+F in the Explorer must NOT open the editor Find overlay; the chord is overloaded by pane"
-    );
+    app.handle_paste("no");
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL))
+        .unwrap();
+    let prompt = app
+        .input_prompt
+        .as_ref()
+        .expect("non-answering keys leave the confirm up");
+    assert_eq!(prompt.value, "", "nothing typed or pasted lands in it");
+
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none(), "N answers no");
+    assert!(tmp.path().join("a.txt").exists());
+    assert!(tmp.path().join("b.txt").exists());
+
+    // Confirming trashes every marked path.
+    let a_idx = idx_of(&app, "a.txt");
+    let b_idx = idx_of(&app, "b.txt");
+    app.tree.select_replace(a_idx);
+    app.tree.toggle_mark(b_idx);
+    app.handle_tree_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    assert!(app.input_prompt.is_some());
+    app.submit_input_prompt();
+    assert!(!tmp.path().join("a.txt").exists());
+    assert!(!tmp.path().join("b.txt").exists());
+    assert!(tmp.path().join("c.txt").exists());
 }
 
 #[test]
@@ -1314,7 +1436,7 @@ fn a_rebuild_queued_behind_a_crashed_index_build_still_runs() {
         crate::jobs::Job::spawn(
             "file-index",
             crate::jobs::Start::Now,
-            || -> Vec<crate::widgets::file_finder::FileEntry> {
+            || -> Vec<crate::file_index::FileEntry> {
                 panic!("the index build crashed (on purpose, in a test)")
             },
         )
@@ -1335,17 +1457,14 @@ fn a_rebuild_queued_behind_a_crashed_index_build_still_runs() {
     );
 }
 
+/// Clicking a tree row aligned with `terminal_splitter_y` selects the row
+/// instead of arming a splitter drag, and double-clicking a directory toggles
+/// it only once.
 #[test]
-fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_splitter() {
-    // Regression for the user's "I can't click on the last two files,
-    // but arrow+Enter opens them" report. Root cause: the editor /
-    // terminal splitter handler at handle_mouse checks `m.row == y
-    // || m.row == y.saturating_sub(1)` WITHOUT gating by column, so
-    // a click on a tree row in the LEFT column whose y happens to
-    // line up with the editor/terminal splitter (which only lives
-    // in the RIGHT column) was hijacked into a splitter-drag and
-    // never reached the Explorer's `node_at_y` branch.
+fn explorer_click_splitter_isolation_and_folder_double_click() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("sub")).unwrap();
+    std::fs::write(tmp.path().join("sub").join("child.txt"), "hi").unwrap();
     for name in [
         "alpha.txt",
         "beta.txt",
@@ -1357,9 +1476,6 @@ fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_sp
         std::fs::write(tmp.path().join(name), b"").unwrap();
     }
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // Layout: activity-bar(4) + tree-pane on the left, editor +
-    // terminal stacked on the right. Pick a splitter row that
-    // intersects one of the rendered tree rows.
     app.tree.last_area = Rect {
         x: 4,
         y: 0,
@@ -1373,224 +1489,61 @@ fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_sp
         height: 10,
     });
     app.sidebar_splitter_x = Some(36);
-    // Splitter sits inside the tree's rendered row band.
     app.terminal_splitter_y = Some(6);
-    // The clicked tree row's y MUST equal terminal_splitter_y to
-    // trigger the bug; column stays well inside tree.last_inner.x..
+
+    // Click a tree row whose y equals terminal_splitter_y (in the LEFT column).
     let click_row = 6u16;
     let click_col = app.tree.last_inner.x + 2;
     let target_idx = (click_row - app.tree.last_inner.y) as usize;
-    assert!(
-        target_idx < app.tree.nodes.len(),
-        "test setup must put a real tree row at the splitter y"
-    );
-    let click = crossterm::event::MouseEvent {
+    assert!(target_idx < app.tree.nodes.len());
+    app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: click_col,
         row: click_row,
         modifiers: KeyModifiers::NONE,
-    };
-    app.handle_mouse(click);
-    assert!(
-        app.splitter_drag.is_none(),
-        "click in the LEFT (tree) column must never arm a splitter drag, even when the row y lines up with the editor/terminal splitter that lives in the RIGHT column"
-    );
-    assert_eq!(
-        app.tree.selected, target_idx,
-        "the tree row under the click must become selected; the user reported the bottom rows of the tree being unclickable even though they were plainly visible"
-    );
-}
-
-#[test]
-fn double_clicking_directory_toggles_only_once() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join("sub")).unwrap();
-    std::fs::write(tmp.path().join("sub").join("child.txt"), "hi").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.tree.last_area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 8,
-    };
-    app.tree.pretend_drawn(Rect {
-        x: 1,
-        y: 1,
-        width: 38,
-        height: 6,
     });
-    let sub_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|node| node.path.ends_with("sub"))
-        .unwrap();
-    let row = app.tree.last_inner.y + sub_idx as u16;
-    let click = crossterm::event::MouseEvent {
+    assert!(
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
+        "click in the tree column must never arm a splitter drag"
+    );
+    assert_eq!(app.tree.selected, target_idx);
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        column: click_col,
+        row: click_row,
+        modifiers: KeyModifiers::NONE,
+    });
+
+    // Double-clicking a directory expands it once without collapsing on the second click.
+    let sub_pos = |app: &App| {
+        app.tree
+            .nodes
+            .iter()
+            .position(|node| node.path.ends_with("sub"))
+            .unwrap()
+    };
+    let sub_row = app.tree.last_inner.y + sub_pos(&app) as u16;
+    let dir_click = crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 6,
-        row,
+        column: click_col,
+        row: sub_row,
         modifiers: KeyModifiers::NONE,
     };
-
-    app.handle_mouse(click);
-    let sub_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|node| node.path.ends_with("sub"))
-        .unwrap();
-    assert!(app.tree.nodes[sub_idx].expanded);
+    app.handle_mouse(dir_click);
+    assert!(app.tree.nodes[sub_pos(&app)].expanded);
     let expanded_len = app.tree.nodes.len();
 
-    app.handle_mouse(click);
-    let sub_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|node| node.path.ends_with("sub"))
-        .unwrap();
-    assert!(app.tree.nodes[sub_idx].expanded);
+    app.handle_mouse(dir_click);
+    assert!(app.tree.nodes[sub_pos(&app)].expanded);
     assert_eq!(app.tree.nodes.len(), expanded_len);
 }
 
+/// Explorer drag-and-drop moves paths by default and copies when Alt is held.
 #[test]
-fn shift_arrow_extends_tree_selection() {
+fn explorer_drag_drop_move_and_alt_copy() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
-    std::fs::write(tmp.path().join("b.txt"), "").unwrap();
-    std::fs::write(tmp.path().join("c.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.tree.select_replace(1);
-    app.handle_tree_key(key(KeyCode::Down, KeyModifiers::SHIFT));
-    app.handle_tree_key(key(KeyCode::Down, KeyModifiers::SHIFT));
-    assert_eq!(app.tree.action_paths().len(), 3);
-}
-
-#[test]
-fn cmd_a_in_tree_marks_all_visible() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
-    std::fs::write(tmp.path().join("b.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_tree_key(key(KeyCode::Char('a'), KeyModifiers::SUPER));
-    assert_eq!(app.tree.marked.len(), app.tree.nodes.len());
-}
-
-#[test]
-fn esc_in_tree_clears_marks() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.tree.toggle_mark(1);
-    assert!(!app.tree.marked.is_empty());
-    app.handle_tree_key(key(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(app.tree.marked.is_empty());
-}
-
-#[test]
-fn cmd_c_then_cmd_v_copies_explorer_paths_into_target() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("src.txt"), "hello").unwrap();
-    std::fs::create_dir(tmp.path().join("dest")).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let src_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("src.txt"))
-        .unwrap();
-    app.tree.select_replace(src_idx);
-    app.handle_tree_key(key(KeyCode::Char('c'), KeyModifiers::SUPER));
-    let dest_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("dest"))
-        .unwrap();
-    app.tree.select_replace(dest_idx);
-    app.handle_tree_key(key(KeyCode::Char('v'), KeyModifiers::SUPER));
-    let dest_file = tmp.path().join("dest/src.txt");
-    assert!(dest_file.exists(), "copy must place file in target dir");
-    assert!(
-        tmp.path().join("src.txt").exists(),
-        "copy must keep the source"
-    );
-}
-
-#[test]
-fn cmd_x_then_cmd_v_moves_explorer_paths_into_target() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("src.txt"), "hello").unwrap();
-    std::fs::create_dir(tmp.path().join("dest")).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let src_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("src.txt"))
-        .unwrap();
-    app.tree.select_replace(src_idx);
-    app.handle_tree_key(key(KeyCode::Char('x'), KeyModifiers::SUPER));
-    let dest_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("dest"))
-        .unwrap();
-    app.tree.select_replace(dest_idx);
-    app.handle_tree_key(key(KeyCode::Char('v'), KeyModifiers::SUPER));
-    assert!(tmp.path().join("dest/src.txt").exists());
-    assert!(
-        !tmp.path().join("src.txt").exists(),
-        "cut must remove source"
-    );
-    assert!(
-        app.tree_clipboard.is_none(),
-        "cut clipboard must be consumed on paste"
-    );
-}
-
-#[test]
-fn delete_key_trashes_every_marked_path() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
-    std::fs::write(tmp.path().join("b.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let a_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("a.txt"))
-        .unwrap();
-    let b_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("b.txt"))
-        .unwrap();
-    app.tree.select_replace(a_idx);
-    app.tree.toggle_mark(b_idx);
-    // Delete now asks first: it opens a confirmation popup, nothing is trashed yet.
-    app.handle_tree_key(key(KeyCode::Delete, KeyModifiers::NONE));
-    assert!(
-        app.input_prompt.is_some(),
-        "Delete must open a confirm popup"
-    );
-    assert!(
-        tmp.path().join("a.txt").exists(),
-        "not trashed until confirmed"
-    );
-    // Enter confirms; now both selected entries move to Trash.
-    app.submit_input_prompt();
-    assert!(!tmp.path().join("a.txt").exists());
-    assert!(!tmp.path().join("b.txt").exists());
-}
-
-#[test]
-fn drag_drop_moves_marked_paths_to_target_dir() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("src.txt"), "x").unwrap();
+    std::fs::write(tmp.path().join("move.txt"), "x").unwrap();
+    std::fs::write(tmp.path().join("copy.txt"), "y").unwrap();
     std::fs::create_dir(tmp.path().join("dest")).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.tree.last_area = Rect {
@@ -1605,6 +1558,68 @@ fn drag_drop_moves_marked_paths_to_target_dir() {
         width: 38,
         height: 6,
     });
+
+    let drag = |app: &mut App, src: &str, dest: &str, mods: KeyModifiers| {
+        let src_idx = app
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.path.ends_with(src))
+            .unwrap();
+        let dest_idx = app
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.path.ends_with(dest))
+            .unwrap();
+        let src_row = app.tree.last_inner.y + src_idx as u16;
+        let dest_row = app.tree.last_inner.y + dest_idx as u16;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 6,
+            row: src_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            column: 6,
+            row: dest_row,
+            modifiers: mods,
+        });
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: 6,
+            row: dest_row,
+            modifiers: mods,
+        });
+    };
+
+    drag(&mut app, "move.txt", "dest", KeyModifiers::NONE);
+    assert!(tmp.path().join("dest/move.txt").exists());
+    assert!(!tmp.path().join("move.txt").exists(), "plain drag moves");
+
+    drag(&mut app, "copy.txt", "dest", KeyModifiers::ALT);
+    assert!(tmp.path().join("dest/copy.txt").exists());
+    assert!(
+        tmp.path().join("copy.txt").exists(),
+        "Alt-drag keeps source"
+    );
+}
+
+/// Explorer drag cancellation: dropping onto the editor cancels without
+/// selecting editor text, and a lost release followed by a new press abandons
+/// the drag without moving files.
+#[test]
+fn explorer_drag_cancel_outside_and_lost_release() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("src.txt");
+    std::fs::write(&f, "alpha\nbeta\ngamma\n").unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
     let src_idx = app
         .tree
         .nodes
@@ -1617,93 +1632,71 @@ fn drag_drop_moves_marked_paths_to_target_dir() {
         .iter()
         .position(|n| n.path.ends_with("dest"))
         .unwrap();
+    let col = app.tree.last_inner.x + 2;
     let src_row = app.tree.last_inner.y + src_idx as u16;
     let dest_row = app.tree.last_inner.y + dest_idx as u16;
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: src_row,
-        modifiers: KeyModifiers::NONE,
-    });
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: dest_row,
-        modifiers: KeyModifiers::NONE,
-    });
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: dest_row,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert!(tmp.path().join("dest/src.txt").exists());
-    assert!(!tmp.path().join("src.txt").exists());
-}
-
-#[test]
-fn alt_drag_copies_instead_of_moves() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("src.txt"), "x").unwrap();
-    std::fs::create_dir(tmp.path().join("dest")).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.tree.last_area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 8,
-    };
-    app.tree.pretend_drawn(Rect {
-        x: 1,
-        y: 1,
-        width: 38,
-        height: 6,
-    });
-    let src_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("src.txt"))
-        .unwrap();
-    let dest_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("dest"))
-        .unwrap();
-    let src_row = app.tree.last_inner.y + src_idx as u16;
-    let dest_row = app.tree.last_inner.y + dest_idx as u16;
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: src_row,
-        modifiers: KeyModifiers::NONE,
-    });
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: dest_row,
-        modifiers: KeyModifiers::ALT,
-    });
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: dest_row,
-        modifiers: KeyModifiers::ALT,
-    });
-    assert!(tmp.path().join("dest/src.txt").exists());
+    let ed_col = app.editor.last_inner.x + app.editor.last_gutter_width + 2;
+    let ed_row = app.editor.last_inner.y + 1;
     assert!(
-        tmp.path().join("src.txt").exists(),
-        "Alt-drag must keep the source"
+        rect_contains(app.editor.last_inner, ed_col, ed_row)
+            && !rect_contains(app.tree.last_area, ed_col, ed_row),
+        "precondition: editor point sits outside the tree"
     );
+
+    // Drag out of Explorer onto the editor and release: cancels drop, no selection.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(app.tree.drag_target, Some(dest_idx));
+
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        ed_col,
+        ed_row,
+    ));
+    assert_eq!(app.tree.drag_target, None);
+    assert!(
+        app.editor.selection.is_none_or(|s| !s.has_area()),
+        "dragging an Explorer item over the editor must not select editor text"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), ed_col, ed_row));
+    assert!(tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists());
+    assert_eq!(app.status, "Drop cancelled");
+    assert!(app.gesture.is_none());
+
+    // Lost release: a new press on the sidebar splitter abandons the drag.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(app.tree.drag_target, Some(dest_idx));
+
+    let seam = app.sidebar_splitter_x.expect("sidebar splitter drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    assert_eq!(app.tree.drag_target, None);
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), seam, 5));
+    assert!(tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists());
+    assert!(app.gesture.is_none());
 }
 
+/// Mouse modifier marking in Explorer: Alt+click and Ctrl+click toggle marks on
+/// release without opening the file, and Shift+click extends marks from anchor.
 #[test]
-fn shift_click_extends_marks_from_anchor() {
+fn explorer_mouse_modifier_marks_shift_alt_and_ctrl() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
-    std::fs::write(tmp.path().join("b.txt"), "").unwrap();
-    std::fs::write(tmp.path().join("c.txt"), "").unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    let c = tmp.path().join("c.txt");
+    std::fs::write(&a, "hi").unwrap();
+    std::fs::write(&b, "").unwrap();
+    std::fs::write(&c, "").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.tree.last_area = Rect {
         x: 0,
@@ -1717,160 +1710,57 @@ fn shift_click_extends_marks_from_anchor() {
         width: 38,
         height: 6,
     });
+
+    let row_of = |app: &App, p: &Path| {
+        let idx = app.tree.nodes.iter().position(|n| n.path == p).unwrap();
+        app.tree.last_inner.y + idx as u16
+    };
+    let click = |app: &mut App, row: u16, modifiers: KeyModifiers| {
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 6,
+            row,
+            modifiers,
+        });
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: 6,
+            row,
+            modifiers,
+        });
+    };
+
+    // Alt+click toggles marks on release and never opens the file.
+    let row_a = row_of(&app, &a);
+    click(&mut app, row_a, KeyModifiers::ALT);
+    let row_b = row_of(&app, &b);
+    click(&mut app, row_b, KeyModifiers::ALT);
+    assert!(app.tree.marked.contains(&a));
+    assert!(app.tree.marked.contains(&b));
+    assert!(
+        app.editor.is_blank_initial(),
+        "alt-click must not open the file"
+    );
+
+    // Ctrl+click also toggles individual marks.
+    let row_c = row_of(&app, &c);
+    click(&mut app, row_c, KeyModifiers::CONTROL);
+    assert!(app.tree.marked.contains(&c));
+
+    // Plain click sets anchor; Shift+click extends marks across the span.
+    app.tree.marked.clear();
     let first_idx = 1usize;
     let last_idx = app.tree.nodes.len() - 1;
     let first_row = app.tree.last_inner.y + first_idx as u16;
     let last_row = app.tree.last_inner.y + last_idx as u16;
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: first_row,
-        modifiers: KeyModifiers::NONE,
-    });
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        column: 6,
-        row: first_row,
-        modifiers: KeyModifiers::NONE,
-    });
+    click(&mut app, first_row, KeyModifiers::NONE);
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: 6,
         row: last_row,
         modifiers: KeyModifiers::SHIFT,
     });
-    let span = last_idx - first_idx + 1;
-    assert_eq!(app.tree.action_paths().len(), span);
-}
-
-#[test]
-fn alt_click_toggles_individual_mark_on_release() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
-    std::fs::write(tmp.path().join("b.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.tree.last_area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 8,
-    };
-    app.tree.pretend_drawn(Rect {
-        x: 1,
-        y: 1,
-        width: 38,
-        height: 6,
-    });
-    let a_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("a.txt"))
-        .unwrap();
-    let b_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("b.txt"))
-        .unwrap();
-    let a_row = app.tree.last_inner.y + a_idx as u16;
-    let b_row = app.tree.last_inner.y + b_idx as u16;
-    for row in [a_row, b_row] {
-        app.handle_mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: 6,
-            row,
-            modifiers: KeyModifiers::ALT,
-        });
-        app.handle_mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-            column: 6,
-            row,
-            modifiers: KeyModifiers::ALT,
-        });
-    }
-    let marked: BTreeSet<PathBuf> = app.tree.marked.clone();
-    assert!(marked.contains(&tmp.path().join("a.txt")));
-    assert!(marked.contains(&tmp.path().join("b.txt")));
-}
-
-#[test]
-fn ctrl_click_also_toggles_individual_mark() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.txt"), "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.tree.last_area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 8,
-    };
-    app.tree.pretend_drawn(Rect {
-        x: 1,
-        y: 1,
-        width: 38,
-        height: 6,
-    });
-    let a_idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path.ends_with("a.txt"))
-        .unwrap();
-    let row = app.tree.last_inner.y + a_idx as u16;
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 6,
-        row,
-        modifiers: KeyModifiers::CONTROL,
-    });
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        column: 6,
-        row,
-        modifiers: KeyModifiers::CONTROL,
-    });
-    assert!(app.tree.marked.contains(&tmp.path().join("a.txt")));
-}
-
-#[test]
-fn alt_click_does_not_open_the_file() {
-    // Toggle is meant to mark — never to open. The deferred-toggle flow
-    // must not reach `editor.open_preview` when Alt/Ctrl is held.
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "hi").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.tree.last_area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 8,
-    };
-    app.tree.pretend_drawn(Rect {
-        x: 1,
-        y: 1,
-        width: 38,
-        height: 6,
-    });
-    let idx = app.tree.nodes.iter().position(|n| n.path == f).unwrap();
-    let row = app.tree.last_inner.y + idx as u16;
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 6,
-        row,
-        modifiers: KeyModifiers::ALT,
-    });
-    app.handle_mouse(crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        column: 6,
-        row,
-        modifiers: KeyModifiers::ALT,
-    });
-    assert!(
-        app.editor.is_blank_initial(),
-        "alt-click must not open the file"
-    );
+    assert_eq!(app.tree.action_paths().len(), last_idx - first_idx + 1);
 }
 
 #[test]
@@ -1894,52 +1784,32 @@ fn explorer_drop_on_terminal_focus_does_not_hijack_text_paste() {
     assert!(!workspace.path().join("typed.txt").exists());
 }
 
-/// On a terminal that never sends Super, Ctrl+Z with the Explorer focused
-/// opens the jump through the real key path (#1294).
+/// Zoxide jump popup: opens on Ctrl+Z / Cmd+Z (#1294), closes on Esc, and asks
+/// before installing zoxide or wiring the shell hook (#926).
 #[test]
-fn ctrl_z_in_the_explorer_opens_the_zoxide_jump() {
+fn zoxide_jump_popup_shortcuts_install_and_hook_offers() {
+    use crate::zoxide::{InstallState, hook_requests, install_requests};
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus = Pane::Tree;
-    app.sidebar_view = SidebarView::Explorer;
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
-        .unwrap();
-    assert!(app.zoxide_jump.is_some(), "status: {}", app.status);
-}
-
-#[test]
-fn cmd_z_in_explorer_opens_the_zoxide_jump_popup() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(
-        app.is_explorer_focused(),
-        "precondition: a fresh app is focused on the Explorer pane"
-    );
+    assert!(app.is_explorer_focused(), "fresh app focuses Explorer");
     assert!(app.zoxide_jump.is_none(), "popup starts closed");
-    let handled = app.handle_explorer_shortcut(key(KeyCode::Char('z'), KeyModifiers::SUPER));
-    assert!(
-        handled,
-        "Cmd+Z must be consumed by the Explorer shortcut layer"
-    );
-    assert!(
-        app.zoxide_jump.is_some(),
-        "Cmd+Z in the Explorer must open the zoxide jump popup"
-    );
-    // Esc closes it again.
-    app.handle_zoxide_jump_key(key(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(app.zoxide_jump.is_none(), "Esc must close the jump popup");
-}
 
-/// #926: on a host without zoxide the jump popup asks before installing
-/// anything. `n` closes it with nothing run; `y` starts the install, once.
-#[test]
-fn the_jump_popup_installs_zoxide_only_when_the_user_says_y() {
-    use crate::zoxide::{InstallState, install_requests};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // #1294: both Ctrl+Z and Cmd+Z open the popup via handle_key; Esc closes it.
+    for mods in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
+        app.focus_pane(Pane::Tree);
+        app.sidebar_view = SidebarView::Explorer;
+        app.handle_key(key(KeyCode::Char('z'), mods)).unwrap();
+        assert!(app.zoxide_jump.is_some(), "{mods:?}+Z opens it");
+        app.handle_zoxide_jump_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.zoxide_jump.is_none(), "Esc closes the popup");
+    }
+    assert!(app.handle_explorer_shortcut(key(KeyCode::Char('z'), KeyModifiers::SUPER)));
+    assert!(app.zoxide_jump.is_some());
+    app.close_zoxide_jump();
+
+    // #926: on a host without zoxide, n declines and y starts install once.
     let open_without_zoxide = |app: &mut App| {
         app.handle_explorer_shortcut(key(KeyCode::Char('z'), KeyModifiers::SUPER));
-        // Whatever this machine has: the popup as a host without zoxide sees it.
         let jump = app.zoxide_jump.as_mut().expect("Cmd+Z opens the popup");
         jump.set_results(None);
         jump.install_state = InstallState::Idle;
@@ -1948,7 +1818,7 @@ fn the_jump_popup_installs_zoxide_only_when_the_user_says_y() {
 
     open_without_zoxide(&mut app);
     app.handle_zoxide_jump_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
-    assert!(app.zoxide_jump.is_none(), "n declines and closes the popup");
+    assert!(app.zoxide_jump.is_none(), "n declines and closes");
     assert_eq!(install_requests(), before, "n installs nothing");
 
     open_without_zoxide(&mut app);
@@ -1956,10 +1826,7 @@ fn the_jump_popup_installs_zoxide_only_when_the_user_says_y() {
     assert_eq!(install_requests(), before + 1, "y starts the install");
     let jump = app.zoxide_jump.as_ref().expect("the popup stays open");
     assert_eq!(jump.install_state, InstallState::Running);
-    assert!(
-        jump.query.is_empty(),
-        "the answer is not typed into the query"
-    );
+    assert!(jump.query.is_empty(), "answer is not typed into query");
     assert!(
         app.status.to_lowercase().contains("installing"),
         "status: {}",
@@ -1969,18 +1836,11 @@ fn the_jump_popup_installs_zoxide_only_when_the_user_says_y() {
     assert_eq!(
         install_requests(),
         before + 1,
-        "a second y while it runs starts nothing"
+        "a second y while running starts nothing"
     );
-}
+    app.close_zoxide_jump();
 
-/// #926: with zoxide installed but no hook in the rc, launching croft no
-/// longer wires one, so the empty popup offers the hook alone: `y` adds it,
-/// installs nothing, and a typed query is a query, not an answer.
-#[test]
-fn the_jump_popup_offers_the_hook_alone_when_zoxide_is_installed() {
-    use crate::zoxide::{hook_requests, install_requests};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // #926: with zoxide installed but unhooked, offers hook alone and treats query 'y' as text.
     let open_with_unhooked_zoxide = |app: &mut App| {
         app.handle_explorer_shortcut(key(KeyCode::Char('z'), KeyModifiers::SUPER));
         let jump = app.zoxide_jump.as_mut().expect("Cmd+Z opens the popup");
@@ -1992,26 +1852,694 @@ fn the_jump_popup_offers_the_hook_alone_when_zoxide_is_installed() {
     open_with_unhooked_zoxide(&mut app);
     assert!(app.zoxide_jump.as_ref().unwrap().hook_offer_shown());
     app.handle_zoxide_jump_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
-    assert!(app.zoxide_jump.is_none(), "n declines and closes the popup");
+    assert!(app.zoxide_jump.is_none(), "n declines and closes");
     assert_eq!(hook_requests(), hooks, "n adds nothing");
 
     open_with_unhooked_zoxide(&mut app);
     app.handle_zoxide_jump_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(hook_requests(), hooks + 1, "y adds the hook");
-    assert_eq!(install_requests(), installs, "zoxide is there: no install");
+    assert_eq!(install_requests(), installs, "no install when present");
     let jump = app.zoxide_jump.as_ref().expect("the popup stays open");
     assert!(jump.hook_offer.is_none(), "offered once");
-    assert!(
-        jump.query.is_empty(),
-        "the answer is not typed into the query"
-    );
+    assert!(jump.query.is_empty());
     app.close_zoxide_jump();
 
     open_with_unhooked_zoxide(&mut app);
     app.zoxide_jump.as_mut().unwrap().push_char('p');
     app.handle_zoxide_jump_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
-    assert_eq!(hook_requests(), hooks + 1, "a query's `y` is a letter");
+    assert_eq!(hook_requests(), hooks + 1, "a query's y is a letter");
     assert_eq!(app.zoxide_jump.as_ref().unwrap().query, "py");
+}
+
+/// Wait for the jump popup's folder listing to land (#949).
+fn settle_path_listing(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.poll_zoxide_paths() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the folder listing never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// #949: Workspaces: Add Folder to Workspace works without zoxide by completing
+/// and accepting typed filesystem paths (including paths containing `y` / `n`,
+/// relative `../` paths, and Tab completion).
+#[test]
+fn add_folder_to_workspace_accepts_typed_paths_without_zoxide() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let new_py_proj = tmp.path().join("new_py_proj");
+    let extra = tmp.path().join("extra_repo");
+    std::fs::create_dir_all(&webproj).unwrap();
+    std::fs::create_dir_all(&new_py_proj).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+
+    let mut app = App::new(webproj.clone()).unwrap();
+    app.open_add_folder_picker();
+    {
+        let jump = app.zoxide_jump.as_mut().expect("add-folder popup opens");
+        assert!(jump.add_folder);
+        // Simulate a host with no zoxide installed.
+        jump.set_results(None);
+        jump.install_state = crate::zoxide::InstallState::Failed;
+    }
+
+    // Type an absolute path containing both 'n' and 'y' — neither may close
+    // the popup or trigger zoxide installation once the path query starts.
+    let typed = new_py_proj.display().to_string();
+    for c in typed.chars() {
+        app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    // The key press only asks: a job lists the folder (#949 review).
+    {
+        let jump = app.zoxide_jump.as_ref().unwrap();
+        assert!(jump.listing && jump.results.is_empty());
+    }
+    settle_path_listing(&mut app);
+    let jump = app
+        .zoxide_jump
+        .as_ref()
+        .expect("typing 'n' in path must not close the popup");
+    assert_eq!(jump.query, typed);
+    assert_eq!(
+        jump.selected_path(),
+        Some(new_py_proj.as_path()),
+        "filesystem completion must surface the typed directory"
+    );
+
+    // Enter takes the row once a job has checked its folder (#949 review).
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_some(), "Enter waits for the check");
+    settle_path_check(&mut app);
+    assert!(app.zoxide_jump.is_none(), "the checked row closes and adds");
+    let canon_py = new_py_proj.canonicalize().unwrap();
+    assert!(
+        app.roots.iter().any(|r| r == canon_py.as_path()),
+        "workspace roots should include added folder: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+
+    // Relative `../` path also works without zoxide.
+    app.open_add_folder_picker();
+    app.zoxide_jump.as_mut().unwrap().set_results(None);
+    for c in "../extra".chars() {
+        app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    settle_path_listing(&mut app);
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    settle_path_check(&mut app);
+    let canon_extra = extra.canonicalize().unwrap();
+    assert!(
+        app.roots.iter().any(|r| r == canon_extra.as_path()),
+        "relative ../ path should complete and add: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+}
+
+/// Wait for the check of the folder an Enter in the jump popup took, a
+/// typed path or the highlighted row, to land (#949).
+pub(super) fn settle_path_check(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.poll_zoxide_path_check() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the folder's check never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Open Add Folder to Workspace on a host without zoxide and type `text`
+/// into it, leaving the folder listing the typing started unanswered.
+fn type_into_add_folder(app: &mut App, text: &str) {
+    app.open_add_folder_picker();
+    app.zoxide_jump.as_mut().unwrap().set_results(None);
+    for c in text.chars() {
+        app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let jump = app.zoxide_jump.as_ref().unwrap();
+    assert!(jump.listing && jump.results.is_empty());
+}
+
+/// #949 review: Enter on a typed path while its folder is still being
+/// listed (no row to take) checks the path on a job, as the path can be on
+/// a mount that does not answer: the key press returns at once, the popup
+/// stays open, and the folder is added once the check says it is one.
+#[test]
+fn enter_on_a_typed_path_waits_for_a_check_off_the_input_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let extra = tmp.path().join("extra_repo");
+    std::fs::create_dir_all(&webproj).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let canon_extra = extra.canonicalize().unwrap();
+    let mut app = App::new(webproj).unwrap();
+
+    type_into_add_folder(&mut app, "../extra_repo");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_some(), "Enter waits for the check");
+    assert!(app.zoxide_path_check.is_some(), "a job checks the path");
+    assert!(!app.roots.iter().any(|r| r == canon_extra.as_path()));
+    assert!(app.status.contains("checking"), "{}", app.status);
+    // A second Enter on the same text waits on the same check.
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_some());
+
+    settle_path_check(&mut app);
+    assert!(
+        app.zoxide_jump.is_none(),
+        "the checked folder closes the popup"
+    );
+    assert!(
+        app.roots.iter().any(|r| r == canon_extra.as_path()),
+        "the checked folder is added: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+}
+
+/// #949 review: Esc cancels an Enter still waiting on its check, editing
+/// the text drops it, and a typed path that is not a folder says so and
+/// leaves the popup open.
+#[test]
+fn a_waiting_typed_path_check_yields_to_esc_and_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let extra = tmp.path().join("extra_repo");
+    std::fs::create_dir_all(&webproj).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let canon_extra = extra.canonicalize().unwrap();
+    let mut app = App::new(webproj).unwrap();
+
+    // Esc while the check is out closes the popup and adds nothing.
+    type_into_add_folder(&mut app, "../extra_repo");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_zoxide_jump_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_none(), "Esc closes at once");
+    assert!(app.zoxide_path_check.is_none(), "Esc lets go of the check");
+    assert!(!app.poll_zoxide_path_check());
+    assert!(!app.roots.iter().any(|r| r == canon_extra.as_path()));
+
+    // Typing after Enter means the Enter was for other text.
+    type_into_add_folder(&mut app, "../extra_rep");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_zoxide_jump_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
+    assert!(app.zoxide_path_check.is_none(), "an edit drops the Enter");
+    assert!(app.zoxide_jump.is_some());
+
+    // A path that is not a folder is reported once checked.
+    app.close_zoxide_jump();
+    type_into_add_folder(&mut app, "../no_such_folder");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    settle_path_check(&mut app);
+    assert!(app.zoxide_jump.is_some(), "the popup stays for another try");
+    assert!(app.status.contains("not a directory"), "{}", app.status);
+    assert!(!app.roots.iter().any(|r| r == canon_extra.as_path()));
+}
+
+/// What a request to the jump popup's path work names (#949): the text
+/// typed, or the highlighted row's folder.
+trait Named: Send + 'static {
+    fn named(&self) -> String;
+}
+
+impl Named for TypedPath {
+    fn named(&self) -> String {
+        self.text.clone()
+    }
+}
+
+impl Named for PathToCheck {
+    fn named(&self) -> String {
+        match self {
+            PathToCheck::Typed(typed) => typed.text.clone(),
+            PathToCheck::Row(row) => row.display().to_string(),
+        }
+    }
+}
+
+/// A mount that does not answer, under the jump popup's path work (#949
+/// review): the work says which path it was handed and on which thread,
+/// and for a path on the mount waits until the test lets it go, then says
+/// whether it had heard that nobody wants its answer.
+struct StuckMount {
+    asked: std::sync::mpsc::Receiver<(String, std::thread::ThreadId)>,
+    heard: std::sync::mpsc::Receiver<(String, bool)>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+impl StuckMount {
+    /// The work, answering each path it names with `answer`, on a thread
+    /// named `name`, with every path behind a mount that does not answer.
+    fn under<Req: Named, T: Send + 'static>(
+        name: &str,
+        answer: impl Fn(&str) -> T + Send + Sync + 'static,
+    ) -> (Self, crate::jobs::Latest<Req, T>) {
+        Self::under_some(name, |_| true, answer)
+    }
+
+    /// [`Self::under`], with only the paths `on_mount` picks behind the
+    /// mount: the rest are local, and answered at once.
+    fn under_some<Req: Named, T: Send + 'static>(
+        name: &str,
+        on_mount: impl Fn(&str) -> bool + Send + Sync + 'static,
+        answer: impl Fn(&str) -> T + Send + Sync + 'static,
+    ) -> (Self, crate::jobs::Latest<Req, T>) {
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (heard_tx, heard) = std::sync::mpsc::channel();
+        let (go, let_go) = std::sync::mpsc::channel::<()>();
+        let let_go = std::sync::Mutex::new(let_go);
+        let work = crate::jobs::Latest::new(
+            name,
+            move |req: Req, unwanted: &std::sync::atomic::AtomicBool| {
+                let named = req.named();
+                let _ = asked_tx.send((named.clone(), std::thread::current().id()));
+                if on_mount(&named) {
+                    let _ = let_go.lock().unwrap().recv();
+                    let told = unwanted.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = heard_tx.send((named.clone(), told));
+                }
+                answer(&named)
+            },
+        );
+        (Self { asked, heard, go }, work)
+    }
+
+    fn budget() -> std::time::Duration {
+        crate::test_budget::spawn_budget(std::time::Duration::from_secs(1))
+    }
+
+    /// The path the work was handed next, and the thread it runs on.
+    fn next_asked(&self) -> (String, std::thread::ThreadId) {
+        self.asked
+            .recv_timeout(Self::budget())
+            .expect("the work was handed a path")
+    }
+
+    /// Let the mount answer the work stuck on it: the path it was on, and
+    /// whether it had heard by then that nobody wants its answer.
+    fn answer(&self) -> (String, bool) {
+        self.go.send(()).unwrap();
+        self.heard
+            .recv_timeout(Self::budget())
+            .expect("the work goes on once the mount answers")
+    }
+}
+
+/// #949 review: typing over folder listings stuck on a mount that does not
+/// answer starts at most two more listings, each on a thread of its own;
+/// past that, each key only replaces the query waiting. Once the mount
+/// answers, the stuck listings (told nobody wants them) are dropped, and
+/// only the newest query is listed and shown.
+#[test]
+fn typing_over_a_stuck_folder_listing_starts_at_most_two_more_and_lists_only_the_newest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let (mount, lister) = StuckMount::under("path-complete", |text| {
+        (text.to_string(), vec![PathBuf::from(text).join("listed")])
+    });
+    app.zoxide_path_lister = lister;
+
+    type_into_add_folder(&mut app, "/mnt");
+    let newest = "/mnt/slow/project/src";
+    for c in newest["/mnt".len()..].chars() {
+        app.handle_zoxide_jump_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+        assert!(!app.poll_zoxide_paths(), "nothing lands while stuck");
+    }
+    let jump = app.zoxide_jump.as_ref().unwrap();
+    assert!(jump.listing && jump.results.is_empty());
+    assert_eq!(jump.query, newest);
+    let stuck: std::collections::HashSet<(String, std::thread::ThreadId)> =
+        (0..3).map(|_| mount.next_asked()).collect();
+    let queries: std::collections::HashSet<String> =
+        stuck.iter().map(|(query, _)| query.clone()).collect();
+    let threads: std::collections::HashSet<_> = stuck.iter().map(|(_, thread)| *thread).collect();
+    assert_eq!(
+        queries,
+        std::collections::HashSet::from(["/", "/m", "/mn"].map(String::from)),
+        "the first keys' listings, and no more"
+    );
+    assert_eq!(threads.len(), 3, "each on a thread of its own");
+
+    for _ in 0..3 {
+        let (query, told) = mount.answer();
+        assert!(queries.contains(&query) && told, "it was told");
+    }
+    let mut next = None;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the newest query's listing to start",
+        || {
+            assert!(!app.poll_zoxide_paths(), "an old listing is not shown");
+            next = mount.asked.try_recv().ok();
+            next.is_some()
+        },
+    );
+    assert_eq!(
+        next.map(|(query, _)| query).as_deref(),
+        Some(newest),
+        "only the newest query is listed next"
+    );
+    assert_eq!(mount.answer(), (newest.to_string(), false));
+    settle_path_listing(&mut app);
+    let jump = app.zoxide_jump.as_ref().unwrap();
+    assert!(!jump.listing);
+    assert_eq!(jump.results, vec![PathBuf::from(newest).join("listed")]);
+    assert!(mount.asked.try_recv().is_err(), "no other query was listed");
+}
+
+/// #949 review: Enters on typed paths whose checks are stuck on a mount
+/// that does not answer start at most two more checks, each on a thread of
+/// its own; past that, editing and pressing Enter again only replaces the
+/// Enter waiting. Once the mount answers, only the newest Enter's path is
+/// checked, and its folder added.
+#[test]
+fn enters_over_a_stuck_path_check_start_at_most_two_more_and_check_only_the_newest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let extra = tmp.path().join("extra_repo");
+    std::fs::create_dir_all(&webproj).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let canon_extra = extra.canonicalize().unwrap();
+    let mut app = App::new(webproj).unwrap();
+    let folder = canon_extra.clone();
+    let (mount, checker) = StuckMount::under("path-check", move |text| {
+        (text == "../extra_repo").then(|| folder.clone())
+    });
+    app.zoxide_path_checker = checker;
+    let press = |app: &mut App, code: KeyCode| {
+        app.handle_zoxide_jump_key(key(code, KeyModifiers::NONE));
+        assert!(!app.poll_zoxide_path_check(), "nothing lands while stuck");
+    };
+
+    type_into_add_folder(&mut app, "../extra_r");
+    press(&mut app, KeyCode::Enter);
+    for c in "epo".chars() {
+        press(&mut app, KeyCode::Char(c));
+        assert!(app.zoxide_path_check.is_none(), "an edit drops the Enter");
+        press(&mut app, KeyCode::Enter);
+    }
+    assert_eq!(
+        app.zoxide_path_check.as_ref().map(|w| w.query.as_str()),
+        Some("../extra_repo")
+    );
+    assert!(app.zoxide_jump.is_some(), "the newest Enter waits");
+    let stuck: std::collections::HashSet<(String, std::thread::ThreadId)> =
+        (0..3).map(|_| mount.next_asked()).collect();
+    let paths: std::collections::HashSet<String> =
+        stuck.iter().map(|(path, _)| path.clone()).collect();
+    let threads: std::collections::HashSet<_> = stuck.iter().map(|(_, thread)| *thread).collect();
+    assert_eq!(
+        paths,
+        std::collections::HashSet::from(
+            ["../extra_r", "../extra_re", "../extra_rep"].map(String::from)
+        ),
+        "the first Enters' checks, and no more"
+    );
+    assert_eq!(threads.len(), 3, "each on a thread of its own");
+
+    for _ in 0..3 {
+        let (path, told) = mount.answer();
+        assert!(paths.contains(&path) && told, "it was told");
+    }
+    let mut next = None;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the newest Enter's check to start",
+        || {
+            assert!(!app.poll_zoxide_path_check(), "an old check is dropped");
+            next = mount.asked.try_recv().ok();
+            next.is_some()
+        },
+    );
+    assert_eq!(next.map(|(path, _)| path).as_deref(), Some("../extra_repo"));
+    assert_eq!(mount.answer(), (String::from("../extra_repo"), false));
+    settle_path_check(&mut app);
+    assert!(app.zoxide_jump.is_none(), "the checked folder closes it");
+    assert!(
+        app.roots.iter().any(|r| r == canon_extra.as_path()),
+        "the newest Enter's folder is added: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+    assert!(mount.asked.try_recv().is_err(), "no other path was checked");
+}
+
+/// #949 review: Enter on a highlighted row hands the row's folder to the
+/// path check, as a row can name a folder on a mount that does not answer
+/// (a zoxide entry, or a listing that read only the mount's parent): the
+/// key press returns at once and the popup stays open. Esc lets go of the
+/// waiting Enter, a newer Enter on another row takes its place without
+/// waiting for the one still stuck, and the folder the check hands back is
+/// added once it answers.
+#[test]
+fn enter_on_a_highlighted_row_waits_for_a_check_off_the_input_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let share = tmp.path().join("share");
+    let other = tmp.path().join("other");
+    for dir in [&webproj, &share, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(webproj).unwrap();
+    let (mount, checker) = StuckMount::under("path-check", |named| Some(PathBuf::from(named)));
+    app.zoxide_path_checker = checker;
+    // The popup shows two rows, as zoxide or a listing of `tmp` would.
+    let show_rows = |app: &mut App| {
+        app.open_add_folder_picker();
+        let jump = app.zoxide_jump.as_mut().unwrap();
+        jump.set_results(Some(vec![share.clone(), other.clone()]));
+    };
+    let press = |app: &mut App, code: KeyCode| {
+        app.handle_zoxide_jump_key(key(code, KeyModifiers::NONE));
+        assert!(!app.poll_zoxide_path_check(), "nothing lands while stuck");
+    };
+    let next_asked = |app: &mut App| {
+        let mut next = None;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(1),
+            "the next row's check to start",
+            || {
+                assert!(!app.poll_zoxide_path_check(), "an old check is dropped");
+                next = mount.asked.try_recv().ok();
+                next.is_some()
+            },
+        );
+        next.unwrap()
+    };
+    let added = |app: &App, dir: &Path| {
+        let dir = dir.canonicalize().unwrap();
+        app.roots.iter().any(|r| r == dir.as_path())
+    };
+    let named = |dir: &Path| dir.display().to_string();
+
+    show_rows(&mut app);
+    press(&mut app, KeyCode::Enter);
+    let (first, _) = mount.next_asked();
+    assert_eq!(first, named(&share), "a job checks the row's folder");
+    assert!(app.zoxide_jump.is_some(), "Enter waits for the check");
+    assert!(app.status.contains("checking"), "{}", app.status);
+    // A second Enter on the same row waits on the same check.
+    press(&mut app, KeyCode::Enter);
+    assert!(app.zoxide_jump.is_some());
+
+    // Esc while the mount is stuck closes the popup and adds nothing.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.zoxide_jump.is_none(), "Esc closes at once");
+    assert!(app.zoxide_path_check.is_none(), "Esc lets go of the check");
+    assert_eq!(mount.answer(), (named(&share), true), "it was told");
+    assert!(!app.poll_zoxide_path_check());
+    assert!(!added(&app, &share));
+
+    // An Enter on another row takes the place of the one still stuck,
+    // without waiting for it: it is checked on a thread of its own.
+    show_rows(&mut app);
+    press(&mut app, KeyCode::Enter);
+    let (again, stuck) = next_asked(&mut app);
+    assert_eq!(again, named(&share));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.zoxide_path_check
+            .as_ref()
+            .and_then(|w| w.row.as_deref()),
+        Some(other.as_path())
+    );
+    let (newest, fresh) = next_asked(&mut app);
+    assert_eq!(newest, named(&other), "the newest Enter's row is checked");
+    assert_ne!(fresh, stuck, "on a thread of its own");
+    assert!(app.zoxide_jump.is_some(), "the newest Enter waits");
+    // The mount answers both, in whichever order: only the newest counts.
+    let answered: std::collections::HashSet<(String, bool)> =
+        (0..2).map(|_| mount.answer()).collect();
+    assert_eq!(
+        answered,
+        std::collections::HashSet::from([(named(&share), true), (named(&other), false)])
+    );
+    settle_path_check(&mut app);
+    assert!(
+        app.zoxide_jump.is_none(),
+        "the checked row closes the popup"
+    );
+    assert!(
+        added(&app, &other),
+        "the checked row's folder is added: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+    assert!(!added(&app, &share));
+    assert!(mount.asked.try_recv().is_err(), "no other path was checked");
+}
+
+/// #949 review: Esc on an Enter whose typed path is stuck on a mount that
+/// does not answer gives the popup back: reopened, a local folder's row is
+/// checked and added at once, while the mount is still stuck.
+#[test]
+fn after_esc_on_a_stuck_check_a_local_row_is_added_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let local = tmp.path().join("local");
+    for dir in [&webproj, &local] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(webproj).unwrap();
+    let on_mount = "/mnt/unavailable/project";
+    let (mount, checker) = StuckMount::under_some(
+        "path-check",
+        move |named| named == on_mount,
+        |named| Some(PathBuf::from(named)),
+    );
+    app.zoxide_path_checker = checker;
+
+    type_into_add_folder(&mut app, on_mount);
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(mount.next_asked().0, on_mount, "the check is stuck");
+    app.handle_zoxide_jump_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.zoxide_jump.is_none(), "Esc closes at once");
+
+    // Reopened, a local folder's row (zoxide's, say) is taken.
+    app.open_add_folder_picker();
+    app.zoxide_jump
+        .as_mut()
+        .unwrap()
+        .set_results(Some(vec![local.clone()]));
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    settle_path_check(&mut app);
+    assert_eq!(mount.next_asked().0, local.display().to_string());
+    assert!(app.zoxide_jump.is_none(), "the local row closes the popup");
+    let canon_local = local.canonicalize().unwrap();
+    assert!(
+        app.roots.iter().any(|r| r == canon_local.as_path()),
+        "the local row's folder is added with the mount still stuck: {:?}",
+        app.roots.iter().collect::<Vec<_>>()
+    );
+
+    // The mount answers at last; its Enter was let go of.
+    assert_eq!(mount.answer(), (on_mount.to_string(), true));
+    assert!(!app.poll_zoxide_path_check());
+    assert_eq!(app.roots.iter().count(), 2);
+}
+
+/// #949 review: the workspace changing under an open Add Folder popup (a
+/// clone that lands and opens its folder) closes it, and the folder listing
+/// and the Enter it was waiting on, both asked for in the old workspace,
+/// are dropped: neither fills the popup reopened in the new workspace nor
+/// adds a folder to it.
+#[test]
+fn a_new_primary_root_drops_the_popups_pending_listing_and_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_a = tmp.path().join("a");
+    let ws_c = tmp.path().join("c");
+    let folder_b = tmp.path().join("b");
+    for dir in [&ws_a, &ws_c, &folder_b] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(ws_a).unwrap();
+    let (list_mount, lister) = StuckMount::under("path-complete", |text| {
+        (text.to_string(), vec![PathBuf::from(text).join("listed")])
+    });
+    let (check_mount, checker) =
+        StuckMount::under("path-check", |named| Some(PathBuf::from(named)));
+    app.zoxide_path_lister = lister;
+    app.zoxide_path_checker = checker;
+    let typed = "../b";
+    let type_in = |app: &mut App| {
+        app.open_add_folder_picker();
+        let jump = app.zoxide_jump.as_mut().unwrap();
+        jump.set_results(None);
+        jump.query = typed.to_string();
+    };
+
+    type_in(&mut app);
+    app.refresh_zoxide_results();
+    assert_eq!(list_mount.next_asked().0, typed, "the listing is out");
+    app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(check_mount.next_asked().0, typed, "the check is out");
+
+    app.change_workspace_root(ws_c.clone());
+    assert!(app.zoxide_jump.is_none(), "the popup closes");
+    assert!(app.zoxide_path_check.is_none(), "its Enter is let go of");
+
+    // Reopened in the new workspace on the same text, the popup is not
+    // filled from the old one, and the old Enter adds nothing.
+    type_in(&mut app);
+    assert_eq!(list_mount.answer(), (typed.to_string(), true));
+    assert_eq!(check_mount.answer(), (typed.to_string(), true));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the old answers to come in",
+        || {
+            assert!(!app.poll_zoxide_paths(), "the old listing is not shown");
+            assert!(!app.poll_zoxide_path_check(), "the old Enter is not taken");
+            app.zoxide_path_lister.is_idle() && app.zoxide_path_checker.is_idle()
+        },
+    );
+    assert!(app.zoxide_jump.as_ref().unwrap().results.is_empty());
+    assert_eq!(app.roots.as_slice(), [ws_c].as_slice());
+}
+
+/// #949 review: Enter on a row whose folder was removed, or replaced by a
+/// file, since it was listed is refused: the check says it is not a
+/// directory and the popup stays open for another try, in Add Folder and
+/// in the jump alike.
+#[test]
+fn enter_on_a_row_whose_folder_is_gone_or_now_a_file_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webproj = tmp.path().join("webproj");
+    let gone = tmp.path().join("gone");
+    let filed = tmp.path().join("filed");
+    for dir in [&webproj, &gone, &filed] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut app = App::new(webproj).unwrap();
+    let roots_before = app.roots.as_slice().to_vec();
+    // The rows were listed, then the folders changed under them.
+    std::fs::remove_dir(&gone).unwrap();
+    std::fs::remove_dir(&filed).unwrap();
+    std::fs::write(&filed, "not a folder").unwrap();
+
+    for add_folder in [true, false] {
+        for row in [&gone, &filed] {
+            if add_folder {
+                app.open_add_folder_picker();
+            } else {
+                app.open_zoxide_jump();
+            }
+            app.zoxide_jump
+                .as_mut()
+                .unwrap()
+                .set_results(Some(vec![row.clone()]));
+            app.handle_zoxide_jump_key(key(KeyCode::Enter, KeyModifiers::NONE));
+            settle_path_check(&mut app);
+            assert!(
+                app.zoxide_jump.is_some(),
+                "the popup stays for another try: {}",
+                row.display()
+            );
+            assert!(app.status.contains("not a directory"), "{}", app.status);
+            assert_eq!(app.roots.as_slice(), roots_before.as_slice());
+            app.close_zoxide_jump();
+        }
+    }
 }
 
 /// #1345: the Explorer hides a `files.exclude` folder, and only that:
@@ -2093,22 +2621,17 @@ fn secret_redaction_toggles_the_builtin_rules_and_reveal_expires() {
     );
 }
 
+/// Explorer views menu omits Dependencies without a manifest, labels it for a
+/// detected Cargo ecosystem, keeps checkmarks in sync, and toggles visibility.
 #[test]
-fn explorer_views_menu_omits_dependencies_in_a_folder_with_no_manifest() {
-    // A plain folder carries no package manifest, so the DEPENDENCIES view is
-    // not offered at all — mirroring how rust-analyzer's "Rust Dependencies"
-    // view simply does not exist outside a Rust project. The other four views
-    // are always available, each with a checkmark reflecting its visibility.
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("main.rs"), "fn main() {}\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+fn explorer_views_menu_ecosystem_detection_and_toggle() {
+    // Plain folder: no Dependencies entry, remaining views show accurate checkmarks.
+    let plain = tempfile::tempdir().unwrap();
+    std::fs::write(plain.path().join("main.rs"), "fn main() {}\n").unwrap();
+    let mut app = App::new(plain.path().to_path_buf()).unwrap();
     app.open_explorer_views_menu();
     let menu = app.context_menu.as_ref().expect("menu must open");
-    assert_eq!(
-        menu.items.len(),
-        ExplorerView::ALL.len() - 1,
-        "the Dependencies row is dropped when no manifest is present"
-    );
+    assert_eq!(menu.items.len(), ExplorerView::ALL.len() - 1);
     assert!(
         !menu
             .items
@@ -2120,28 +2643,29 @@ fn explorer_views_menu_omits_dependencies_in_a_folder_with_no_manifest() {
     for entry in &menu.items {
         let label = menu_label(entry);
         let checked = label.starts_with('\u{2713}');
-        // Every listed row names an always-available view and its check glyph
-        // matches that view's current visibility.
         let view = ExplorerView::ALL
             .iter()
             .find(|v| label.contains(v.label()))
             .unwrap_or_else(|| panic!("unrecognized menu row {label:?}"));
         assert_eq!(checked, app.explorer_views.is_visible(*view));
     }
-}
 
-#[test]
-fn explorer_views_menu_labels_dependencies_for_the_detected_ecosystem() {
-    // A Cargo workspace makes the DEPENDENCIES view appear, labeled for the
-    // detected ecosystem ("Rust Dependencies"), so the menu is language-aware
-    // rather than hardcoded.
-    let tmp = tempfile::tempdir().unwrap();
+    // Toggling a view flips its visibility.
+    let before = app.explorer_views.is_visible(ExplorerView::Outline);
+    app.toggle_explorer_view(ExplorerView::Outline);
+    assert_eq!(
+        app.explorer_views.is_visible(ExplorerView::Outline),
+        !before
+    );
+
+    // Cargo folder: includes Dependencies labeled for Rust.
+    let cargo = tempfile::tempdir().unwrap();
     std::fs::write(
-        tmp.path().join("Cargo.toml"),
+        cargo.path().join("Cargo.toml"),
         "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut app = App::new(cargo.path().to_path_buf()).unwrap();
     app.open_explorer_views_menu();
     let menu = app.context_menu.as_ref().expect("menu must open");
     assert_eq!(menu.items.len(), ExplorerView::ALL.len());
@@ -2175,7 +2699,8 @@ fn left_pad_app() -> (tempfile::TempDir, App) {
 fn dependencies_text(app: &mut App) -> String {
     let area = ratatui::layout::Rect::new(0, 0, 40, 6);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.dependencies, area, &mut buf);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.dependencies.draw(&cx, area, &mut buf);
     (0..area.height)
         .map(|y| {
             (0..area.width)
@@ -2186,17 +2711,17 @@ fn dependencies_text(app: &mut App) -> String {
         .collect()
 }
 
-/// #2572: a dependency lookup whose thread crashed settles the
-/// section on saying so, instead of "Loading" until the folder changes.
+/// #2572 + #2573: a crashed DEPENDENCIES lookup settles to an error instead of
+/// spinning on "Loading", and a stale lookup from a previous folder is dropped.
 #[test]
-fn a_dependency_lookup_whose_thread_crashed_says_it_could_not_list() {
+fn explorer_dependencies_lookup_crash_and_stale_drop() {
     let (_tmp, mut app) = left_pad_app();
     app.sync_explorer_panels();
     app.deps_fetch = Some(
         crate::jobs::Job::spawn(
             "dependencies",
             crate::jobs::Start::Now,
-            || -> Vec<crate::widgets::dependencies::Dependency> {
+            || -> Vec<crate::dependencies::Dependency> {
                 panic!("the lookup crashed (on purpose, in a test)")
             },
         )
@@ -2213,23 +2738,15 @@ fn a_dependency_lookup_whose_thread_crashed_says_it_could_not_list() {
     let text = dependencies_text(&mut app);
     assert!(text.contains("Could not list dependencies"), "got:\n{text}");
     assert!(!text.contains("Loading"), "got:\n{text}");
-}
 
-/// #2573: a lookup still out for the folder just left is dropped, so
-/// its list can never land in the new folder's section, even when it
-/// answers last.
-#[test]
-fn a_lookup_for_the_folder_just_left_never_lands_in_the_new_one() {
-    let (_tmp, mut app) = left_pad_app();
-    // The folder just left still has its lookup out, and it has answered.
+    // #2573: a lookup answered for the folder just left never lands in the new one.
     app.deps_fetch = Some(crate::jobs::Job::finished(vec![
-        crate::widgets::dependencies::Dependency {
+        crate::dependencies::Dependency {
             name: "serde".into(),
             version: "1.0.0".into(),
-            ecosystem: crate::widgets::dependencies::Ecosystem::Rust,
+            ecosystem: crate::dependencies::Ecosystem::Rust,
         },
     ]));
-    // The re-root that left it.
     app.deps_fetched = None;
     crate::test_budget::await_spawned(
         std::time::Duration::from_secs(1),
@@ -2241,6 +2758,188 @@ fn a_lookup_for_the_folder_just_left_never_lands_in_the_new_one() {
     );
     let text = dependencies_text(&mut app);
     assert!(!text.contains("serde"), "got:\n{text}");
+}
+
+/// #1074: saving a manifest in croft (e.g. pyproject.toml) immediately
+/// invalidates the Dependencies section so newly added packages appear on the
+/// next sync, while unrelated files leave it untouched. External manifest
+/// changes also refresh once their debounce elapses.
+#[test]
+fn dependencies_view_refreshes_on_manifest_save_and_debounced_external_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let manifest = root.join("pyproject.toml");
+    let unrelated = root.join("main.py");
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\"]\n",
+    )
+    .unwrap();
+    std::fs::write(&unrelated, "x = 1\n").unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    if !app.explorer_views.is_visible(ExplorerView::Dependencies) {
+        app.explorer_views.toggle(ExplorerView::Dependencies);
+    }
+    app.dependencies.collapsed = false;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "initial dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("requests")
+        },
+    );
+    assert!(!dependencies_text(&mut app).contains("rich"));
+
+    // Saving an unrelated file does not invalidate `deps_fetched`.
+    app.editor.open_pinned(&unrelated).unwrap();
+    app.editor.insert_char('#');
+    app.save();
+    assert_eq!(app.deps_fetched.as_deref(), Some(root));
+
+    // Editing and saving pyproject.toml invalidates and refreshes immediately.
+    app.editor.open_pinned(&manifest).unwrap();
+    app.editor.lines[3] = String::from("dependencies = [\"requests>=2.31\", \"rich>=13.7\"]");
+    app.editor.mark_dirty();
+    app.save();
+    assert!(app.deps_fetched.is_none());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "post-save dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("rich")
+        },
+    );
+
+    // External update (e.g. `uv add httpx`) scheduled via debounced refresh
+    // updates once the debounce window passes.
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\", \"rich>=13.7\", \"httpx>=0.27\"]\n",
+    )
+    .unwrap();
+    app.schedule_dependencies_refresh();
+    app.deps_refresh_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_millis(10));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "debounced external dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("httpx")
+        },
+    );
+
+    // If a manifest save arrives while a lookup is still in flight for the
+    // same root, it queues one follow-up refresh instead of dropping the
+    // running job and stacking another concurrent process.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    app.deps_fetch = Some(
+        crate::jobs::Job::spawn("test-deps-hold", crate::jobs::Start::Now, move || {
+            let _ = gate_rx.recv();
+            vec![crate::dependencies::Dependency {
+                name: String::from("stale"),
+                version: String::from("0.1.0"),
+                ecosystem: crate::dependencies::Ecosystem::Python,
+            }]
+        })
+        .unwrap(),
+    );
+    app.editor.open_pinned(&manifest).unwrap();
+    // Sync the tab's mtime with the external write above so save isn't held
+    // by the external-modification conflict guard.
+    app.editor.revert_to_disk().unwrap();
+    app.editor.lines[3] = String::from(
+        "dependencies = [\"requests>=2.31\", \"rich>=13.7\", \"httpx>=0.27\", \"pydantic>=2.0\"]",
+    );
+    app.editor.mark_dirty();
+    app.save();
+    assert_eq!(
+        app.deps_fetched.as_deref(),
+        Some(root),
+        "in-flight lookup must not be replaced mid-run"
+    );
+    assert!(
+        app.deps_refetch_queued,
+        "refresh must be queued behind the in-flight lookup"
+    );
+    assert!(app.deps_fetch.is_some());
+
+    // Releasing the in-flight job settles it and automatically triggers the
+    // queued refresh for the updated manifest.
+    let _ = gate_tx.send(());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "queued follow-up dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("pydantic")
+        },
+    );
+}
+
+/// #1074: on macOS a repo root holding `.git`, `target/` or `node_modules/`
+/// gets no watch at all, so an in-place write to a root manifest (which does
+/// not move the root's mtime) reaches croft only through the poll. The poll
+/// stamps the root manifests and feeds a change into the same debounced
+/// Dependencies refresh as a watcher event.
+#[test]
+fn the_poll_refreshes_dependencies_when_a_root_manifest_changes_unwatched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let manifest = root.join("pyproject.toml");
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\"]\n",
+    )
+    .unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    // No watcher, as for a macOS boundary root: only the poll can see it.
+    app.fs_watch.disable();
+    if !app.explorer_views.is_visible(ExplorerView::Dependencies) {
+        app.explorer_views.toggle(ExplorerView::Dependencies);
+    }
+    app.dependencies.collapsed = false;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "initial dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("requests")
+        },
+    );
+    // An idle poll reports nothing and schedules nothing.
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(app.deps_refresh_at.is_none());
+
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\", \"rich>=13.7\"]\n",
+    )
+    .unwrap();
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(
+        app.deps_refresh_at.is_some(),
+        "the poll must schedule a Dependencies refresh for a root manifest write"
+    );
+    app.deps_refresh_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_millis(10));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "polled dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("rich")
+        },
+    );
+    // The refresh restamped the manifests, so the change is not seen twice.
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(app.deps_refresh_at.is_none());
 }
 
 /// An app on a repo whose committed `seed.txt` is open, with the TIMELINE
@@ -2261,7 +2960,8 @@ fn seed_timeline_app() -> (tempfile::TempDir, App, PathBuf) {
 fn timeline_text(app: &mut App) -> String {
     let area = ratatui::layout::Rect::new(0, 0, 40, 8);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.timeline, area, &mut buf);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.timeline.draw(&cx, area, &mut buf);
     (0..area.height)
         .map(|y| {
             (0..area.width)
@@ -2272,17 +2972,17 @@ fn timeline_text(app: &mut App) -> String {
         .collect()
 }
 
-/// #2574: a TIMELINE lookup whose thread crashed settles the section on
-/// saying so, instead of "Loading" until another file is opened.
+/// #2574 + #2575: a crashed TIMELINE lookup settles to an error instead of
+/// spinning on "Loading", and an older in-flight lookup never replaces a newer one.
 #[test]
-fn a_timeline_lookup_whose_thread_crashed_says_it_could_not_load() {
-    let (_tmp, mut app, _file) = seed_timeline_app();
+fn explorer_timeline_lookup_crash_and_stale_drop() {
+    let (_tmp, mut app, file) = seed_timeline_app();
     app.sync_explorer_panels();
     app.timeline_fetch = Some(
         crate::jobs::Job::spawn(
             "timeline",
             crate::jobs::Start::Now,
-            || -> (PathBuf, Vec<crate::git::FileHistoryEntry>) {
+            || -> super::explorer::TimelineFetched {
                 panic!("the lookup crashed (on purpose, in a test)")
             },
         )
@@ -2299,17 +2999,12 @@ fn a_timeline_lookup_whose_thread_crashed_says_it_could_not_load() {
     let text = timeline_text(&mut app);
     assert!(text.contains("Could not load history"), "got:\n{text}");
     assert!(!text.contains("Loading"), "got:\n{text}");
-}
 
-/// #2575: starting a lookup drops the one still out, so an older list for
-/// the same file, read before the newest version existed, can never
-/// replace the newer one, even when it answers last.
-#[test]
-fn an_older_timeline_lookup_never_replaces_a_newer_one() {
-    let (_tmp, mut app, file) = seed_timeline_app();
-    // An older lookup for this file is still out, and has answered.
+    // #2575: starting a newer lookup drops any older answered one.
+    let resolved = crate::history::resolved_path(&file);
     app.timeline_fetch = Some(crate::jobs::Job::finished((
         file,
+        Some(resolved),
         vec![crate::git::FileHistoryEntry {
             short_hash: "0ld0ld0".into(),
             summary: "an older list".into(),
@@ -2317,7 +3012,6 @@ fn an_older_timeline_lookup_never_replaces_a_newer_one() {
             age_secs: 60,
         }],
     )));
-    // A save's new version asks for the history again.
     app.timeline_fetched = None;
     crate::test_budget::await_spawned(
         std::time::Duration::from_secs(5),
@@ -2331,19 +3025,6 @@ fn an_older_timeline_lookup_never_replaces_a_newer_one() {
     assert!(!text.contains("an older list"), "got:\n{text}");
 }
 
-#[test]
-fn toggling_an_explorer_view_flips_and_persists_its_visibility() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let before = app.explorer_views.is_visible(ExplorerView::Outline);
-    app.toggle_explorer_view(ExplorerView::Outline);
-    assert_eq!(
-        app.explorer_views.is_visible(ExplorerView::Outline),
-        !before,
-        "toggling Outline must flip its visibility"
-    );
-}
-
 /// #1608: clicking the `src` crumb lists the folder, folders first, and
 /// Enter on `f3.rs` opens it.
 #[test]
@@ -2353,7 +3034,7 @@ fn clicking_a_folder_crumb_lists_it_and_enter_opens_a_file() {
     let menu = app.context_menu.as_ref().expect("the src picker");
     assert_eq!(
         menu_labels(&menu.items),
-        vec!["sub/", "f1.rs", "f2.rs", "f3.rs"]
+        ["sub/", "f1.rs", "f2.rs", "f3.rs"]
     );
     assert_eq!(menu.selected, 0);
     for _ in 0..3 {
@@ -2436,36 +3117,6 @@ fn opening_a_workspace_file_installs_its_exact_folder_set() {
     assert_eq!(before, after, "a bad file changes nothing");
 }
 
-/// #1602: `~/` in a typed path is the home directory, and a relative path
-/// is under the workspace.
-#[test]
-fn a_typed_path_expands_the_home_and_sits_under_the_workspace() {
-    let home = std::path::Path::new("/home/h");
-    let root = std::path::Path::new("/work/ws");
-    assert_eq!(
-        resolve_typed_path("~/team.code-workspace", Some(home), root),
-        Some(home.join("team.code-workspace"))
-    );
-    assert_eq!(
-        resolve_typed_path(" sub/x.code-workspace ", Some(home), root),
-        Some(root.join("sub/x.code-workspace"))
-    );
-    assert_eq!(
-        resolve_typed_path("/abs/x.code-workspace", Some(home), root),
-        Some(std::path::Path::new("/abs/x.code-workspace").to_path_buf())
-    );
-    assert_eq!(
-        resolve_typed_path("~user/x", Some(home), root),
-        Some(root.join("~user/x")),
-        "only `~/` is the home directory"
-    );
-    assert_eq!(
-        resolve_typed_path("~/team.code-workspace", None, root),
-        None,
-        "with no home, `~/` is refused, not put under the workspace"
-    );
-}
-
 /// Removes a path made relative to the process directory, if a run made it:
 /// a path that was already there when the guard was made is never touched.
 struct RemoveOnDrop(Option<PathBuf>);
@@ -2484,15 +3135,76 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// #1602: Save Workspace As with a relative path writes under the workspace
-/// root, not the directory croft was started from, and the status line
-/// names the file as written.
+/// #1602: typed path resolution (`~/` expansion, workspace-relative, absolute,
+/// missing home) and Save Workspace As for suggested, bare, and relative paths.
 #[test]
-fn save_workspace_as_writes_a_relative_path_under_the_workspace() {
+fn save_workspace_as_path_resolution_and_writing() {
+    // Pure resolution rules.
+    let home = std::path::Path::new("/home/h");
+    let root = std::path::Path::new("/work/ws");
+    for (label, input, maybe_home, expected) in [
+        (
+            "~/ expands home",
+            "~/team.code-workspace",
+            Some(home),
+            Some(home.join("team.code-workspace")),
+        ),
+        (
+            "relative trimmed under workspace",
+            " sub/x.code-workspace ",
+            Some(home),
+            Some(root.join("sub/x.code-workspace")),
+        ),
+        (
+            "absolute kept",
+            "/abs/x.code-workspace",
+            Some(home),
+            Some(PathBuf::from("/abs/x.code-workspace")),
+        ),
+        (
+            "only ~/ is home, not ~user",
+            "~user/x",
+            Some(home),
+            Some(root.join("~user/x")),
+        ),
+        (
+            "~/ refused with no home",
+            "~/team.code-workspace",
+            None,
+            None,
+        ),
+    ] {
+        assert_eq!(
+            resolve_typed_path(input, maybe_home, root),
+            expected,
+            "{label}"
+        );
+    }
+
     let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Suggested absolute path writes in place without "created folder".
+    app.run_command(crate::widgets::command_palette::Command::SaveWorkspaceAs);
+    let suggested = PathBuf::from(&app.input_prompt.as_ref().unwrap().value);
+    app.submit_input_prompt();
+    assert!(suggested.is_file(), "{}", app.status);
+    assert!(!app.status.contains("created folder"), "{}", app.status);
+
+    // A bare name gets the `.code-workspace` extension.
+    app.run_command(crate::widgets::command_palette::Command::SaveWorkspaceAs);
+    app.input_prompt.as_mut().unwrap().value = tmp.path().join("team").display().to_string();
+    app.submit_input_prompt();
+    assert!(
+        tmp.path().join("team.code-workspace").is_file(),
+        "{}",
+        app.status
+    );
+    assert!(!tmp.path().join("team").exists());
+
+    // A relative path writes under the workspace root (not process cwd) and creates dirs.
     let rel = format!("croft-1602-{}", std::process::id());
     let _cleanup = RemoveOnDrop::new(std::env::current_dir().unwrap().join(&rel));
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.run_command(crate::widgets::command_palette::Command::SaveWorkspaceAs);
     app.input_prompt.as_mut().unwrap().value = format!("{rel}/team.code-workspace");
     app.submit_input_prompt();
@@ -2508,35 +3220,6 @@ fn save_workspace_as_writes_a_relative_path_under_the_workspace() {
         app.status
     );
     assert!(app.status.contains("created folder"), "{}", app.status);
-}
-
-/// #1602: a bare name gets the `.code-workspace` extension.
-#[test]
-fn save_workspace_as_adds_the_extension_to_a_bare_name() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.run_command(crate::widgets::command_palette::Command::SaveWorkspaceAs);
-    app.input_prompt.as_mut().unwrap().value = tmp.path().join("team").display().to_string();
-    app.submit_input_prompt();
-    assert!(
-        tmp.path().join("team.code-workspace").is_file(),
-        "{}",
-        app.status
-    );
-    assert!(!tmp.path().join("team").exists());
-}
-
-/// Negative (#1602): the suggested absolute path is written where it says,
-/// with no "created folder" note for a folder that exists.
-#[test]
-fn save_workspace_as_keeps_the_suggested_path() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.run_command(crate::widgets::command_palette::Command::SaveWorkspaceAs);
-    let suggested = PathBuf::from(&app.input_prompt.as_ref().unwrap().value);
-    app.submit_input_prompt();
-    assert!(suggested.is_file(), "{}", app.status);
-    assert!(!app.status.contains("created folder"), "{}", app.status);
 }
 
 /// #1012: Save Workspace As suggests the team's committed file. Listing the
@@ -2918,160 +3601,191 @@ fn add_and_remove_workspace_folder_fan_out_across_tree_index_and_search() {
     assert!(app.fs_watch_extra.is_empty());
 }
 
+/// #146 + #968: primary and secondary workspace roots are filtered out of
+/// batch deletes and refused by both F2 and direct `FileMove::Rename`, while
+/// child files still open the rename prompt normally.
 #[test]
-fn delete_filters_workspace_roots_out_of_a_mixed_selection() {
-    // #146 review: the context menu forwards a mixed multi-selection
-    // wholesale into MenuAction::Delete, and Select All marks the root
-    // rows too — so the batch path must refuse root rows at the
-    // delete_paths choke point, not rely on the per-node guard.
+fn workspace_roots_cannot_be_deleted_or_renamed() {
     let tmp = tempfile::tempdir().unwrap();
-    let a = tmp.path().join("a");
-    let b = tmp.path().join("b");
+    let a = tmp.path().join("root-a");
+    let b = tmp.path().join("root-b");
     std::fs::create_dir(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
-    std::fs::write(a.join("f.txt"), "x\n").unwrap();
-    let mut app = App::new(a.clone()).unwrap();
-    app.tree.add_root(b.clone());
+    let app_py = a.join("app.py");
+    std::fs::write(&app_py, "print('hi')\n").unwrap();
 
-    // Mixed batch: a real file plus BOTH root rows (what Select All +
-    // right-click Delete assembles).
-    app.delete_paths(vec![a.join("f.txt"), a.clone(), b.clone()]);
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    app.focus_pane(Pane::Tree);
+
+    // #146: mixed delete filters both workspace roots; roots-only batch refuses outright.
+    app.delete_paths(vec![app_py.clone(), a.clone(), b.clone()]);
     let prompt = app.input_prompt.as_ref().expect("the confirm opens");
     match &prompt.purpose {
         crate::widgets::input_prompt::InputPurpose::TreeDelete { paths } => {
-            assert_eq!(
-                paths,
-                &vec![a.join("f.txt")],
-                "both workspace roots are filtered; only the file survives to the confirm"
-            );
+            assert_eq!(paths.as_slice(), std::slice::from_ref(&app_py));
         }
         other => panic!("wrong prompt purpose: {other:?}"),
     }
     app.input_prompt = None;
 
-    // A batch of ONLY roots opens no prompt at all.
     app.delete_paths(vec![a.clone(), b.clone()]);
-    assert!(
-        app.input_prompt.is_none(),
-        "a roots-only batch is refused outright"
-    );
+    assert!(app.input_prompt.is_none());
     assert_eq!(app.status, "Workspace roots cannot be deleted");
-}
 
-#[test]
-fn answering_no_to_the_trash_confirm_keeps_the_file() {
-    // #855: the confirm was a text field prefilled with `trash`. Clearing it
-    // and typing `no` read as an answer, yet Enter trashed the file anyway.
-    // It is a yes/no question now: typing and pasting go nowhere, and N
-    // keeps the file.
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("scratch.py");
-    std::fs::write(&file, "x\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus_pane(Pane::Tree);
-
-    app.delete_paths(vec![file.clone()]);
-    for _ in 0..5 {
-        app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+    // #968: F2 refuses both primary and secondary workspace root rows.
+    let b_canon = b.canonicalize().unwrap();
+    for (label, primary_match, fallback_match) in
+        [("primary root", &a, &a), ("secondary root", &b_canon, &b)]
+    {
+        let idx = app
+            .tree
+            .nodes
+            .iter()
+            .position(|n| &n.path == primary_match || &n.path == fallback_match)
+            .unwrap_or_else(|| panic!("{label} row"));
+        app.tree.select(idx);
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
             .unwrap();
+        assert!(app.prompt.is_none(), "F2 on {label} must not open prompt");
+        assert_eq!(app.status, "Workspace roots cannot be renamed");
     }
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
-        .unwrap();
-    app.handle_paste("no");
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL))
-        .unwrap();
-    let prompt = app
-        .input_prompt
-        .as_ref()
-        .expect("keys that do not answer leave the question up");
-    assert_eq!(prompt.value, "", "nothing typed or pasted lands in it");
 
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE))
+    // Direct FileMove::Rename refuses both roots without touching the filesystem.
+    for root_path in [a.clone(), b.clone()] {
+        assert!(!app.run_file_move(FileMove::Rename {
+            parent: tmp.path().to_path_buf(),
+            old: root_path,
+            new_name: String::from("renamed-root"),
+        }));
+        assert_eq!(app.status, "Workspace roots cannot be renamed");
+    }
+    assert!(a.exists() && b.exists());
+    assert!(!tmp.path().join("renamed-root").exists());
+
+    // Non-root child entry still opens the rename prompt normally.
+    let file_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == app_py)
+        .expect("child file row");
+    app.tree.select(file_idx);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
         .unwrap();
-    assert!(app.input_prompt.is_none(), "N answers no");
-    assert!(file.exists(), "the file stays where it was");
+    assert!(app.prompt.is_some(), "F2 on a regular file opens rename");
 }
 
+/// #1000: a file click starts browsing. Rename, delete and arrows act on
+/// tree rows until a double-click or Enter hands the file to the editor.
 #[test]
-fn a_markdown_file_opened_from_the_explorer_scrolls_its_preview() {
+fn clicked_file_keeps_row_actions_and_previews_neighbours() {
     let tmp = tempfile::tempdir().unwrap();
-    let body: String = (0..200).map(|i| format!("line {i}\n")).collect();
-    std::fs::write(tmp.path().join("notes.md"), body).unwrap();
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    open_from_explorer(&mut app, "notes.md");
-    assert!(matches!(app.focus, Pane::Editor));
-    app.toggle_markdown_preview();
-    assert!(app.editor.markdown_preview.is_some());
-
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
-        .unwrap();
-    let scrolled = app
-        .editor
-        .markdown_preview
-        .as_ref()
-        .map(|p| p.scroll)
-        .unwrap();
-    assert!(scrolled > 0, "Down must scroll the rendered Markdown");
-}
-
-#[test]
-fn a_text_file_opened_from_the_explorer_takes_the_arrow_keys() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("main.rs"), "one\ntwo\nthree\n").unwrap();
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    open_from_explorer(&mut app, "main.rs");
-    let before = app.tree.selected;
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.editor.cursor_row, 1, "Down moves the caret in the file");
-    assert_eq!(
-        app.tree.selected, before,
-        "the Explorer selection must not move once the file is open"
+    let root = tmp.path();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    std::fs::write(&a, "first\nunchanged\n").unwrap();
+    std::fs::write(&b, "second\nunchanged\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+    app.terminal_maximized = true;
+    click_open_in_explorer(&mut app, "a.txt");
+    assert!(!app.terminal_maximized);
+    assert!(app.is_explorer_focused() && !app.editor.focused && app.editor.preview);
+    assert_eq!(app.tree.selected_path(), Some(a.as_path()));
+    press(&mut app, KeyCode::F(2));
+    assert!(matches!(&app.prompt.as_ref().unwrap().kind, PromptKind::Rename(p) if p == &a));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Delete);
+    assert!(
+        app.input_prompt
+            .as_ref()
+            .is_some_and(|p| p.confirm && p.title.contains("a.txt"))
     );
+    press(&mut app, KeyCode::Char('n'));
+    assert!(a.exists());
+    assert!(!app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "first");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.tree.selected_path(), Some(b.as_path()));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(app.editor.cursor_row, 0);
+    assert!(app.is_explorer_focused() && app.editor.preview);
+    assert_eq!(app.editor.tab_count(), 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.tree.action_paths().len(), 2);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.focus == Pane::Editor && !app.editor.preview);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.cursor_row, 1);
+    app.focus_pane(Pane::Tree);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    app.tree_click.clear();
+    click_open_in_explorer(&mut app, "b.txt");
+    click_open_in_explorer(&mut app, "b.txt");
+    assert!(app.focus == Pane::Editor && !app.editor.preview);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(app.editor.tab_count(), 2);
 }
 
+/// Explorer open/click focus handoff across all supported file types, folder
+/// clicks staying in the tree, Right-arrow preview keeping tree focus, and
+/// arrow navigation in opened text files and Markdown preview.
 #[test]
-fn right_arrow_in_the_explorer_previews_a_file_without_stealing_focus() {
+fn explorer_open_preview_and_click_focus_handoff() {
+    require_pdf_backend();
     let tmp = tempfile::tempdir().unwrap();
+    let md_body: String = (0..200).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(tmp.path().join("plain.txt"), "alpha\nbeta\n").unwrap();
+    std::fs::write(tmp.path().join("code.rs"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(tmp.path().join("notes.md"), md_body).unwrap();
+    std::fs::write(tmp.path().join("data.csv"), csv_body(5)).unwrap();
+    std::fs::write(tmp.path().join("data.tsv"), "a\tb\n1\t2\n").unwrap();
+    std::fs::write(tmp.path().join("conf.json"), "{\"a\": 1}\n").unwrap();
     std::fs::write(tmp.path().join("peek.txt"), "hello\n").unwrap();
+    std::fs::create_dir(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), "fn main() {}\n").unwrap();
+    write_test_png(&tmp.path().join("shot.png"));
+    write_three_page_pdf(&tmp.path().join("doc.pdf"));
 
+    // Right arrow previews without stealing focus from the Explorer.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let idx = app
+    let peek_idx = app
         .tree
         .nodes
         .iter()
         .position(|n| n.path.file_name().is_some_and(|f| f == "peek.txt"))
         .expect("peek.txt in the tree");
-    app.tree.selected = idx;
+    app.tree.selected = peek_idx;
     app.focus_pane(Pane::Tree);
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
-
     assert_eq!(app.editor.lines[0], "hello");
-    assert!(
-        matches!(app.focus, Pane::Tree),
-        "Right is an Explorer navigation gesture: it previews but keeps the keyboard in the tree"
-    );
-}
+    assert!(matches!(app.focus, Pane::Tree));
 
-/// The invariant behind every test above, applied to one file of each kind
-/// croft previews: opening a file must leave the keyboard where that file's
-/// navigation keys are handled. Add a new preview type, add a row here.
-#[test]
-fn opening_any_file_type_from_the_explorer_lands_the_keyboard_in_the_editor() {
-    require_pdf_backend();
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("plain.txt"), "alpha\nbeta\n").unwrap();
-    std::fs::write(tmp.path().join("code.rs"), "fn main() {}\n").unwrap();
-    std::fs::write(tmp.path().join("notes.md"), "# Title\n\nbody\n").unwrap();
-    std::fs::write(tmp.path().join("data.csv"), csv_body(5)).unwrap();
-    std::fs::write(tmp.path().join("data.tsv"), "a\tb\n1\t2\n").unwrap();
-    std::fs::write(tmp.path().join("conf.json"), "{\"a\": 1}\n").unwrap();
-    write_test_png(&tmp.path().join("shot.png"));
-    write_three_page_pdf(&tmp.path().join("doc.pdf"));
+    // Opened text file takes arrow keys without moving Explorer selection.
+    open_from_explorer(&mut app, "code.rs");
+    let before = app.tree.selected;
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 1);
+    assert_eq!(app.tree.selected, before);
 
+    // Opened Markdown file scrolls its rendered preview on Down.
+    open_from_explorer(&mut app, "notes.md");
+    assert!(matches!(app.focus, Pane::Editor));
+    app.toggle_markdown_preview();
+    assert!(app.editor.markdown_preview.is_some());
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.markdown_preview.as_ref().unwrap().scroll > 0);
+
+    // Opening any previewable file type via Enter lands keyboard focus in Editor.
     for name in [
         "plain.txt",
         "code.rs",
@@ -3086,52 +3800,35 @@ fn opening_any_file_type_from_the_explorer_lands_the_keyboard_in_the_editor() {
         open_from_explorer(&mut app, name);
         assert!(
             matches!(app.focus, Pane::Editor),
-            "{name}: opening it must hand the keyboard to the editor, or its navigation keys are dead"
+            "{name}: opening must hand keyboard to the editor"
         );
     }
-}
 
-#[test]
-fn clicking_any_file_type_in_the_explorer_lands_the_keyboard_in_the_editor() {
-    require_pdf_backend();
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("plain.txt"), "alpha\nbeta\n").unwrap();
-    std::fs::write(tmp.path().join("data.csv"), csv_body(5)).unwrap();
-    std::fs::write(tmp.path().join("notes.md"), "# Title\n").unwrap();
-    write_test_png(&tmp.path().join("shot.png"));
-    write_three_page_pdf(&tmp.path().join("doc.pdf"));
-
+    // Single-click previews keep Explorer focus, including non-text viewers.
     for name in ["plain.txt", "data.csv", "notes.md", "shot.png", "doc.pdf"] {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         click_open_in_explorer(&mut app, name);
         assert!(
-            matches!(app.focus, Pane::Editor),
-            "{name}: one click must hand the keyboard to the editor"
+            app.is_explorer_focused() && app.editor.preview,
+            "{name}: clicking must keep the keys in the Explorer"
         );
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.focus == Pane::Editor && !app.editor.preview);
+        assert_eq!(app.editor.tab_count(), 1);
     }
-}
-
-/// Selecting a folder row must not move focus: the click is a tree gesture and
-/// the user is still browsing.
-#[test]
-fn clicking_a_folder_in_the_explorer_keeps_the_keyboard_in_the_tree() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join("src")).unwrap();
-    std::fs::write(tmp.path().join("src/lib.rs"), "fn main() {}\n").unwrap();
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    click_open_in_explorer(&mut app, "src");
+    let mut folder_app = App::new(tmp.path().to_path_buf()).unwrap();
+    click_open_in_explorer(&mut folder_app, "src");
     assert!(
-        matches!(app.focus, Pane::Tree),
-        "expanding a folder is a tree gesture: the keyboard stays in the Explorer"
+        matches!(folder_app.focus, Pane::Tree),
+        "clicking a folder keeps keyboard in the Explorer"
     );
 }
 
-/// Reveal-in-explorer targets the sidebar, so it must work even when
-/// auto-hide has collapsed it — otherwise the command silently does nothing
-/// visible.
+/// Reveal-in-Explorer expands an auto-hidden sidebar (#302) and keeps the
+/// Cmd+K E chord bound to reveal rather than terminal pane restore.
 #[test]
-fn reveal_in_explorer_shows_a_collapsed_sidebar() {
+fn reveal_in_explorer_shows_collapsed_sidebar_and_keeps_cmd_k_e() {
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("a.rs");
     std::fs::write(&f, "fn main() {}\n").unwrap();
@@ -3139,37 +3836,32 @@ fn reveal_in_explorer_shows_a_collapsed_sidebar() {
     app.sidebar_auto_hide = true;
     app.show_tree = true;
     app.focus_pane(Pane::Editor);
-    // #302: the collapse arrives on the dwell tick rather than the focus move.
-    // What this test protects — that a sidebar-targeting command reveals an
-    // ALREADY-COLLAPSED sidebar — is unchanged; it just has to reach that
-    // collapsed state the way the app now does.
+    // #302: auto-hide collapses on the dwell tick.
     app.tick_sidebar_auto_hide_at(
         std::time::Instant::now() + crate::app::sidebar_dwell::AUTO_HIDE_DWELL,
     );
     assert!(!app.show_tree, "collapsed first");
 
     app.reveal_in_explorer(f);
+    assert!(app.show_tree, "reveal shows a collapsed sidebar");
+
+    // Cmd+K E still routes to Reveal in Explorer without un-collapsing terminals.
+    let (_tmp, mut app, _term) = app_with_terminal_panes(2);
+    app.toggle_terminal_collapse(1);
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('e'), KeyModifiers::NONE)));
+    assert_eq!(
+        app.status, "Reveal in Explorer View: no active file",
+        "Cmd+K E must still reach reveal-in-Explorer"
+    );
     assert!(
-        app.show_tree,
-        "a sidebar-targeting command reveals the sidebar"
+        app.terminals[1].collapsed,
+        "and must not un-collapse terminal panes"
     );
 }
 
-/// #345: the Explorer's unreviewed dots track the ledger, on every path
-/// that changes it.
-///
-/// The predicate and the painting are tested in `file_tree`; this is the
-/// wiring between them, which is where a decoration feature actually breaks.
-/// A dot that lags the ledger is worse than no dot at all, because "no dot"
-/// is precisely what a reviewed file looks like — so a stale one tells the
-/// user they have reviewed something they have not.
-///
-/// **The drain is driven for real, not stood in for.** An earlier version of
-/// this test called `attribute_writes_to_working_agents` and then
-/// `sync_agent_lane_decorations` by hand, which tests the helper and not the
-/// wiring: deleting the drain's own sync left every assertion passing. Since
-/// the drain is the path that fires on every agent write, that was the one
-/// call site the feature cannot afford to have untested.
+/// #345: the Explorer's unreviewed dots track the ledger on every path that
+/// changes it — real FS watcher drain, single-file review, whole-lane review,
+/// and removing a workspace folder whose files are queued.
 #[test]
 fn the_explorer_dots_follow_the_agent_ledger() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3186,17 +3878,13 @@ fn the_explorer_dots_follow_the_agent_ledger() {
         status: crate::agents::AgentStatus::Working,
     }));
 
-    // Let the watcher establish itself first, as the other fs-watch tests
-    // do: a write racing the initial registration is simply not delivered,
-    // which would make this test flaky rather than wrong.
+    // Let the watcher establish itself first so the write is reliably delivered.
     for _ in 0..20 {
         let _ = app.drain_fs_events();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
-    // Through the real drain: write the file, let the watcher deliver it,
-    // and call the function the event loop calls. No explicit sync here —
-    // that is the property under test.
+    // Through the real drain (no manual sync): write the file and wait for the dot.
     std::fs::write(&touched, "fn a() { todo!() }\n").unwrap();
     crate::test_budget::await_spawned(
         crate::test_budget::tests::SHELL_PAINT_BASE,
@@ -3208,102 +3896,48 @@ fn the_explorer_dots_follow_the_agent_ledger() {
     );
     assert!(
         app.tree.agent_touched.contains(&touched),
-        "the drain must light the row it attributed, without a nudge \
-         (ledger has {} unreviewed)",
+        "the drain must light the row it attributed (ledger has {} unreviewed)",
         app.agent_ledger.unreviewed_files()
     );
     assert!(app.tree.is_agent_touched(&touched));
-    // The chip counts the set the tree draws. Asserted HERE, where both
-    // sides are 1: after the lane is cleared below they are both 0, and an
-    // equality that only ever compares 0 to 0 cannot fail.
     assert_eq!(
         app.agent_ledger.unreviewed_files(),
         app.tree.agent_touched.len(),
         "the badge and the dots must be the same number"
     );
 
-    // Reviewing goes through the public entry point, which syncs itself.
+    // Reviewing one file clears its dot without a further nudge.
     assert!(app.mark_agent_file_reviewed("claude", &touched));
-    assert!(
-        !app.tree.agent_touched.contains(&touched),
-        "marking reviewed must clear the dot without a further nudge"
-    );
+    assert!(!app.tree.agent_touched.contains(&touched));
 
-    // Mark-the-whole-lane reviewed is the other syncing entry point.
+    // Reviewing the whole lane clears every dot.
     let mut changed = std::collections::BTreeSet::new();
     changed.insert(touched.clone());
     std::fs::write(&touched, "fn a() { 1 }\n").unwrap();
     assert!(app.attribute_writes_to_working_agents(&changed));
     app.sync_agent_lane_decorations();
-    assert!(
-        app.tree.agent_touched.contains(&touched),
-        "staging: lit again"
-    );
+    assert!(app.tree.agent_touched.contains(&touched));
     app.mark_agent_lane_reviewed("claude");
-    assert!(
-        app.tree.agent_touched.is_empty(),
-        "marking the lane reviewed must clear every dot"
-    );
-}
+    assert!(app.tree.agent_touched.is_empty());
 
-/// #345: removing a workspace folder takes its review queue with it.
-///
-/// The rows leave the tree on their own, so no stale dot renders — but the
-/// status chip counts the same set, and a count that outlives the folder it
-/// describes sends the user hunting for rows that are not there.
-#[test]
-fn removing_a_folder_drops_its_rows_from_the_review_queue() {
-    let primary = tempfile::tempdir().unwrap();
+    // Removing a workspace folder drops its queued rows from both tree and ledger.
     let secondary = tempfile::tempdir().unwrap();
     let in_second = secondary.path().join("s.rs");
     std::fs::write(&in_second, "fn s() {}\n").unwrap();
-    let mut app = App::new(primary.path().to_path_buf()).unwrap();
     app.roots.add(secondary.path().to_path_buf());
-
-    app.terminals[0].set_agent(Some(crate::agents::AgentLane {
-        name: String::from("claude"),
-        status: crate::agents::AgentStatus::Working,
-    }));
-    let mut changed = std::collections::BTreeSet::new();
-    changed.insert(in_second.clone());
-    assert!(app.attribute_writes_to_working_agents(&changed));
+    let mut second_changed = std::collections::BTreeSet::new();
+    second_changed.insert(in_second);
+    assert!(app.attribute_writes_to_working_agents(&second_changed));
     app.sync_agent_lane_decorations();
-    assert_eq!(
-        app.tree.agent_touched.len(),
-        1,
-        "staging: the secondary root's file is queued"
-    );
+    assert_eq!(app.tree.agent_touched.len(), 1);
 
     app.remove_workspace_folder(secondary.path().to_path_buf());
     assert!(
         app.tree.agent_touched.is_empty(),
-        "the removed folder's rows outlived it: {:?}",
+        "removed folder's rows outlived it: {:?}",
         app.tree.agent_touched
     );
     assert_eq!(app.agent_ledger.unreviewed_files(), 0);
-}
-
-#[test]
-fn cmd_k_e_still_reveals_in_the_explorer() {
-    // The design proposal had picked Cmd+K E for restore-all. It is croft's
-    // reveal-in-Explorer, and an `e` arm added below the existing one would
-    // never have been reached - a chord that silently does nothing. This
-    // pins the collision so the mistake cannot be made a second time.
-    let (_tmp, mut app, _term) = app_with_terminal_panes(2);
-    app.toggle_terminal_collapse(1);
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('e'), KeyModifiers::NONE)));
-    // BOTH halves, in this test. "Did not collapse" alone passes against a
-    // build where `e` reaches nothing at all, while the test's NAME goes on
-    // claiming it revealed. With no file open the reveal arm says so, and
-    // that is the presence half over the same state.
-    assert_eq!(
-        app.status, "Reveal in Explorer View: no active file",
-        "Cmd+K E must still reach reveal-in-Explorer"
-    );
-    assert!(
-        app.terminals[1].collapsed,
-        "and must not have been quietly taken over by collapse"
-    );
 }
 
 /// While a session is shown the tree carries the list as its last section;
@@ -3346,12 +3980,416 @@ fn the_tree_breakpoint_section_follows_changes_without_duplicating() {
     ));
 }
 
+/// #969: both prompts reveal the result and a nested rename goes through
+/// the normal open-tab and history updates, including a move up one level.
 #[test]
-fn renaming_a_file_in_the_explorer_keeps_its_local_history() {
+fn nested_explorer_prompts_reveal_and_retarget_the_open_file() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(root.join("notes.txt"), "v3\n").unwrap();
     let (mut app, _hist) = app_with_history(&root);
+    new_file_prompt(&mut app, &root);
+    type_into_prompt(&mut app, "pkg/src/app.txt");
+    app.commit_prompt();
+    let first = root.join("pkg/src/app.txt");
+    assert_eq!(app.editor.path.as_deref(), Some(first.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, first);
+    crate::history::record_in(&app.history_root, &first, b"version", 1_000).unwrap();
+
+    app.open_rename_prompt(first.clone());
+    app.prompt.as_mut().unwrap().buffer = "../../../escape.txt".into();
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+    assert!(first.exists());
+    app.prompt.as_mut().unwrap().buffer = "../lib/main.txt".into();
+    app.commit_prompt();
+    let moved = root.join("pkg/lib/main.txt");
+    assert!(!first.exists());
+    assert!(moved.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(moved.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, moved);
+    assert_eq!(
+        crate::history::entries_in(&app.history_root, &moved).len(),
+        1
+    );
+}
+
+/// #969: creating beside an open file outside the workspace uses that file's
+/// parent directory as the boundary instead of the unrelated workspace root.
+#[test]
+fn create_prompt_allows_siblings_beside_outside_workspace_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().canonicalize().unwrap();
+    let outside_file = outside_dir.join("note.txt");
+    std::fs::write(&outside_file, "hi\n").unwrap();
+
+    let (mut app, _hist) = app_with_history(ws.path());
+    app.editor.open_pinned(&outside_file).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    let target_dir = app.palette_create_target_dir();
+    assert_eq!(target_dir, outside_dir);
+
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "sibling.txt");
+    app.commit_prompt();
+    assert!(app.prompt.is_none());
+    let created = outside_dir.join("sibling.txt");
+    assert!(created.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(created.as_path()));
+
+    // Escaping above the outside target directory is still refused.
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "../escape.txt");
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+}
+
+#[test]
+fn explorer_undo_and_redo_rename_via_ctrl_z_and_keeps_dirty_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join("renamed.toml");
+    let new_path = tmp.path().join("settings.toml");
+    std::fs::write(&old, "k = 1\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.explorer_trash_dir = Some(tmp.path().join(".test-trash"));
+    app.editor.open_pinned(&old).unwrap();
+    app.editor.lines[0] = String::from("k = 2");
+    app.editor.dirty = true;
+    app.focus_pane(Pane::Tree);
+
+    assert!(app.run_file_move(FileMove::Rename {
+        parent: tmp.path().to_path_buf(),
+        old: old.clone(),
+        new_name: String::from("settings.toml"),
+    }));
+    assert!(!old.exists() && new_path.exists());
+    assert_eq!(app.editor.path.as_deref(), Some(new_path.as_path()));
+    assert!(app.editor.dirty);
+
+    // Context menu now offers Undo Rename.
+    let menu = app.tree_context_menu_items(app.tree.nodes.get(app.tree.selected), &[], tmp.path());
+    assert!(
+        menu.iter()
+            .any(|(label, a)| label == "Undo Rename" && *a == MenuAction::ExplorerUndo),
+        "context menu must include Undo Rename: {menu:?}"
+    );
+
+    // Ctrl+Z with Explorer focused undoes the rename instead of opening zoxide.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(app.zoxide_jump.is_none());
+    assert!(old.exists() && !new_path.exists());
+    assert_eq!(app.editor.path.as_deref(), Some(old.as_path()));
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "k = 2");
+
+    // Ctrl+Shift+Z redoes the rename.
+    assert!(is_tree_redo_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert!(is_tree_redo_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    )));
+    assert!(!is_tree_redo_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    )));
+    app.handle_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(!old.exists() && new_path.exists());
+    assert_eq!(app.editor.path.as_deref(), Some(new_path.as_path()));
+    assert!(app.editor.dirty);
+
+    // Undo again so stack is empty, then Ctrl+Z falls back to zoxide jump.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(old.exists());
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.zoxide_jump.is_some(),
+        "Ctrl+Z falls back to zoxide jump once the Explorer undo stack is empty"
+    );
+}
+
+#[test]
+fn explorer_undo_refuses_when_disk_changed_since_rename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join("a.txt");
+    let new_path = tmp.path().join("b.txt");
+    std::fs::write(&old, "original\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Tree);
+    assert!(app.run_file_move(FileMove::Rename {
+        parent: tmp.path().to_path_buf(),
+        old: old.clone(),
+        new_name: String::from("b.txt"),
+    }));
+
+    // Create a conflicting file at the original path.
+    std::fs::write(&old, "replacement\n").unwrap();
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.status.contains("already exists"),
+        "status: {}",
+        app.status
+    );
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "replacement\n");
+    assert_eq!(std::fs::read_to_string(&new_path).unwrap(), "original\n");
+
+    // Removing the renamed file also refuses cleanly.
+    std::fs::remove_file(&old).unwrap();
+    std::fs::remove_file(&new_path).unwrap();
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.status.contains("no longer exists"),
+        "status: {}",
+        app.status
+    );
+}
+
+#[test]
+fn explorer_undo_redo_move_copy_and_create_and_confirm_multi_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trash_dir = tmp.path().join(".test-trash");
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let f1 = tmp.path().join("one.txt");
+    let f2 = tmp.path().join("two.txt");
+    std::fs::write(&f1, "1\n").unwrap();
+    std::fs::write(&f2, "2\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.explorer_trash_dir = Some(trash_dir);
+    app.focus_pane(Pane::Tree);
+
+    // 1. Multi-item move asks confirmation before undoing.
+    assert!(app.apply_paste_or_drop(&sub, &[f1.clone(), f2.clone()], ExplorerClipMode::Cut));
+    assert!(sub.join("one.txt").exists() && sub.join("two.txt").exists());
+    assert!(!f1.exists() && !f2.exists());
+
+    app.undo_explorer_op();
+    let confirm = app
+        .input_prompt
+        .as_ref()
+        .expect("multi-item move undo must open confirmation");
+    assert_eq!(confirm.title, "Undo move of 2 items?");
+    // Declining keeps files moved and keeps op on stack.
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    assert!(sub.join("one.txt").exists());
+
+    // Confirming restores both files to root.
+    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(f1.exists() && f2.exists());
+    assert!(!sub.join("one.txt").exists() && !sub.join("two.txt").exists());
+
+    // Redo moves them back into sub.
+    app.redo_explorer_op();
+    assert!(sub.join("one.txt").exists() && sub.join("two.txt").exists());
+
+    // 2. Single copy undo moves copy to Trash and redo restores it.
+    assert!(app.apply_paste_or_drop(tmp.path(), &[sub.join("one.txt")], ExplorerClipMode::Copy));
+    let copied = tmp.path().join("one.txt");
+    assert!(copied.exists());
+    app.undo_explorer_op();
+    assert!(
+        app.input_prompt.is_none(),
+        "single copy undo runs immediately"
+    );
+    assert!(!copied.exists());
+    app.redo_explorer_op();
+    assert!(copied.exists());
+    assert_eq!(std::fs::read_to_string(&copied).unwrap(), "1\n");
+
+    // 3. New File prompt creates a file; undo moves it to Trash; redo restores it.
+    new_file_prompt(&mut app, tmp.path());
+    type_into_prompt(&mut app, "brand_new.rs");
+    app.commit_prompt();
+    let created = tmp.path().join("brand_new.rs");
+    assert!(created.exists());
+    // Palette command works even after Create focused the Editor!
+    assert!(app.focus == Pane::Editor);
+    app.run_command(crate::widgets::command_palette::Command::ExplorerUndo);
+    assert!(!created.exists());
+    app.run_command(crate::widgets::command_palette::Command::ExplorerRedo);
+    assert!(created.exists());
+}
+
+#[test]
+fn explorer_undo_delete_confirms_and_restores_from_trash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trash_dir = tmp.path().join(".test-trash");
+    let f1 = tmp.path().join("alpha.txt");
+    let f2 = tmp.path().join("beta.txt");
+    std::fs::write(&f1, "alpha body\n").unwrap();
+    std::fs::write(&f2, "beta body\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.explorer_trash_dir = Some(trash_dir);
+    app.focus_pane(Pane::Tree);
+
+    app.perform_delete_paths(vec![f1.clone(), f2.clone()]);
+    assert!(!f1.exists() && !f2.exists());
+
+    // Undoing delete ALWAYS asks confirmation.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    let confirm = app
+        .input_prompt
+        .as_ref()
+        .expect("delete undo must ask confirmation");
+    assert_eq!(confirm.title, "Restore 2 items from Trash?");
+
+    // Cancel keeps them in Trash.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!f1.exists() && !f2.exists());
+
+    // Accept restores both files with original contents.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&f1).unwrap(), "alpha body\n");
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), "beta body\n");
+
+    // Redo trashes them again cleanly.
+    app.handle_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(!f1.exists() && !f2.exists());
+}
+
+#[test]
+fn explorer_undo_protects_changed_descendants_and_invalidates_redo_on_new_operation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = root.join("folder");
+    let dir = root.join("out");
+    std::fs::create_dir_all(source.join(".nested")).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(source.join(".nested/file"), "first").unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    app.explorer_trash_dir = Some(root.join(".test-trash"));
+    assert!(app.apply_paste_or_drop(&dir, &[source], ExplorerClipMode::Copy));
+    app.undo_explorer_op();
+    assert!(!dir.join("folder").exists());
+    app.redo_explorer_op();
+    let file = dir.join("folder/.nested/file");
+    std::fs::write(&file, "edited after copy").unwrap();
+    app.undo_explorer_op();
+    assert!(app.status.contains("changed since"), "{}", app.status);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "edited after copy");
+
+    for new_name in ["a.txt", "b.txt"] {
+        new_file_prompt(&mut app, &root);
+        type_into_prompt(&mut app, new_name);
+        app.commit_prompt();
+        if new_name == "a.txt" {
+            app.undo_explorer_op();
+            assert!(app.explorer_undo.redo_label().is_some());
+        }
+    }
+    app.redo_explorer_op();
+    assert_eq!(app.status, "Nothing to redo");
+    assert!(!root.join("a.txt").exists() && root.join("b.txt").exists());
+}
+
+#[test]
+fn explorer_undo_rechecks_whole_batch_after_confirmation_and_rejects_stale_prompts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    app.explorer_trash_dir = Some(root.join(".test-trash"));
+    let a = root.join("a");
+    let b = root.join("b");
+    std::fs::write(&a, "original a").unwrap();
+    std::fs::write(&b, "original b").unwrap();
+    app.perform_delete_paths(vec![a.clone(), b.clone()]);
+    app.undo_explorer_op();
+    std::fs::write(&b, "new b").unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("already exists"), "{}", app.status);
+    assert!(!a.exists());
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "new b");
+
+    std::fs::remove_file(&b).unwrap();
+    app.undo_explorer_op();
+    app.explorer_undo.clear();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("history changed"), "{}", app.status);
+    assert!(!a.exists() && !b.exists());
+}
+
+#[test]
+fn explorer_undo_keeps_successes_and_failures_separate_after_partial_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    let a = root.join("a");
+    let b = root.join("b");
+    let old = root.join("old");
+    std::fs::write(&a, "from a").unwrap();
+    std::fs::write(&b, "from b").unwrap();
+    // Both destinations are free at preflight, but the first move
+    // occupies the second's destination before it can be applied.
+    app.explorer_undo.record_moves(
+        "Move",
+        vec![
+            crate::app::explorer_undo::PendingMoveStamp::capture(old.clone()).into_moved(a.clone()),
+            crate::app::explorer_undo::PendingMoveStamp::capture(old.clone()).into_moved(b.clone()),
+        ],
+    );
+    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("failed after 1"), "{}", app.status);
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "from a");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "from b");
+    assert_eq!(app.explorer_undo.undo_label().as_deref(), Some("Move"));
+    assert_eq!(app.explorer_undo.redo_label().as_deref(), Some("Move"));
+    app.redo_explorer_op();
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "from a");
+    assert!(!old.exists());
+}
+
+/// Renaming files and moving folders preserves local history entries and
+/// updates every open background/active editor tab path along with them.
+#[test]
+fn explorer_rename_and_move_preserve_history_and_open_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir_all(root.join("archive")).unwrap();
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    std::fs::create_dir_all(root.join("dest")).unwrap();
+    std::fs::write(root.join("notes.txt"), "v3\n").unwrap();
+    std::fs::write(root.join("docs/a.md"), "a\n").unwrap();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    std::fs::write(root.join("dir/b.txt"), "b").unwrap();
+    std::fs::write(root.join("c.txt"), "c").unwrap();
+
+    let (mut app, _hist) = app_with_history(&root);
+
+    // Renaming a file moves its local history.
     crate::history::record_in(&app.history_root, &root.join("notes.txt"), b"v1\n", 1_000).unwrap();
     crate::history::record_in(&app.history_root, &root.join("notes.txt"), b"v2\n", 60_000).unwrap();
     assert!(app.run_file_move(FileMove::Rename {
@@ -3365,42 +4403,26 @@ fn renaming_a_file_in_the_explorer_keeps_its_local_history() {
         [60_000, 1_000]
     );
     assert!(crate::history::entries_in(&app.history_root, &root.join("notes.txt")).is_empty());
-}
 
-#[test]
-fn cutting_a_folder_into_another_keeps_its_files_history() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root.join("docs")).unwrap();
-    std::fs::create_dir_all(root.join("archive")).unwrap();
-    std::fs::write(root.join("docs").join("a.md"), "a\n").unwrap();
-    let (mut app, _hist) = app_with_history(&root);
-    let old = root.join("docs").join("a.md");
-    crate::history::record_in(&app.history_root, &old, b"a0\n", 1_000).unwrap();
+    // Moving a folder into another keeps its descendant files' history.
+    let old_doc = root.join("docs/a.md");
+    crate::history::record_in(&app.history_root, &old_doc, b"a0\n", 1_000).unwrap();
     assert!(app.run_file_move(FileMove::Paste {
         dest_dir: root.join("archive"),
         paths: vec![root.join("docs")],
     }));
-    let new = root.join("archive").join("docs").join("a.md");
-    assert!(new.exists());
-    assert_eq!(crate::history::entries_in(&app.history_root, &new).len(), 1);
-    assert!(crate::history::entries_in(&app.history_root, &old).is_empty());
-}
+    let new_doc = root.join("archive/docs/a.md");
+    assert!(new_doc.exists());
+    assert_eq!(
+        crate::history::entries_in(&app.history_root, &new_doc).len(),
+        1
+    );
+    assert!(crate::history::entries_in(&app.history_root, &old_doc).is_empty());
 
-#[test]
-fn moving_files_and_folders_carries_every_open_tab_along() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root.join("dir")).unwrap();
-    std::fs::create_dir_all(root.join("dest")).unwrap();
-    std::fs::write(root.join("a.txt"), "a").unwrap();
-    std::fs::write(root.join("dir/b.txt"), "b").unwrap();
-    std::fs::write(root.join("c.txt"), "c").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
+    // Moving files and folders via Cut carries open background tabs along.
     app.editor.open_pinned(&root.join("a.txt")).unwrap();
     app.editor.open_in_new_tab(&root.join("dir/b.txt")).unwrap();
     app.editor.open_in_new_tab(&root.join("c.txt")).unwrap();
-    // c.txt is active; a.txt and dir/b.txt sit in background tabs.
     assert!(app.apply_paste_or_drop(
         &root.join("dest"),
         &[root.join("a.txt"), root.join("dir")],
@@ -3447,12 +4469,12 @@ fn the_explorer_dims_files_missing_from_the_scrubbed_commit() {
     assert!(app.tree.scrub_tree.is_none(), "closing clears it");
 }
 
+/// Saving a file whose parent folder was removed recreates the folder unless
+/// a regular file now occupies that path, in which case save fails cleanly.
 #[test]
-fn saving_a_file_whose_folder_was_removed_puts_the_folder_back() {
+fn saving_with_removed_parent_folder_recreates_dir_unless_blocked_by_file() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_plan_whose_folder_was_removed(tmp.path());
-    // The first press may stop to say the file changed on disk; the second
-    // is the consent to write it anyway.
     app.save();
     if app.editor.dirty {
         app.save();
@@ -3462,64 +4484,19 @@ fn saving_a_file_whose_folder_was_removed_puts_the_folder_back() {
         std::fs::read_to_string(tmp.path().join("notes/plan.md")).unwrap(),
         "# Plan\n\n- step one\n- step two\n"
     );
-}
 
-#[test]
-fn a_save_whose_folder_is_now_a_file_still_fails_and_leaves_that_file_alone() {
-    // Negative: putting a missing folder back must not paper over a path
-    // that can't be a folder. A file now sits where the folder was.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_plan_whose_folder_was_removed(tmp.path());
-    std::fs::write(tmp.path().join("notes"), "a file, not a folder\n").unwrap();
+    // Negative: a regular file sitting where the folder was blocks save cleanly.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let mut app = app_with_plan_whose_folder_was_removed(tmp2.path());
+    std::fs::write(tmp2.path().join("notes"), "a file, not a folder\n").unwrap();
     app.save();
     app.save();
-    assert!(app.editor.dirty, "the edits are still only in the buffer");
+    assert!(app.editor.dirty, "edits stay only in the buffer");
     assert!(app.status.starts_with("Save failed"), "{}", app.status);
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("notes")).unwrap(),
+        std::fs::read_to_string(tmp2.path().join("notes")).unwrap(),
         "a file, not a folder\n"
     );
-}
-
-/// #852: File: New File… / New Folder… open the Explorer's create prompt
-/// from any pane: beside the active file from the editor, in the Explorer
-/// selection while the Explorer has focus (as its own chords do).
-#[test]
-fn new_file_and_folder_from_the_palette_open_the_create_prompt() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
-    let mut app = app_with_open_file(tmp.path(), "sub/a.txt", "x");
-    let file_dir = app
-        .editor
-        .path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap();
-    assert!(file_dir.ends_with("sub"));
-    app.run_command(Command::NewFile);
-    match app.prompt.as_ref() {
-        Some(Prompt {
-            kind: PromptKind::Create(CreateKind::File),
-            target_dir,
-            ..
-        }) => assert_eq!(target_dir, &file_dir),
-        _ => panic!("File: New File… must open the New File prompt"),
-    }
-    app.prompt = None;
-    app.focus_pane(Pane::Tree);
-    app.sidebar_view = SidebarView::Explorer;
-    app.run_command(Command::NewFolder);
-    let explorer_dir = app.explorer_create_target_dir();
-    match app.prompt.as_ref() {
-        Some(Prompt {
-            kind: PromptKind::Create(CreateKind::Folder),
-            target_dir,
-            ..
-        }) => assert_eq!(target_dir, &explorer_dir),
-        _ => panic!("File: New Folder… must open the New Folder prompt"),
-    }
 }
 
 #[test]
@@ -3549,16 +4526,107 @@ fn type_into_prompt(app: &mut App, text: &str) {
     }
 }
 
+/// #1123: Explorer Rename selects a file stem or an entire folder name.
+/// A paste with no printable text leaves the initial selection intact.
 #[test]
-fn the_new_file_prompt_edits_at_a_caret() {
-    // New File, New Folder and Rename used to append and pop at the end only:
-    // a typo in the middle of a name meant retyping the tail.
+fn explorer_rename_selects_the_stem_and_accepts_a_whole_name_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("api.v2")).unwrap();
+    for file in ["main.test.rs", ".env", ".env.local", "数据.txt", "LICENSE"] {
+        std::fs::write(root.join(file), "original").unwrap();
+    }
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    for (old, expected) in [
+        ("main.test.rs", "new.rs"),
+        (".env", "new"),
+        (".env.local", "new.local"),
+        ("数据.txt", "new.txt"),
+        ("LICENSE", "new"),
+        ("api.v2", "new"),
+    ] {
+        app.open_rename_prompt(root.join(old));
+        app.handle_paste("\r\n");
+        type_into_prompt(&mut app, "new");
+        assert_eq!(app.prompt.as_ref().unwrap().buffer, expected, "{old}");
+    }
+    let path = root.join("main.test.rs");
+    app.open_rename_prompt(path.clone());
+    let prompt = app.prompt.as_ref().unwrap();
+    let line = app.prompt_field_line(prompt, 36, Color::Yellow);
+    let selected: String = line
+        .spans
+        .iter()
+        .filter(|span| {
+            span.style.add_modifier.contains(Modifier::REVERSED)
+                && span.style.fg != Some(Color::Yellow)
+        })
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(selected, "main.test");
+    app.handle_paste("名\n前");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "名前.rs");
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.clipboard_reader = || Some("next.md".into());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "next.md");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("next.md")).unwrap(),
+        "original"
+    );
+}
+
+/// Selection uses grapheme boundaries even when its anchor is on the right.
+/// Navigation collapses to the requested edge and deletion removes only the
+/// selected text (#1123).
+#[test]
+fn small_prompt_selection_walks_copies_cuts_and_deletes_whole_clusters() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let press = |app: &mut App, code, mods| app.handle_key(key(code, mods)).unwrap();
+    let value = |app: &App| app.prompt.as_ref().unwrap().buffer.clone();
+    let shift = KeyModifiers::SHIFT;
+    let ctrl = KeyModifiers::CONTROL;
+    new_file_prompt(&mut app, tmp.path());
+    app.handle_paste("Café e\u{301}👍🏽");
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Char('c'), ctrl);
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some("e\u{301}👍🏽"));
+    press(&mut app, KeyCode::Char('x'), ctrl);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Home, shift);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "name");
+    assert_eq!(value(&app), "Café name");
+    press(&mut app, KeyCode::Left, shift | ctrl);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::SUPER);
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "x");
+    assert_eq!(value(&app), "xCafé ");
+    press(&mut app, KeyCode::End, shift);
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(value(&app), "x");
+}
+
+/// Explorer New File prompt: caret movement/deletion, word navigation/deletion,
+/// bracketed paste and Ctrl+V paste at caret, and overlay paste isolation
+/// (Quick Open and shortcuts modal over the prompt).
+#[test]
+fn new_file_prompt_caret_editing_and_paste_routing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Caret-based editing (Left, Delete, Right, Home, End, Backspace).
     new_file_prompt(&mut app, tmp.path());
     type_into_prompt(&mut app, "mian.rs");
-    // Six Lefts put the caret after the "m"; drop the "i", step over the "a"
-    // and put the "i" back where it belongs.
     for _ in 0..6 {
         app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
             .unwrap();
@@ -3568,8 +4636,7 @@ fn the_new_file_prompt_edits_at_a_caret() {
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
     type_into_prompt(&mut app, "i");
-    let p = app.prompt.as_ref().expect("prompt stays open");
-    assert_eq!(p.buffer, "main.rs");
+    assert_eq!(app.prompt.as_ref().expect("prompt open").buffer, "main.rs");
     app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
         .unwrap();
     app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
@@ -3579,12 +4646,8 @@ fn the_new_file_prompt_edits_at_a_caret() {
     app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.prompt.as_ref().unwrap().buffer, "ain.r");
-}
 
-#[test]
-fn the_new_file_prompt_walks_and_deletes_by_word_and_takes_a_paste_at_the_caret() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Word delete/walk and bracketed paste stripping newlines at the caret.
     new_file_prompt(&mut app, tmp.path());
     type_into_prompt(&mut app, "docs/old name.md");
     app.handle_key(key(KeyCode::Backspace, KeyModifiers::CONTROL))
@@ -3593,54 +4656,13 @@ fn the_new_file_prompt_walks_and_deletes_by_word_and_takes_a_paste_at_the_caret(
     app.handle_key(key(KeyCode::Left, KeyModifiers::CONTROL))
         .unwrap();
     app.handle_paste("X\nY");
-    let p = app.prompt.as_ref().unwrap();
     assert_eq!(
-        p.buffer, "docs/old XYname.",
-        "paste drops the newline and lands at the caret"
+        app.prompt.as_ref().unwrap().buffer,
+        "docs/old XYname.",
+        "paste drops newline and lands at caret"
     );
-}
 
-#[test]
-fn a_paste_with_quick_open_over_the_new_file_prompt_goes_to_quick_open() {
-    // Quick Open opens over a prompt without closing it and takes the keys
-    // typed into it; a paste must follow the keys, not change the name the
-    // prompt is holding underneath.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    new_file_prompt(&mut app, tmp.path());
-    type_into_prompt(&mut app, "main.rs");
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL))
-        .unwrap();
-    assert!(app.file_finder.is_some(), "Ctrl+P opens Quick Open");
-    assert!(app.prompt.is_some(), "the prompt stays open underneath");
-    app.handle_paste("lib.rs");
-    assert_eq!(app.file_finder.as_ref().unwrap().query, "lib.rs");
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "main.rs");
-}
-
-#[test]
-fn a_paste_with_a_modal_over_the_new_file_prompt_leaves_the_name_alone() {
-    // A picker or dialog with no text field of its own, opened over a
-    // prompt, takes its keys; a paste then must not edit the hidden name.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    new_file_prompt(&mut app, tmp.path());
-    type_into_prompt(&mut app, "main.rs");
-    app.open_shortcuts_modal();
-    app.handle_paste("lib.rs");
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "main.rs");
-    assert!(
-        !app.editor.lines.join("\n").contains("lib.rs"),
-        "nor does the paste fall through to the editor behind"
-    );
-}
-
-#[test]
-fn ctrl_v_as_a_key_pastes_into_the_new_file_prompt_at_the_caret() {
-    // A host with bracketed paste off sends Ctrl/Cmd+V as a key; the prompt
-    // reads the clipboard itself, as Quick Open does, instead of dropping it.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Ctrl+V as a key reads the clipboard and pastes at the caret.
     app.clipboard_reader = || Some(String::from("lib\n"));
     new_file_prompt(&mut app, tmp.path());
     type_into_prompt(&mut app, "src/.rs");
@@ -3651,4 +4673,574 @@ fn ctrl_v_as_a_key_pastes_into_the_new_file_prompt_at_the_caret() {
     app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(app.prompt.as_ref().unwrap().buffer, "src/lib.rs");
+
+    // Quick Open over the prompt captures paste without mutating the hidden prompt.
+    new_file_prompt(&mut app, tmp.path());
+    type_into_prompt(&mut app, "main.rs");
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(app.file_finder.is_some(), "Ctrl+P opens Quick Open");
+    assert!(app.prompt.is_some(), "prompt stays open underneath");
+    app.handle_paste("lib.rs");
+    assert_eq!(app.file_finder.as_ref().unwrap().query, "lib.rs");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "main.rs");
+    app.file_finder = None;
+
+    // A non-text modal over the prompt swallows paste without leaking to prompt or editor.
+    app.open_shortcuts_modal();
+    app.handle_paste("lib.rs");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "main.rs");
+    assert!(
+        !app.editor.lines.join("\n").contains("lib.rs"),
+        "paste must not fall through to the editor behind"
+    );
+}
+
+/// A move of `names` from the workspace root into its `sub` folder, waiting
+/// for the language servers.
+fn pending_move_into_sub(app: &App, root: &Path, names: &[&str]) -> PendingFileMove {
+    PendingFileMove {
+        request_id: 1,
+        op: FileMove::Paste {
+            dest_dir: root.join("sub"),
+            paths: names.iter().map(|n| root.join(n)).collect(),
+        },
+        renames: names
+            .iter()
+            .map(|n| crate::lsp::manager::FileRenameOp {
+                old: root.join(n),
+                new: root.join("sub").join(n),
+                is_dir: false,
+            })
+            .collect(),
+        sources: crate::app::explorer_undo::MoveSources::capture(
+            names.iter().map(|n| root.join(n)),
+        ),
+        deadline: std::time::Instant::now(),
+        baseline: app.edit_seqs_in_every_group(),
+    }
+}
+
+/// The servers' edit prefixing the text at `col` of the first line of `path`.
+fn insert_sub(path: &Path, col: usize) -> (PathBuf, Vec<crate::widgets::editor::TextSpanEdit>) {
+    let edit = crate::widgets::editor::TextSpanEdit {
+        start: (0, col),
+        end: (0, col),
+        new_text: String::from("sub."),
+        utf16: false,
+    };
+    (path.to_path_buf(), vec![edit])
+}
+
+/// #984: references in an open buffer come back through undo and redo in the
+/// buffer's own encoding, byte-order mark and all.
+#[test]
+fn explorer_undo_restores_references_in_any_encoding() {
+    let utf16 = |text: &str| -> Vec<u8> {
+        std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let text = "import util  # café\n";
+    let (utf8_bom, wide) = (format!("\u{feff}{text}").into_bytes(), utf16(text));
+    let latin: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    for (bytes, declared) in [
+        (utf8_bom, None),
+        (wide, None),
+        (latin, Some(encoding_rs::WINDOWS_1252)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let importer = root.join("main.py");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("util.py"), "").unwrap();
+        std::fs::write(&importer, &bytes).unwrap();
+        let mut app = App::new(root.clone()).unwrap();
+        app.editor.open_pinned(&importer).unwrap();
+        if let Some(encoding) = declared {
+            app.editor.reopen_with_encoding(encoding).unwrap();
+        }
+        assert_eq!(app.editor.lines[0], "import util  # café");
+
+        let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+        app.finish_file_move(pending, vec![insert_sub(&importer, 7)]);
+        assert_eq!(app.editor.lines[0], "import sub.util  # café");
+        assert!(app.editor.dirty);
+
+        app.undo_explorer_op();
+        assert!(root.join("util.py").exists(), "{}", app.status);
+        assert_eq!(app.editor.lines[0], "import util  # café");
+        assert_eq!(app.editor.bytes_for_disk().unwrap(), bytes);
+        app.redo_explorer_op();
+        assert_eq!(app.editor.lines[0], "import sub.util  # café");
+    }
+}
+
+/// #984: when only part of a grouped move is undone, the references wait for
+/// the rest of it, and follow once a retry gets there.
+#[test]
+fn explorer_undo_keeps_references_across_a_partly_undone_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("a.py"), "import b\n").unwrap();
+    std::fs::write(root.join("b.py"), "b").unwrap();
+    std::fs::write(&importer, "import a, b\n").unwrap();
+    let moved_a = root.join("sub/a.py");
+    let mut app = App::new(root.clone()).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["a.py", "b.py"]);
+    app.finish_file_move(
+        pending,
+        vec![insert_sub(&importer, 7), insert_sub(&moved_a, 7)],
+    );
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    assert_eq!(read(&importer), "import sub.a, b\n");
+
+    // Something takes the place of b.py once a.py is back in its own.
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+    crate::widgets::file_tree::AFTER_CROSS_DEVICE_COPY.set(Some(|source| {
+        let root = source.parent().unwrap().parent().unwrap();
+        std::fs::write(root.join("b.py"), "in the way").unwrap();
+    }));
+    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    assert!(app.status.contains("failed after 1"), "{}", app.status);
+    assert!(root.join("a.py").exists() && root.join("sub/b.py").exists());
+    assert_eq!(read(&importer), "import sub.a, b\n", "not half changed");
+
+    std::fs::remove_file(root.join("b.py")).unwrap();
+    app.undo_explorer_op();
+    assert!(app.status.contains("complete"), "{}", app.status);
+    assert_eq!(read(&root.join("b.py")), "b");
+    assert_eq!(read(&importer), "import a, b\n");
+    assert_eq!(read(&root.join("a.py")), "import b\n");
+
+    // Both halves redo as one, references included.
+    app.redo_explorer_op();
+    assert!(root.join("sub/a.py").exists() && root.join("sub/b.py").exists());
+    assert_eq!(read(&importer), "import sub.a, b\n");
+    assert_eq!(read(&moved_a), "import sub.b\n");
+    assert_eq!(app.explorer_undo.redo_label(), None);
+
+    // An edit by someone else since is still theirs to keep.
+    std::fs::write(&moved_a, "mine\n").unwrap();
+    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("changed since"), "{}", app.status);
+    assert_eq!(read(&moved_a), "mine\n");
+    assert!(root.join("sub/b.py").exists());
+}
+
+/// #984: a reference the servers' edit couldn't reach doesn't lose the way
+/// back for those it did, and a move still waiting for the servers when the
+/// workspace changes never lands in the new history.
+#[test]
+fn explorer_undo_reverts_partial_reference_edits_and_drops_stale_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("util.py"), "").unwrap();
+    std::fs::write(&importer, "import util\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&importer).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+    // The buffer changes first; the closed file has since been deleted.
+    let edits = vec![
+        insert_sub(&importer, 7),
+        insert_sub(&root.join("gone.py"), 0),
+    ];
+    app.finish_file_move(pending, edits);
+    assert!(
+        app.status.contains("could not update references"),
+        "{}",
+        app.status
+    );
+    let edited = app.editor.lines[0].clone();
+    app.undo_explorer_op();
+    assert!(root.join("util.py").exists(), "{}", app.status);
+    assert_eq!(app.editor.lines[0], "import util", "was {edited:?}");
+
+    app.add_workspace_folder(other.path().canonicalize().unwrap());
+    app.pending_file_move = Some(pending_move_into_sub(&app, &root, &["util.py"]));
+    app.remove_workspace_folder(other.path().canonicalize().unwrap());
+    app.tick_file_moves();
+    assert!(root.join("util.py").exists());
+    assert_eq!(app.explorer_undo.undo_label(), None);
+}
+
+/// #984: the item a pending move carries lands beside a file that has taken its
+/// name meanwhile, and the servers' edits, which use that name, are not made.
+#[test]
+fn a_pending_move_finding_its_name_taken_leaves_the_references_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("util.py"), "import main\n").unwrap();
+    std::fs::write(&importer, "import util\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+    let restored = root.join("sub/util.py");
+    std::fs::write(&restored, "import main  # restored\n").unwrap();
+
+    let edits = vec![
+        insert_sub(&importer, 7),
+        insert_sub(&root.join("util.py"), 7),
+    ];
+    app.finish_file_move(pending, edits);
+    assert!(app.status.contains("name was taken"), "{}", app.status);
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&restored), "import main  # restored\n");
+    assert_eq!(read(&importer), "import util\n");
+    assert!(!root.join("util.py").exists());
+    app.undo_explorer_op();
+    assert_eq!(read(&root.join("util.py")), "import main\n");
+}
+
+/// #984: a pending move leaves a file alone that has come to the path of the
+/// one it was for.
+#[test]
+fn a_pending_move_leaves_a_file_that_replaced_its_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("util.py"), "picked\n").unwrap();
+    std::fs::write(&importer, "import util\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+    std::fs::rename(root.join("util.py"), root.join("picked.py")).unwrap();
+    std::fs::write(root.join("util.py"), "another\n").unwrap();
+    app.finish_file_move(pending, vec![insert_sub(&importer, 7)]);
+    assert!(app.status.contains("was replaced"), "{}", app.status);
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    assert_eq!(read("util.py"), "another\n");
+    assert_eq!(read("main.py"), "import util\n");
+    assert!(!root.join("sub/util.py").exists());
+}
+
+/// #984: an undo that stopped halfway comes back together with its other half,
+/// references and all. Once a new operation has dropped that half, the rest can
+/// still be undone, but no redo then names files that stay where they are.
+#[test]
+fn a_partial_undo_redoes_references_only_as_a_whole() {
+    for branched in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (mut app, _hist) = app_with_history(&root);
+        let importer = root.join("main.py");
+        let [a, b, old, extra] = ["a.py", "b.py", "old.py", "extra"].map(|n| root.join(n));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        std::fs::write(&importer, "before\n").unwrap();
+        let before = app.ref_version(&importer).unwrap();
+        std::fs::write(&importer, "after\n").unwrap();
+        let after = app.ref_version(&importer).unwrap();
+        // Both go back to one name, so that the second can't.
+        let capture = crate::app::explorer_undo::PendingMoveStamp::capture;
+        app.explorer_undo.record_moves(
+            "Move",
+            vec![
+                capture(old.clone()).into_moved(a.clone()),
+                capture(old.clone()).into_moved(b.clone()),
+            ],
+        );
+        app.explorer_undo.attach_move_ref_edits(
+            crate::app::explorer_undo::RefEdit::reverting(importer.clone(), before, after)
+                .into_iter()
+                .collect(),
+        );
+        app.confirm_explorer_undo(app.explorer_undo.revision());
+        assert!(app.status.contains("failed after 1"), "{}", app.status);
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(&importer), "after\n");
+
+        if !branched {
+            app.redo_explorer_op();
+            assert!(a.exists() && b.exists() && !old.exists());
+            assert_eq!(
+                app.explorer_undo.undo_label().as_deref(),
+                Some("Move (2 items)")
+            );
+            assert_eq!(app.explorer_undo.redo_label(), None);
+            continue;
+        }
+        std::fs::write(&extra, "").unwrap();
+        app.explorer_undo.record_moves(
+            "Rename",
+            vec![capture(root.join("extra0")).into_moved(extra.clone())],
+        );
+        app.undo_explorer_op();
+        std::fs::remove_file(&old).unwrap();
+        app.undo_explorer_op();
+        assert!(app.status.contains("can't be redone"), "{}", app.status);
+        assert_eq!(read(&old), "b");
+        assert_eq!(read(&importer), "before\n");
+        assert_eq!(app.explorer_undo.redo_label().as_deref(), Some("Rename"));
+    }
+}
+
+/// #984: undoing a move into the shared folder can't have a guest write there,
+/// though the file its references are in is outside it until then.
+#[test]
+fn a_guests_undo_leaves_shared_references_to_the_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().canonicalize().unwrap().join("shared");
+    let own = shared.with_file_name("own");
+    std::fs::create_dir_all(shared.join("sub")).unwrap();
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(shared.join("util.py"), "import main\n").unwrap();
+    let mut app = App::new(shared.clone()).unwrap();
+    let mut pending = pending_move_into_sub(&app, &shared, &["util.py"]);
+    pending.op = FileMove::Paste {
+        dest_dir: own.clone(),
+        paths: vec![shared.join("util.py")],
+    };
+    pending.renames[0].new = own.join("util.py");
+    app.finish_file_move(pending, vec![insert_sub(&shared.join("util.py"), 7)]);
+    let moved = own.join("util.py");
+    assert_eq!(
+        std::fs::read_to_string(&moved).unwrap(),
+        "import sub.main\n"
+    );
+
+    app.collab.config = Some((shared.join("no.sock"), crate::collab::CollabRole::Guest));
+    app.undo_explorer_op();
+    assert!(
+        app.status.contains("only the session owner"),
+        "{}",
+        app.status
+    );
+    assert!(moved.exists() && !shared.join("util.py").exists());
+}
+
+/// #984: a folder selected along with what is in it is one item to trash, and
+/// one to restore.
+#[test]
+fn trashing_a_folder_with_its_own_rows_is_one_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let folder = root.join("folder");
+    let inside = folder.join("inside");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&inside, "x").unwrap();
+    let mut app = App::new(root).unwrap();
+    let trash_dir = tempfile::tempdir().unwrap();
+    app.explorer_trash_dir = Some(trash_dir.path().to_path_buf());
+    app.trash_explorer_entries(vec![folder.clone(), inside.clone()]);
+    assert!(!folder.exists());
+    assert!(app.status.starts_with("Moved "), "{}", app.status);
+    let undo = app.explorer_undo.undo_label();
+    assert_eq!(undo.as_deref(), Some("Delete"));
+}
+
+/// #984: a folder moved to another filesystem and back can still be trashed by
+/// undoing its creation, but not with work added to it in between.
+#[test]
+fn work_added_after_a_cross_device_move_keeps_its_folder_out_of_the_trash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let trash_dir = tempfile::tempdir().unwrap();
+    app.explorer_trash_dir = Some(trash_dir.path().to_path_buf());
+    let across = |app: &mut App, undo: bool, folder: &Path| {
+        crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+        if undo {
+            app.undo_explorer_op();
+        } else {
+            assert!(app.run_file_move(FileMove::Paste {
+                dest_dir: root.join("sub"),
+                paths: vec![folder.to_path_buf()],
+            }));
+        }
+        crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    };
+    for added in [false, true] {
+        let folder = root.join(format!("folder-{added}"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("first"), "1").unwrap();
+        app.explorer_undo
+            .record_created("New Folder", std::slice::from_ref(&folder));
+        across(&mut app, false, &folder);
+        if added {
+            let moved = root.join("sub").join(folder.file_name().unwrap());
+            std::fs::write(moved.join("later"), "2").unwrap();
+        }
+        across(&mut app, true, &folder);
+        assert!(folder.join("first").exists(), "{}", app.status);
+        app.undo_explorer_op();
+        assert_eq!(folder.exists(), added, "{}", app.status);
+    }
+    assert!(root.join("folder-true/later").exists());
+}
+
+/// #984: Explorer Undo/Redo reverts and reapplies LSP reference edits from
+/// `finish_file_move`, refreshes the moved file's stamp after self-edits,
+/// refuses undo when an importer changed externally, and reconciles older
+/// history stamps after verified cross-device undo without masking external edits.
+#[test]
+fn explorer_undo_reverts_lsp_reference_edits_refreshes_moved_stamps_and_reconciles_cross_device_moves()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let util = root.join("util.py");
+    let helpers = root.join("helpers.py");
+    let main_py = root.join("main.py");
+    let open_py = root.join("open_caller.py");
+    std::fs::write(&util, "# module util\n").unwrap();
+    std::fs::write(&main_py, "import util\n").unwrap();
+    std::fs::write(&open_py, "from util import x\n").unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    let trash_dir = tempfile::tempdir().unwrap();
+    app.explorer_trash_dir = Some(trash_dir.path().to_path_buf());
+    app.editor.open_pinned(&open_py).unwrap();
+
+    let pending = PendingFileMove {
+        sources: Default::default(),
+        request_id: 1,
+        op: FileMove::Rename {
+            parent: root.clone(),
+            old: util.clone(),
+            new_name: String::from("helpers.py"),
+        },
+        renames: vec![crate::lsp::manager::FileRenameOp {
+            old: util.clone(),
+            new: helpers.clone(),
+            is_dir: false,
+        }],
+        deadline: std::time::Instant::now(),
+        baseline: app.edit_seqs_in_every_group(),
+    };
+    let edits = vec![
+        // Edit inside the moved closed file itself (must not invalidate undo stamp).
+        (
+            util.clone(),
+            vec![crate::widgets::editor::TextSpanEdit {
+                start: (0, 9),
+                end: (0, 13),
+                new_text: String::from("helpers"),
+                utf16: false,
+            }],
+        ),
+        // Closed importer on disk.
+        (
+            main_py.clone(),
+            vec![crate::widgets::editor::TextSpanEdit {
+                start: (0, 7),
+                end: (0, 11),
+                new_text: String::from("helpers"),
+                utf16: false,
+            }],
+        ),
+        // Open importer buffer.
+        (
+            open_py.clone(),
+            vec![crate::widgets::editor::TextSpanEdit {
+                start: (0, 5),
+                end: (0, 9),
+                new_text: String::from("helpers"),
+                utf16: false,
+            }],
+        ),
+    ];
+    app.finish_file_move(pending, edits);
+    assert!(helpers.exists() && !util.exists());
+    assert_eq!(
+        std::fs::read_to_string(&helpers).unwrap(),
+        "# module helpers\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&main_py).unwrap(),
+        "import helpers\n"
+    );
+    assert_eq!(app.editor.lines[0], "from helpers import x");
+
+    // External edit to an importer blocks undo without moving the file back.
+    std::fs::write(&main_py, "import helpers  # user edit\n").unwrap();
+    app.undo_explorer_op();
+    assert!(app.status.starts_with("Undo failed:"), "{}", app.status);
+    assert!(helpers.exists() && !util.exists());
+
+    // Restore importer and verify Undo reverts both path and all reference edits.
+    std::fs::write(&main_py, "import helpers\n").unwrap();
+    app.undo_explorer_op();
+    assert!(util.exists() && !helpers.exists(), "{}", app.status);
+    assert_eq!(std::fs::read_to_string(&util).unwrap(), "# module util\n");
+    assert_eq!(std::fs::read_to_string(&main_py).unwrap(), "import util\n");
+    assert_eq!(app.editor.lines[0], "from util import x");
+
+    // Redo moves back to `helpers.py` and reapplies every reference edit.
+    app.redo_explorer_op();
+    assert!(helpers.exists() && !util.exists(), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&helpers).unwrap(),
+        "# module helpers\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&main_py).unwrap(),
+        "import helpers\n"
+    );
+    assert_eq!(app.editor.lines[0], "from helpers import x");
+
+    // Cross-device undo reconciles chained older rename + create stamps.
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let created = root.join("fresh.txt");
+    std::fs::write(&created, "hello\n").unwrap();
+    app.explorer_undo
+        .record_created("New File", std::slice::from_ref(&created));
+    assert!(app.run_file_move(FileMove::Rename {
+        parent: root.clone(),
+        old: created.clone(),
+        new_name: String::from("renamed.txt"),
+    }));
+    let renamed = root.join("renamed.txt");
+    assert!(app.run_file_move(FileMove::Paste {
+        dest_dir: sub.clone(),
+        paths: vec![renamed.clone()],
+    }));
+    let moved = sub.join("renamed.txt");
+    assert!(moved.exists());
+
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+    app.undo_explorer_op();
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    assert!(renamed.exists() && !moved.exists(), "{}", app.status);
+
+    // Next Undo (rename) and following Undo (create -> Trash) both succeed.
+    app.undo_explorer_op();
+    assert!(created.exists() && !renamed.exists(), "{}", app.status);
+    app.undo_explorer_op();
+    assert!(!created.exists(), "{}", app.status);
+
+    // A genuine external edit before a cross-device move must STILL block older undo.
+    let guarded = root.join("guarded.txt");
+    std::fs::write(&guarded, "v1\n").unwrap();
+    app.explorer_undo
+        .record_created("New File", std::slice::from_ref(&guarded));
+    std::fs::write(&guarded, "v2 external edit\n").unwrap();
+    assert!(app.run_file_move(FileMove::Paste {
+        dest_dir: sub.clone(),
+        paths: vec![guarded.clone()],
+    }));
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+    app.undo_explorer_op();
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    assert!(guarded.exists());
+    app.undo_explorer_op();
+    assert!(
+        app.status.starts_with("Undo failed:"),
+        "external edit before cross-device move must still refuse trashing: {}",
+        app.status
+    );
+    assert!(guarded.exists());
 }

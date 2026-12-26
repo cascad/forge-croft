@@ -206,7 +206,7 @@ impl App {
     /// entry under the caret is skipped, so repeating the command walks the
     /// list. Works from the terminal pane too, which is the point after a
     /// build: the caret jumps into the editor at the message's position.
-    pub(super) fn go_to_problem(&mut self, forward: bool) {
+    pub(super) fn go_to_problem(&mut self, forward: bool, current_file: bool) {
         use crate::lsp::manager::DiagnosticSeverity;
         let here = self.editor.path.clone();
         let cur = (self.editor.cursor_row as u32, self.editor.cursor_col as u32);
@@ -216,22 +216,28 @@ impl App {
         // into characters, so ordering by converted columns reshuffled a
         // file once it opened, and a step from the remembered entry then
         // passed over the rows that had moved ahead of it.
-        for g in self.problems.groups() {
-            for item in &g.items {
-                // Compare in characters, as the caret counts: an LSP column
-                // is UTF-16, and only the open file's text is at hand.
-                let ccol = if item.col_utf16 && here.as_ref() == Some(&g.path) {
-                    self.editor
-                        .utf16_col_to_char_pub(item.line as usize, item.col)
-                        as u32
-                } else {
-                    item.col
-                };
-                list.push((g.path.clone(), item.clone(), ccol));
+        for (g, item) in self.problems.matching_items() {
+            if current_file && here.as_ref() != Some(&g.path) {
+                continue;
             }
+            // Compare in characters, as the caret counts: an LSP column
+            // is UTF-16, and only the open file's text is at hand.
+            let ccol = if item.col_utf16 && here.as_ref() == Some(&g.path) {
+                self.editor
+                    .utf16_col_to_char_pub(item.line as usize, item.col) as u32
+            } else {
+                item.col
+            };
+            list.push((g.path.clone(), item.clone(), ccol));
         }
         if list.is_empty() {
-            self.status = String::from("No problems");
+            self.status = String::from(if current_file {
+                "No matching problems in this file"
+            } else if self.problems.total_count() != 0 {
+                "No problems match the current filter"
+            } else {
+                "No problems"
+            });
             return;
         }
         let key = |e: &(PathBuf, crate::widgets::problems::ProblemItem, u32)| {
@@ -312,6 +318,7 @@ impl App {
                 }
             }
         };
+        self.problems.reveal_problem(&path, &item);
         self.last_problem_jump = Some((
             path.clone(),
             item.line,
@@ -344,9 +351,10 @@ impl App {
     }
 
     pub(super) fn open_at(&mut self, path: &Path, row: usize, col: usize) -> Result<()> {
-        self.hover_popup = None;
-        self.hover_diagnostic = None;
+        self.hover.popup = None;
+        self.hover.diagnostic = None;
         self.editor.open_preview(path)?;
+        self.sync_symbol_views();
         self.sync_open_file_poll_mtime();
         self.place_caret_at(row, col);
         Ok(())
@@ -638,13 +646,8 @@ impl App {
         self.status = String::from("No closed tabs to reopen");
     }
 
-    /// Split the editor into two side-by-side columns (`Cmd+\`). The new
-    /// group duplicates the active file (re-opens its path, copies the
-    /// cursor/scroll position) and takes focus, landing in the right
-    /// column. No-op if already split or the active tab has no path on
-    /// disk (a blank/unsaved buffer has nothing to mirror).
-    /// "Split Editor Right": split the active group side by side, the new
-    /// focused duplicate to the right. The default split, on `Cmd+\`.
+    /// Split the active group to the right (Cmd+backslash). The focused
+    /// pane starts at the same position in the same live document.
     pub(super) fn split_editor(&mut self) {
         self.split_editor_dir(editor_layout::SplitDir::Horizontal, true);
     }
@@ -655,21 +658,20 @@ impl App {
     /// `new_after` whether the NEW group sits after the existing one (right /
     /// below) or before it (left / above) — the four VS Code Split commands:
     /// Right = (H, after), Left = (H, before), Down = (V, after), Up = (V,
-    /// before). Splitting is offered only from an unsplit editor for now.
+    /// before). Every split takes focus in the new group.
     pub(super) fn split_editor_dir(&mut self, dir: editor_layout::SplitDir, new_after: bool) {
+        // A third group may be opened between an edit and the next tick.
+        self.sync_symbol_views();
         let Some(path) = self.editor.path.clone() else {
             self.status = String::from("Cannot split: save the file first");
             return;
         };
-        // A fresh EditorTabs starts blank-initial; `open_preview` reuses
-        // that placeholder tab so the new group holds exactly the file
-        // (not a stray blank tab beside it). Opening it as the PREVIEW
-        // slot - not pinned - means the next file the user opens in this
-        // column swaps straight into it (clean "left = A, right = B"
-        // comparison) rather than stacking a second tab. Editing or
-        // double-clicking pins it, as everywhere else.
+        // An untouched duplicate starts as the preview so opening a
+        // second file replaces it. A dirty view must stay pinned.
         let mut group = EditorTabs::default();
-        if group.open_preview(&path).is_err() {
+        if self.editor.split_text() && !self.symbol_path_is_live(&path) {
+            group.open_split(&mut self.editor);
+        } else if group.open_preview(&path).is_err() {
             self.status = String::from("Cannot split: failed to open file");
             return;
         }
@@ -730,6 +732,10 @@ impl App {
                 self.editor = self.editor_layout.refocus_to_dfs(reduced, target);
                 self.editor.receive_moved(moved);
                 if source_emptied {
+                    // The marks its last tab left go before the group does,
+                    // as `collapse_split_if_empty` does; after the push, so
+                    // the moved tab's own marks still count as held.
+                    self.settle_bookmarks();
                     self.editor_layout
                         .prune_blank_inactive(|t| t.is_blank_initial());
                 }
@@ -837,9 +843,10 @@ impl App {
         let active = self.editor_layout.active_dfs_index();
         let inactive_idx = if dfs > active { dfs - 1 } else { dfs };
         if let Some(group) = self.editor_layout.inactive_groups_mut().nth(inactive_idx) {
-            // A PDF page step is a synchronous rasterise, so a background
-            // split's PDF coalesces a wheel burst exactly like the focused one
-            // (see wheel_pdf_page), stamped after the render.
+            // A background split's PDF coalesces a wheel burst exactly like
+            // the focused one (see wheel_pdf_page): the step asks for a page
+            // that a background job draws (#2824), and the cooldown is
+            // stamped when the step is asked for, not when it lands.
             let ed = group.active_editor_mut();
             let pdf_doc = (ed.diff.is_none() && ed.pdf_page().is_some()).then(|| ed.path.clone());
             if let Some(doc) = pdf_doc {
@@ -854,6 +861,16 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Re-resolve `.editorconfig` for every open tab across every split group (#992).
+    pub(super) fn refresh_open_tabs_editorconfig(&mut self) -> bool {
+        let mut changed = false;
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            changed |= group.refresh_editorconfig_all();
+        }
+        self.sync_editorconfig_poll_mtimes();
+        changed
     }
 
     /// Move keyboard focus to the editor group in the given physical
@@ -882,7 +899,9 @@ impl App {
         }
         let current = std::mem::take(&mut self.editor);
         self.editor = self.editor_layout.refocus_to_dfs(current, target);
+        self.sync_symbol_views();
         self.focus_pane(Pane::Editor);
+        self.sync_run_debug_if_file_changed();
     }
 
     /// The seam (if any) the cell `(col, row)` lands on, using the same
@@ -927,6 +946,7 @@ impl App {
         // group's border. (No `focus_pane` so this is safe to call from
         // any close path without re-poking the cursor mid-frame.)
         self.sync_focus_flags();
+        self.sync_run_debug_if_file_changed();
     }
 
     /// VS Code "Move into New Window": open the tab at `idx` in a brand-new
@@ -980,7 +1000,7 @@ impl App {
         };
         // A new OS window only exists where croft can talk to a window server:
         // the local machine. Over SSH croft runs on the headless host.
-        if self.is_remote {
+        if self.session.is_remote {
             self.status = String::from("New Window: not available over SSH");
             return false;
         }
@@ -1013,20 +1033,11 @@ impl App {
         self.open_list_picker(picker, "No open tabs");
     }
 
-    /// Keep symbol tabs (#369) and the other tabs of their files in step.
-    /// Runs once per tick; returns true when anything visible changed.
-    ///
-    /// A symbol tab holds the whole file, as a split does, and like a split
-    /// it is a buffer of its own. So the tabs of a file that has a symbol tab
-    /// MIRROR each other here: the one edited since the last pass (the
-    /// focused one first, when several were) is copied into the rest, and
-    /// saving any of them clears the dirty dot on all. A file that is live in
-    /// a collab session is left to the session, which converges its panes
-    /// already. Then each symbol tab follows the edit so its clip stays on
-    /// its symbol, and closes once the symbol is gone (or, holding unsaved
-    /// text no whole-file tab holds, turns into a tab of the whole file).
+    /// Keep whole-file splits (#1020) and symbol tabs (#369) in step.
+    /// Called around editor gestures and saves and on each tick. A live
+    /// collab session takes care of its own replicas.
     pub(crate) fn sync_symbol_views(&mut self) -> bool {
-        let paths = self.symbol_view_paths();
+        let paths = self.shared_buffer_paths();
         if paths.is_empty() {
             return false;
         }
@@ -1037,6 +1048,71 @@ impl App {
             }
         }
         changed | self.follow_symbol_views()
+    }
+
+    /// One entry for each shared document and for each symbol view,
+    /// even if it is now the only open view of that file.
+    pub(super) fn shared_buffer_paths(&self) -> Vec<PathBuf> {
+        if self.editor_layout.leaf_count() == 1 {
+            return self.symbol_view_paths();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut shared = Vec::new();
+        for ed in self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| &g.editors)
+        {
+            if let Some(path) = &ed.path
+                && (ed.symbol_view.is_some() || (ed.split_text() && !seen.insert(path)))
+                && !shared.contains(path)
+            {
+                shared.push(path.clone());
+            }
+        }
+        shared
+    }
+
+    /// Pick the view edited since the last pass, including a save that
+    /// changed only the disk stamp. A new view has no previous revision.
+    /// Prefer the live dirty copy over one just opened from disk. Two
+    /// independently changed copies must never overwrite each other.
+    fn sync_split_group(members: &mut [(bool, &mut crate::widgets::editor::Editor)]) -> bool {
+        if members.len() < 2
+            || members
+                .iter()
+                .all(|(_, e)| e.split_changed() == Some(false))
+        {
+            return false;
+        }
+        let source = members
+            .iter()
+            .position(|(_, e)| e.split_changed() == Some(true))
+            .or_else(|| members.iter().position(|(_, e)| e.dirty))
+            .or_else(|| {
+                members
+                    .iter()
+                    .position(|(_, e)| e.split_changed().is_some())
+            })
+            .or_else(|| {
+                members
+                    .iter()
+                    .position(|(_, e)| e.undo_history_size().0 > 0)
+            })
+            .unwrap_or(0);
+        let (_, src) = &members[source];
+        if members.iter().enumerate().any(|(i, (_, ed))| {
+            i != source && ed.dirty && ed.split_changed() != Some(false) && !ed.same_document(src)
+        }) {
+            return false;
+        }
+        let (before, rest) = members.split_at_mut(source);
+        let ((_, src), after) = rest.split_first_mut().unwrap();
+        for (_, ed) in before.iter_mut().chain(after) {
+            ed.sync_split_from(src);
+        }
+        src.mark_split_current();
+        true
     }
 
     /// Every path some symbol tab shows, once each.
@@ -1058,7 +1134,7 @@ impl App {
     /// A file live in a collab session: its tabs follow the session, not
     /// each other, so [`Self::sync_symbol_views`] leaves them alone.
     pub(super) fn symbol_path_is_live(&self, path: &Path) -> bool {
-        self.collab.as_ref().is_some_and(|session| {
+        self.collab.session.as_ref().is_some_and(|session| {
             collab_file_key(&self.tree.root, path).is_some_and(|f| session.is_live(&f))
         })
     }
@@ -1081,6 +1157,10 @@ impl App {
             .filter(|(_, ed)| ed.path.as_deref() == Some(path) && !ed.has_non_text_view())
             .collect();
         members.sort_by_key(|(focused, _)| !*focused);
+        if !members.iter().any(|(_, ed)| ed.symbol_view.is_some()) {
+            members.retain(|(_, ed)| ed.split_text());
+            return Self::sync_split_group(&mut members);
+        }
         let settled = members
             .iter()
             .all(|(_, ed)| ed.mirror_seq == Some(ed.edit_seq));
@@ -1598,7 +1678,7 @@ impl App {
     /// the open tabs of every editor group (`file:line  text of the line`),
     /// Enter jumps to it. Only the file a tab shows counts: the marks a tab
     /// still holds for a file it showed earlier are not of an open file.
-    pub(super) fn open_bookmark_picker(&mut self) {
+    pub(super) fn open_bookmark_picker(&mut self, include_closed: bool) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let root = self.tree.root.clone();
         // The focused group first, so a mark it shares with another group
@@ -1636,6 +1716,47 @@ impl App {
                 }
             }
         }
+        // A file no tab shows any more keeps its marks (a closed tab hands
+        // them to the App): list them too, with the text now on disk, and
+        // let Enter open the file at the line.
+        if include_closed {
+            self.settle_bookmarks();
+        }
+        let shown: std::collections::HashSet<PathBuf> =
+            found.iter().map(|(t, _)| t.path.clone()).collect();
+        let mut closed: Vec<(PathBuf, std::collections::BTreeSet<usize>)> = self
+            .all_bookmarks()
+            .into_iter()
+            .filter(|(path, _)| include_closed && !shown.contains(path))
+            .collect();
+        closed.sort();
+        for (path, set) in closed {
+            // Read as the editor would open it (its size cap, byte-order
+            // mark and declared encoding); a file it could not open has no
+            // row to offer. Only the marked lines are kept.
+            let Some(text) = crate::widgets::editor::read_text_for_listing(&path) else {
+                continue;
+            };
+            let mut wanted = set.iter().copied().peekable();
+            for (i, l) in text.lines().enumerate() {
+                // Marks are 1-based lines; one past the file's end is gone.
+                while wanted.next_if(|&w| w < i + 1).is_some() {}
+                if wanted.next_if(|&w| w == i + 1).is_some() {
+                    found.push((
+                        BookmarkTarget {
+                            group: active,
+                            tab: usize::MAX,
+                            path: path.clone(),
+                            line: i + 1,
+                        },
+                        l.trim().chars().take(80).collect(),
+                    ));
+                }
+                if wanted.peek().is_none() {
+                    break;
+                }
+            }
+        }
         found.sort_by(|(a, _), (b, _)| (&a.path, a.line).cmp(&(&b.path, b.line)));
         self.pending_bookmarks.clear();
         let mut rows = Vec::with_capacity(found.len());
@@ -1669,8 +1790,8 @@ impl App {
             let current = std::mem::take(&mut self.editor);
             self.editor = self.editor_layout.refocus_to_dfs(current, group);
         }
-        self.hover_popup = None;
-        self.hover_diagnostic = None;
+        self.hover.popup = None;
+        self.hover.diagnostic = None;
         let same_tab = self.editor.editors.get(tab).is_some_and(|ed| {
             ed.path.as_deref() == Some(path.as_path())
                 && !ed.has_non_text_view()
@@ -1795,6 +1916,7 @@ impl App {
         };
         self.status = bulk_close_status(closed, removed, unsaved);
         self.poke_cursor();
+        self.return_focus_for_closed_edit_waits();
     }
 
     /// Cmd+K →, tab context "Close to the Right" and View: Close Editors to
@@ -1816,6 +1938,7 @@ impl App {
         };
         self.status = bulk_close_status(closed, removed, unsaved);
         self.poke_cursor();
+        self.return_focus_for_closed_edit_waits();
     }
 
     /// Cmd+K ⇧P, tab context "Keep Open" and View: Keep Editor (#852):
@@ -1860,6 +1983,49 @@ impl App {
         self.toggle_tab_pin(idx);
     }
 
+    /// Close All keeps at least one view of each unsaved document. Drop
+    /// redundant unpinned splits before the normal dirty-tab guard runs.
+    /// Prefer a pinned view, then a view in the focused group. Conflicting
+    /// copies, previews and symbol tabs stay under the normal guard.
+    fn close_duplicate_splits(&mut self) -> usize {
+        if !self.editor_layout.is_split() {
+            return 0;
+        }
+        self.sync_symbol_views();
+        let mut redundant = std::collections::HashSet::new();
+        let mut keep = std::collections::HashMap::new();
+        let mut views: Vec<_> = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| &g.editors)
+            .filter(|ed| ed.split_text() && ed.dirty)
+            .collect();
+        views.sort_by_key(|ed| !ed.pinned);
+        for ed in views {
+            let Some(path) = ed.path.as_ref() else {
+                continue;
+            };
+            let first = keep.entry(path).or_insert(ed);
+            if !ed.pinned
+                && first.tab_id != ed.tab_id
+                && first.same_document(ed)
+                && !self.symbol_path_is_live(path)
+            {
+                redundant.insert(ed.tab_id);
+            }
+        }
+        if !redundant.is_empty() {
+            for tabs in self.editor_layout.all_groups_mut(&mut self.editor) {
+                for idx in (0..tabs.tab_count()).rev() {
+                    if redundant.contains(&tabs.editors[idx].tab_id) {
+                        tabs.close_tab(idx);
+                    }
+                }
+            }
+        }
+        redundant.len()
+    }
+
     /// Cmd+K W / tab context "Close All" / View: Close All Editors (#852):
     /// close every tab in EVERY editor group, not just the focused one,
     /// collapsing any split back to a single blank pane. A side-by-side
@@ -1874,11 +2040,12 @@ impl App {
     /// away then. The closed tabs are recorded for Reopen Closed Editor, the
     /// focused group's last so they are the first to come back.
     pub(super) fn close_all_tabs(&mut self) {
+        let duplicates = self.close_duplicate_splits();
         let groups = self.editor_layout.inactive_groups();
         let (records, unsaved) =
             bulk_close_records(groups.flat_map(|g| &g.editors).chain(&self.editor.editors));
         self.push_closed_tabs(records);
-        let mut removed = self.editor.close_all();
+        let mut removed = duplicates + self.editor.close_all();
         if self.editor_layout.is_split() {
             let mut emptied = Vec::new();
             let mut any_kept = !self.editor.is_blank_initial();
@@ -1908,6 +2075,7 @@ impl App {
         };
         self.status = bulk_close_status(closed, removed, unsaved);
         self.poke_cursor();
+        self.return_focus_for_closed_edit_waits();
     }
 
     /// Close every saved (non-dirty) editor tab, keeping any with unsaved
@@ -1930,6 +2098,117 @@ impl App {
         };
         self.poke_cursor();
         self.collapse_split_if_empty();
+        self.return_focus_for_closed_edit_waits();
+    }
+
+    /// Locate an open dirty plain-text buffer tab matching `path` across all
+    /// editor groups, returning `(group_dfs_index, tab_index)`.
+    fn find_dirty_buffer_tab(&self, path: &Path) -> Option<(usize, usize)> {
+        let active_dfs = self.editor_layout.active_dfs_index();
+        if let Some(tab) = self.editor.find_buffer_tab(path)
+            && self.editor.editors[tab].dirty
+        {
+            return Some((active_dfs, tab));
+        }
+        for dfs in 0..self.editor_layout.leaf_count() {
+            if dfs == active_dfs {
+                continue;
+            }
+            if let Some(group) = self.editor_layout.group_ref_at_dfs(dfs)
+                && let Some(tab) = group.find_buffer_tab(path)
+                && group.editors[tab].dirty
+            {
+                return Some((dfs, tab));
+            }
+        }
+        None
+    }
+
+    fn side_target_group(&self) -> usize {
+        let synth = ratatui::layout::Rect::new(0, 0, 10_000, 10_000);
+        self.editor_layout
+            .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Right)
+            .or_else(|| {
+                self.editor_layout
+                    .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Left)
+            })
+            .unwrap_or_else(|| {
+                let active = self.editor_layout.active_dfs_index();
+                let count = self.editor_layout.leaf_count();
+                (active + 1) % count
+            })
+    }
+
+    /// Open `path` in an adjacent editor group, creating a right-hand split if
+    /// the editor is currently unsplit (VS Code's "Open to the Side", #1028).
+    /// When `path` already has an unsaved buffer open, moves or focuses that
+    /// live buffer instead of loading a stale disk copy beside it.
+    pub(super) fn open_file_to_side(&mut self, path: PathBuf) {
+        if let Some((dirty_dfs, dirty_tab)) = self.find_dirty_buffer_tab(&path) {
+            if self.editor_layout.is_split() {
+                let target = self.side_target_group();
+                if self.editor_layout.active_dfs_index() != dirty_dfs {
+                    let current = std::mem::take(&mut self.editor);
+                    self.editor = self.editor_layout.refocus_to_dfs(current, dirty_dfs);
+                }
+                self.editor.select(dirty_tab);
+                self.editor.pin_active();
+                if dirty_dfs != target && self.editor.tab_count() > 1 {
+                    self.move_active_editor_to_group(Some(target), editor_layout::Dir::Right);
+                } else {
+                    self.focus_pane(Pane::Editor);
+                }
+            } else {
+                self.editor.select(dirty_tab);
+                self.editor.pin_active();
+                if self.editor.tab_count() > 1 {
+                    self.move_active_editor_to_group(None, editor_layout::Dir::Right);
+                } else {
+                    self.focus_pane(Pane::Editor);
+                }
+            }
+            self.sync_run_debug_if_file_changed();
+            self.sync_open_file_poll_mtime();
+            self.status = self.editor.status.clone();
+            return;
+        }
+        if self.editor_layout.is_split() {
+            let target = self.side_target_group();
+            let active = self.editor_layout.active_dfs_index();
+            if active != target {
+                let current = std::mem::take(&mut self.editor);
+                self.editor = self.editor_layout.refocus_to_dfs(current, target);
+            }
+            if let Err(e) = self.editor.open_pinned(&path) {
+                let current = std::mem::take(&mut self.editor);
+                self.editor = self.editor_layout.refocus_to_dfs(current, active);
+                self.status = format!("Error: {e}");
+                return;
+            }
+        } else if self.editor.path.as_ref() == Some(&path)
+            && self.editor.diff.is_none()
+            && self.editor.symbol_view.is_none()
+        {
+            // Splitting the current document also preserves its view position.
+            self.split_editor();
+            if !self.editor_layout.is_split() {
+                return;
+            }
+            self.editor.pin_active();
+        } else {
+            let mut group = EditorTabs::default();
+            if let Err(e) = group.open_pinned(&path) {
+                self.status = format!("Error: {e}");
+                return;
+            }
+            let existing = std::mem::replace(&mut self.editor, group);
+            self.editor_layout
+                .split_active(existing, editor_layout::SplitDir::Horizontal, true);
+        }
+        self.sync_run_debug_if_file_changed();
+        self.sync_open_file_poll_mtime();
+        self.status = self.editor.status.clone();
+        self.focus_pane(Pane::Editor);
     }
 
     /// Copy `path` (an editor tab's absolute path) to the system clipboard via
@@ -1947,9 +2226,48 @@ impl App {
     /// the workspace) fall back to the absolute path so the clipboard never
     /// holds a misleading `../../` walk or an empty string.
     pub(super) fn copy_relative_path_to_clipboard(&mut self, path: PathBuf) {
-        let text = relative_clipboard_text(&path, self.workspace_root());
+        let root = self
+            .roots
+            .owning_root(&path)
+            .unwrap_or_else(|| self.workspace_root());
+        let text = relative_clipboard_text(&path, root);
         let landing = self.copy_where_pasted(&text);
         self.status = format!("Copied relative path: {text}{}", landing.note());
+    }
+
+    /// Copy one or more Explorer paths to the clipboard, newline-joined when
+    /// multiple entries are selected (#1028).
+    pub(super) fn copy_paths_to_clipboard(&mut self, paths: Vec<PathBuf>, relative: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1 {
+            let path = paths.into_iter().next().unwrap();
+            if relative {
+                self.copy_relative_path_to_clipboard(path);
+            } else {
+                self.copy_path_to_clipboard(path);
+            }
+            return;
+        }
+        let joined: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                if relative {
+                    let root = self
+                        .roots
+                        .owning_root(p)
+                        .unwrap_or_else(|| self.workspace_root());
+                    relative_clipboard_text(p, root)
+                } else {
+                    p.display().to_string()
+                }
+            })
+            .collect();
+        let text = joined.join("\n");
+        let landing = self.copy_where_pasted(&text);
+        let kind = if relative { "relative " } else { "" };
+        self.status = format!("Copied {} {kind}paths{}", paths.len(), landing.note());
     }
 
     /// File: Reveal Active File in Explorer View (`Cmd+K E`): the active
@@ -1984,16 +2302,18 @@ impl App {
         };
     }
 
-    /// Reveal `path` in macOS Finder by spawning `open -R`, which selects the
-    /// entry inside its containing folder. Fire-and-forget: `open` hands off to
-    /// LaunchServices and returns immediately, so the TUI never blocks. Only
-    /// reachable on a local macOS session because `maybe_add_reveal_in_finder`
-    /// withholds the menu entry everywhere else; the `cfg` guard keeps the call
-    /// out of non-macOS builds entirely.
+    /// Reveal `path` in the OS file manager: `open -R` on local macOS (selects
+    /// the entry in Finder) or `xdg-open` on the containing folder on local
+    /// Linux (#1028). Fire-and-forget so the TUI never blocks. Only reachable
+    /// on local sessions because the menu and shortcuts withhold the entry over
+    /// SSH.
     pub(super) fn reveal_in_finder(&mut self, path: PathBuf) {
+        if self.session.is_remote {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
-            self.status = if std::process::Command::new("open")
+            self.status = if crate::proc::command("open")
                 .arg("-R")
                 .arg(&path)
                 .stdin(std::process::Stdio::null())
@@ -2007,7 +2327,23 @@ impl App {
                 String::from("Could not reveal in Finder")
             };
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let dir = path.parent().unwrap_or(path.as_path());
+            self.status = if crate::proc::command("xdg-open")
+                .arg(dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                String::from("Opened containing folder")
+            } else {
+                String::from("Could not open containing folder")
+            };
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = path;
         }

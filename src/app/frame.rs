@@ -26,6 +26,19 @@ pub(super) fn status_cells(s: &str) -> u16 {
     unicode_width::UnicodeWidthStr::width(s) as u16
 }
 
+/// `area` cut off at column `x`: whole if it ends by then, narrowed if it
+/// crosses it, empty if it starts there or later.
+pub(super) fn ends_before(area: Rect, x: u16) -> Rect {
+    if area.x >= x {
+        Rect::default()
+    } else {
+        Rect {
+            width: area.width.min(x - area.x),
+            ..area
+        }
+    }
+}
+
 /// Cells left blank after the status bar's last right-hand segment: none,
 /// since the language pill's rounded end already reads as an edge.
 pub(super) const STATUS_RIGHT_MARGIN: u16 = 0;
@@ -136,16 +149,120 @@ pub(super) fn git_status_spans<'a>(
 /// The longest workspace name the status bar's cap shows before it elides.
 pub(super) const WORKSPACE_CAP_MAX: usize = 24;
 
+/// Fixed-capacity stack string that spills to the heap only if formatted text
+/// exceeds `N` bytes, keeping steady-state status-bar formatting allocation-free
+/// (#2062).
+pub(super) struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+    overflow: Option<String>,
+}
+
+impl<const N: usize> StackFmt<N> {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        if let Some(ref s) = self.overflow {
+            s.as_str()
+        } else {
+            // SAFETY: only valid UTF-8 `&str` slices are written via `fmt::Write`.
+            unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+        }
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if let Some(ref mut ov) = self.overflow {
+            ov.push_str(s);
+            return Ok(());
+        }
+        if self.len + s.len() <= N {
+            self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+            self.len += s.len();
+        } else {
+            let mut ov = String::with_capacity(self.len + s.len());
+            // SAFETY: self.buf[..self.len] holds valid UTF-8 written so far.
+            ov.push_str(unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) });
+            ov.push_str(s);
+            self.overflow = Some(ov);
+        }
+        Ok(())
+    }
+}
+
+/// Paints styled slices across one status-bar row while tracking logical cell
+/// column offsets, without building a `Vec<Span>` or `Paragraph` (#2062).
+struct StatusPainter<'a> {
+    buf: &'a mut ratatui::buffer::Buffer,
+    area: Rect,
+    col: u16,
+}
+
+impl<'a> StatusPainter<'a> {
+    fn new(buf: &'a mut ratatui::buffer::Buffer, area: Rect) -> Self {
+        let area = area.intersection(buf.area);
+        Self { buf, area, col: 0 }
+    }
+
+    fn paint_str(&mut self, text: &str, style: Style) {
+        if self.area.height > 0 && self.col < self.area.width && !text.is_empty() {
+            self.buf.set_stringn(
+                self.area.x + self.col,
+                self.area.y,
+                text,
+                usize::from(self.area.width - self.col),
+                style,
+            );
+        }
+        self.col = self.col.saturating_add(status_cells(text));
+    }
+
+    fn paint_span(&mut self, span: &Span<'_>) {
+        self.paint_str(&span.content, span.style);
+    }
+
+    fn paint_spans<'b>(&mut self, spans: impl IntoIterator<Item = Span<'b>>) {
+        for span in spans {
+            self.paint_span(&span);
+        }
+    }
+
+    fn paint_usize(&mut self, n: usize, style: Style) {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        let mut v = n;
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: digits[i..] contains only ASCII '0'..='9'.
+        let s = unsafe { std::str::from_utf8_unchecked(&digits[i..]) };
+        self.paint_str(s, style);
+    }
+}
+
 /// Spans for the cap at the left edge of the status bar: the logo's `<>` in
 /// the brand orange and the workspace folder's name, on the theme's
 /// selection tint with a rounded right end. It anchors the bar the way VS
 /// Code's remote indicator does, and says which workspace this window is.
-pub(super) fn workspace_cap_spans(theme: crate::theme::Theme, name: &str) -> Vec<Span<'static>> {
+pub(super) fn workspace_cap_spans<'a>(theme: crate::theme::Theme, name: &'a str) -> [Span<'a>; 6] {
+    use std::borrow::Cow;
     let fill = theme.selection();
     let tones = StatusTones::new(theme, status_bar_bg(theme));
     // Measured in terminal cells, not chars: a wide name (`项目`) paints
     // twice its char count, and every offset after the cap counts cells.
-    let name: String = if status_cells(name) as usize > WORKSPACE_CAP_MAX {
+    let name: Cow<'a, str> = if status_cells(name) as usize > WORKSPACE_CAP_MAX {
         use unicode_width::UnicodeWidthChar;
         let mut s = String::new();
         let mut used = 0;
@@ -158,11 +275,15 @@ pub(super) fn workspace_cap_spans(theme: crate::theme::Theme, name: &str) -> Vec
             s.push(c);
         }
         s.push('\u{2026}');
-        s
+        Cow::Owned(s)
     } else {
-        name.to_string()
+        Cow::Borrowed(name)
     };
-    vec![
+    let name_style = Style::default()
+        .fg(tones.text)
+        .bg(fill)
+        .add_modifier(Modifier::BOLD);
+    [
         Span::styled(" ", Style::default().bg(fill)),
         Span::styled(
             "<>",
@@ -171,13 +292,9 @@ pub(super) fn workspace_cap_spans(theme: crate::theme::Theme, name: &str) -> Vec
                 .bg(fill)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(" {name} "),
-            Style::default()
-                .fg(tones.text)
-                .bg(fill)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" ", name_style),
+        Span::styled(name, name_style),
+        Span::styled(" ", name_style),
         Span::styled(PILL_CAP_R, Style::default().fg(fill)),
     ]
 }
@@ -231,6 +348,16 @@ pub(super) fn update_spinner_frame(elapsed_ms: u128) -> &'static str {
 }
 
 impl App {
+    /// What a side-bar or panel view draws with now: the theme and pointer
+    /// as they are this frame, and whether the view has the keyboard.
+    pub(super) fn view_cx(&self, focused: bool) -> crate::widgets::view_cx::ViewCx {
+        crate::widgets::view_cx::ViewCx {
+            theme: self.theme,
+            focused,
+            pointer: self.pointer_cell,
+        }
+    }
+
     /// Mirrors the predicate used in `App::render` to decide whether to call
     /// `frame.set_cursor_position`. Used by the post-draw overlay writer so
     /// it can re-Show the caret after the OSC-1337 image emit only when the
@@ -256,7 +383,7 @@ impl App {
         }
         // Any other pop-up has the keys: a pane's caret behind it would only
         // point at text it is not about to edit (#2669).
-        if self.popup_open() {
+        if self.popup_open() || self.thinking_popup.is_some() {
             return false;
         }
         let editor_caret = if self.editor.diff.is_some() {
@@ -269,19 +396,19 @@ impl App {
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::SourceControl
-            && self.source_control.cursor_screen_pos().is_some()
+            && self.source_control.cursor_screen_pos(true).is_some()
         {
             return true;
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Search
-            && self.search.cursor_screen_pos().is_some()
+            && self.search.cursor_screen_pos(true).is_some()
         {
             return true;
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Extensions
-            && self.extensions.cursor_screen_pos().is_some()
+            && self.extensions.cursor_screen_pos(true).is_some()
         {
             return true;
         }
@@ -295,11 +422,16 @@ impl App {
     /// own caret block in the query; no pane's caret shows there either
     /// (#2669).
     pub(super) fn quick_input_owns_caret(&self) -> bool {
-        self.theme.surfaces().is_some()
-            && (self.command_palette.is_some()
-                || self.file_finder.is_some()
-                || self.list_picker.is_some()
-                || self.input_prompt.is_some())
+        // The one-line input prompt hands the terminal's caret to its field
+        // on every theme; the other quick inputs only on a `surfaces` one.
+        self.input_prompt
+            .as_ref()
+            .is_some_and(|p| p.last_caret.is_some())
+            || (self.theme.surfaces().is_some()
+                && (self.command_palette.is_some()
+                    || self.file_finder.is_some()
+                    || self.list_picker.is_some()
+                    || self.input_prompt.is_some()))
     }
 
     /// Where the terminal's caret goes while a quick input is open: the
@@ -328,7 +460,9 @@ impl App {
     pub(super) fn cursor_visible_phase(&self) -> bool {
         // A screen reader follows the cursor; one that vanishes half the
         // time is lost half the time.
-        self.screen_reader || self.cursor_blink.visible_phase()
+        // Without `software_cursor_blink` the terminal blinks its own caret
+        // (see `sync_caret_style`), so the frame never changes to blink.
+        self.screen_reader || !self.software_cursor_blink || self.cursor_blink.visible_phase()
     }
 
     /// Croft Loch's seams: a hairline on each boundary between two surfaces,
@@ -425,6 +559,7 @@ impl App {
     /// Render the frame the terminal is sent: [`Self::render`], with every
     /// colour fitted to the terminal's depth (#1433), and no underline
     /// colour for a terminal that would misread one (#2661).
+    #[inline(never)]
     pub(super) fn render_for_terminal(&mut self, frame: &mut ratatui::Frame) {
         self.render(frame);
         self.color_depth.fit_buffer(frame.buffer_mut());
@@ -433,7 +568,37 @@ impl App {
         }
     }
 
+    /// Place the terminal's hardware cursor for this frame, mirroring the
+    /// position into `self.last_frame_cursor` so `CroftScreen` can drive cursor
+    /// placement without allocating a `ratatui::Terminal::flush` diff `Vec`.
+    pub(super) fn set_frame_cursor(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        pos: impl Into<ratatui::layout::Position>,
+    ) {
+        let p = pos.into();
+        frame.set_cursor_position(p);
+        self.last_frame_cursor = Some(p);
+    }
+
+    #[inline(never)]
     pub(super) fn render(&mut self, frame: &mut ratatui::Frame) {
+        let _turn = crate::proc::UiTurn::enter();
+        self.last_frame_cursor = None;
+        if self.show_terminal {
+            if self.terminal_session_unrestored {
+                self.restore_terminal_session();
+            }
+            let mut promoted = false;
+            for t in &mut self.terminals {
+                if t.is_deferred() && t.ensure_started().is_ok() {
+                    promoted |= t.take_promoted_needs_session_save();
+                }
+            }
+            if promoted {
+                self.save_terminal_session_if_hosted();
+            }
+        }
         // Set again by the welcome panel when it paints the button.
         self.welcome_tour_button = Rect::default();
         self.picture_cover.start_frame();
@@ -442,6 +607,7 @@ impl App {
         let mut tab_tooltip_area: Option<Rect> = None;
         let size = frame.area();
         self.last_frame_area = size;
+        self.dismiss_stale_context_menu();
         if let Some(menu) = self.context_menu.as_mut() {
             menu.localize();
         }
@@ -547,43 +713,15 @@ impl App {
         let sidebar_w = self
             .sidebar_width
             .clamp(SIDEBAR_WIDTH_MIN, max_sidebar.max(SIDEBAR_WIDTH_MIN));
-        // Persist the clamped value so subsequent drags start from where
-        // the user can actually see the splitter.
-        self.sidebar_width = sidebar_w;
-
-        // Panel Alignment = Justify spans the panel across the full content
-        // width (under the side bar): carve it off the bottom of `main` BEFORE
-        // the horizontal chrome split, so the side bars sit above it.
-        let justify_panel = self.show_terminal
-            && !self.terminal_maximized
-            && osk_h == 0
-            && self.panel_alignment == PanelAlignment::Justify;
-        let (chrome_area, justify_terminal) = if justify_panel {
-            let total_h = main_area.height;
-            let max_h = total_h
-                .saturating_sub(EDITOR_HEIGHT_MIN)
-                .max(TERMINAL_HEIGHT_MIN);
-            let term_h = self
-                .terminal_height
-                .unwrap_or(total_h / 3)
-                .clamp(TERMINAL_HEIGHT_MIN, max_h);
-            self.terminal_height = Some(term_h);
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(EDITOR_HEIGHT_MIN),
-                    Constraint::Length(term_h),
-                ])
-                .split(main_area);
-            (rows[0], Some(rows[1]))
-        } else {
-            (main_area, None)
-        };
+        // Clamp only this frame's rendered width, not `self.sidebar_width`: a
+        // transient narrow terminal (tmux split, resize drag, portrait phone)
+        // must not permanently collapse the user's preferred sidebar width
+        // (#1139).
 
         // Pure horizontal split of the workspace chrome (honors activity-bar
         // visibility, side bar position, and the secondary side bar).
         let chrome = compute_chrome_layout(
-            chrome_area,
+            main_area,
             self.activity_bar_visible,
             self.show_tree,
             self.secondary_side_bar_visible,
@@ -591,42 +729,15 @@ impl App {
             sidebar_w,
             SECONDARY_SIDEBAR_WIDTH,
         );
-        let activity_area = chrome.activity;
-        let side_area = chrome.primary_side;
-        let secondary_area = chrome.secondary_side;
         let right_area = chrome.right;
-        // Remember the Explorer column so the zoxide jump popup can anchor
-        // over it instead of centering on the whole frame.
-        self.last_sidebar_area = side_area;
         self.sidebar_splitter_x = chrome.sidebar_splitter_x;
         self.last_content_width = right_area.width;
-        self.last_content_height = right_area.height;
 
-        // Editor ↔ terminal split within the editor column. `terminal_band` is
-        // the full bottom strip; `terminal_area` is where the terminals draw
-        // (narrower than the band under Left/Right alignment).
-        let (editor_area, terminal_area, terminal_band) = if let Some(jt) = justify_terminal {
-            // The panel was already carved full-width from `main`; the editor
-            // fills the rest of its column and the splitter sits at the seam.
-            self.terminal_splitter_y = Some(jt.y);
-            (right_area, Some(jt), Some(jt))
-        } else if osk_h > 0 && self.focus == Pane::Terminal && self.show_terminal {
-            let zero_editor = Rect {
-                x: right_area.x,
-                y: right_area.y,
-                width: right_area.width,
-                height: 0,
-            };
-            self.terminal_splitter_y = None;
-            (zero_editor, Some(right_area), Some(right_area))
-        } else if osk_h > 0 {
-            self.terminal_splitter_y = None;
-            (right_area, None, None)
-        } else if self.show_terminal {
-            if self.terminal_maximized {
-                // Editor / welcome collapses; terminal fills the entire
-                // right column next to the Explorer. Splitter is hidden
-                // because there is nothing to drag against.
+        // Editor ↔ bottom panel split. Under Left/Right/Justify alignment
+        // (#1429), the panel extends under whichever side bar(s) lie on its
+        // extended edge(s), and those chrome columns end at the panel's top.
+        let (activity_area, side_area, secondary_area, editor_area, terminal_area) =
+            if osk_h > 0 && self.focus == Pane::Terminal && self.show_terminal {
                 let zero_editor = Rect {
                     x: right_area.x,
                     y: right_area.y,
@@ -634,42 +745,97 @@ impl App {
                     height: 0,
                 };
                 self.terminal_splitter_y = None;
-                (zero_editor, Some(right_area), Some(right_area))
-            } else {
-                let total_h = right_area.height;
-                let pinned = self.terminal_height.map(|h| {
-                    h.clamp(
-                        TERMINAL_HEIGHT_MIN,
-                        total_h
-                            .saturating_sub(EDITOR_HEIGHT_MIN)
-                            .max(TERMINAL_HEIGHT_MIN),
+                (
+                    chrome.activity,
+                    chrome.primary_side,
+                    chrome.secondary_side,
+                    zero_editor,
+                    Some(right_area),
+                )
+            } else if osk_h > 0 {
+                self.terminal_splitter_y = None;
+                (
+                    chrome.activity,
+                    chrome.primary_side,
+                    chrome.secondary_side,
+                    right_area,
+                    None,
+                )
+            } else if self.show_terminal {
+                if self.terminal_maximized {
+                    // Editor / welcome collapses; terminal fills the entire
+                    // right column next to the Explorer. Splitter is hidden
+                    // because there is nothing to drag against.
+                    let zero_editor = Rect {
+                        x: right_area.x,
+                        y: right_area.y,
+                        width: right_area.width,
+                        height: 0,
+                    };
+                    self.terminal_splitter_y = None;
+                    (
+                        chrome.activity,
+                        chrome.primary_side,
+                        chrome.secondary_side,
+                        zero_editor,
+                        Some(right_area),
                     )
-                });
-                let rows = if let Some(term_h) = pinned {
-                    self.terminal_height = Some(term_h);
-                    Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([
-                            Constraint::Min(EDITOR_HEIGHT_MIN),
-                            Constraint::Length(term_h),
-                        ])
-                        .split(right_area)
                 } else {
-                    Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-                        .split(right_area)
-                };
-                self.terminal_splitter_y = Some(rows[1].y);
-                let band = rows[1];
-                // Left/Right alignment hugs the panel to that half of the band.
-                let term = panel_band_rect(band, self.panel_alignment);
-                (rows[0], Some(term), Some(band))
-            }
-        } else {
-            self.terminal_splitter_y = None;
-            (right_area, None, None)
-        };
+                    let total_h = right_area.height;
+                    let pinned = self.terminal_height.map(|h| {
+                        h.clamp(
+                            TERMINAL_HEIGHT_MIN,
+                            total_h
+                                .saturating_sub(EDITOR_HEIGHT_MIN)
+                                .max(TERMINAL_HEIGHT_MIN),
+                        )
+                    });
+                    let rows = if let Some(term_h) = pinned {
+                        self.terminal_height = Some(term_h);
+                        Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([
+                                Constraint::Min(EDITOR_HEIGHT_MIN),
+                                Constraint::Length(term_h),
+                            ])
+                            .split(right_area)
+                    } else {
+                        Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+                            .split(right_area)
+                    };
+                    let term = panel_band_rect(
+                        main_area,
+                        right_area,
+                        rows[1].y,
+                        rows[1].height,
+                        self.panel_alignment,
+                    );
+                    self.terminal_splitter_y = Some(term.y);
+                    (
+                        clip_chrome_above_panel(chrome.activity, term),
+                        clip_chrome_above_panel(chrome.primary_side, term),
+                        clip_chrome_above_panel(chrome.secondary_side, term),
+                        rows[0],
+                        Some(term),
+                    )
+                }
+            } else {
+                self.terminal_splitter_y = None;
+                (
+                    chrome.activity,
+                    chrome.primary_side,
+                    chrome.secondary_side,
+                    right_area,
+                    None,
+                )
+            };
+        // Remember the Explorer column so the zoxide jump popup can anchor
+        // over it instead of centering on the whole frame.
+        self.last_sidebar_area = side_area;
+        self.last_panel_area = terminal_area;
+        self.last_content_height = right_area.height;
         // Centered Layout (#1585): the editor keeps its width in the middle
         // of the column and the margins stay plain background.
         let editor_area = if self.centered_layout_active() {
@@ -703,77 +869,16 @@ impl App {
                 );
             }
             let usable_area = area;
-            // Feed the render-time pointer cell to every side panel so the row
-            // under the cursor (and the remote header pills) can light up,
-            // mirroring the editor tab strip and terminal pane buttons.
-            let panel_pointer = self.pointer_cell;
-            self.tree.hover_pointer = panel_pointer;
-            self.search.hover_pointer = panel_pointer;
-            self.source_control.hover_pointer = panel_pointer;
-            self.run_debug.hover_pointer = panel_pointer;
-            self.remote.hover_pointer = panel_pointer;
-            self.outline.hover_pointer = panel_pointer;
-            self.open_editors.hover_pointer = panel_pointer;
-            self.timeline.hover_pointer = panel_pointer;
-            self.agent_lane_panel.hover_pointer = panel_pointer;
-            self.dependencies.hover_pointer = panel_pointer;
-            self.extensions.hover_pointer = panel_pointer;
-            self.testing.hover_pointer = panel_pointer;
-            self.commit_graph.hover_pointer = panel_pointer;
+            // The view drawn below is the side bar's current one, so it has
+            // the keyboard exactly when the side bar does.
+            let side_cx = self.view_cx(self.focus == Pane::Tree);
             // Explorer stacks its toggled sub-views (Open Editors / Folders /
             // Outline / Timeline / Dependencies) inside the usable strip.
             // Every other sidebar view fills it with its single activity widget.
             match self.sidebar_view {
                 SidebarView::Explorer => self.render_explorer_sections(frame, usable_area),
-                SidebarView::Search => frame.render_widget(&mut self.search, usable_area),
-                SidebarView::SourceControl => {
-                    scm_drawn = true;
-                    // The COMMITS graph section docks under the change list,
-                    // capped at half the strip (like the Explorer sub-views).
-                    // Hidden entirely while the repo empty-state hero shows.
-                    let graph_h = if self.source_control.status.in_repo {
-                        self.commit_graph
-                            .desired_height(usable_area.height)
-                            .min(usable_area.height.saturating_sub(6))
-                    } else {
-                        0
-                    };
-                    let scm_area = Rect {
-                        height: usable_area.height - graph_h,
-                        ..usable_area
-                    };
-                    self.sync_nested_repos();
-                    frame.render_widget(&mut self.source_control, scm_area);
-                    if graph_h > 0 {
-                        let graph_area = Rect {
-                            y: usable_area.y + usable_area.height - graph_h,
-                            height: graph_h,
-                            ..usable_area
-                        };
-                        self.commit_graph.has_keys = self.source_control.keys
-                            == crate::widgets::source_control::KeyStop::Commits;
-                        frame.render_widget(&mut self.commit_graph, graph_area);
-                    } else {
-                        self.commit_graph.last_area = Rect::default();
-                    }
-                }
-                SidebarView::Remote => frame.render_widget(&mut self.remote, usable_area),
-                SidebarView::RunDebug => {
-                    // Breakpoints change from many places (F9, the gutter,
-                    // the condition and logpoint editors); syncing here keeps
-                    // the list current without a refresh at each of them.
-                    self.sync_breakpoint_list();
-                    frame.render_widget(&mut self.run_debug, usable_area)
-                }
-                SidebarView::Extensions => frame.render_widget(&mut self.extensions, usable_area),
-                SidebarView::Testing => frame.render_widget(&mut self.testing, usable_area),
-                SidebarView::CodeQL => {
-                    self.codeql.focused = self.focus == Pane::Tree;
-                    let running = self.codeql_run.as_ref().map(|(_, since)| {
-                        (self.codeql_run_name.clone(), since.elapsed().as_secs())
-                    });
-                    self.codeql.set_running(running);
-                    frame.render_widget(&mut self.codeql, usable_area)
+                _ => {
+                    scm_drawn = self.render_non_explorer_sidebar(frame, &side_cx, usable_area);
                 }
             }
         }
@@ -825,35 +930,37 @@ impl App {
                 group.cell_images = cell_images;
                 group.hover_pointer = pointer;
             }
-            // Breadcrumb bar: recompute the path + symbol trail for the active
-            // file each frame so it tracks caret moves and outline updates.
-            self.editor.breadcrumbs = self.build_breadcrumbs();
-            // Sticky scroll: recompute the pinned scope headers from the top
-            // visible line each frame so they track scrolling.
-            self.editor.sticky_lines = self.build_sticky_lines();
+            // Breadcrumb bar and sticky scroll: rebuild only when their inputs
+            // (active tab, path, outline revision, caret/scroll) changed (#2062).
+            self.sync_breadcrumbs_and_sticky();
             // Multiplayer ghost carets: other participants' parked carets in
             // the active file, in their colors. The current typist's caret is
             // the live cursor, so it never ghosts; departed participants drop
             // out with the roster.
-            self.editor.ghost_carets = match self.editor.path.clone() {
-                Some(path) if !self.session_carets.is_empty() => self
-                    .session_carets
-                    .iter()
-                    .filter(|(id, parked)| {
-                        Some(**id) != self.session_typist
-                            && parked.path == path
-                            && self.session_participants.iter().any(|p| p.id == **id)
-                    })
-                    .map(|(id, parked)| (parked.row, parked.col, participant_color(*id)))
-                    .collect(),
-                _ => Vec::new(),
-            };
+            self.editor.ghost_carets.clear();
+            if !self.session_carets.is_empty() {
+                let ed = self.editor.active_editor_mut();
+                if let Some(path) = ed.path.as_deref() {
+                    let typist = self.session_typist;
+                    let participants = &self.session_participants;
+                    ed.ghost_carets.extend(
+                        self.session_carets
+                            .iter()
+                            .filter(|(id, parked)| {
+                                Some(**id) != typist
+                                    && parked.path.as_path() == path
+                                    && participants.iter().any(|p| p.id == **id)
+                            })
+                            .map(|(id, parked)| (parked.row, parked.col, participant_color(*id))),
+                    );
+                }
+            }
             // Collab peers' carets (Phase D independent viewports): same
             // ghost rendering, keyed by workspace-relative file, plus a name
             // tag while the caret is inside its fade window. The seated
             // navigator's caret wears its identity accent.
             self.editor.ghost_caret_labels.clear();
-            if !self.collab_carets.is_empty()
+            if !self.collab.carets.is_empty()
                 && let Some(active) = self
                     .editor
                     .path
@@ -861,12 +968,13 @@ impl App {
                     .and_then(|p| collab_file_key(&self.tree.root, p))
             {
                 let navigator_sites = self
-                    .pair_host
+                    .pair
+                    .host
                     .as_ref()
                     .map(|h| h.caret_sites())
                     .unwrap_or_default();
                 let now = std::time::Instant::now();
-                for (site, c) in &self.collab_carets {
+                for (site, c) in &self.collab.carets {
                     if c.file != active {
                         continue;
                     }
@@ -885,35 +993,38 @@ impl App {
             self.editor.stream_stop_line = self.stream_stop_row();
             // The navigator's comment boxes for the active file, same
             // hoisting rule (rows come from poll_pair's per-tick snapshot).
-            let author = self
-                .pair_host
-                .as_ref()
-                .map(|h| h.name().to_string())
-                .unwrap_or_default();
-            self.editor.comment_boxes = self
-                .editor
-                .path
-                .as_ref()
-                .and_then(|p| collab_file_key(&self.tree.root, p))
-                .and_then(|file| self.navigator_notes.get(&file))
-                .map(|notes| {
-                    notes
-                        .iter()
-                        .map(|(id, row, body)| crate::widgets::editor::CommentBox {
+            self.editor.comment_boxes.clear();
+            if !self.pair.navigator_notes.is_empty()
+                && let Some(file) = self
+                    .editor
+                    .path
+                    .as_ref()
+                    .and_then(|p| collab_file_key(&self.tree.root, p))
+                && let Some(notes) = self.pair.navigator_notes.get(&file)
+            {
+                let author = self
+                    .pair
+                    .host
+                    .as_ref()
+                    .map(|h| h.name())
+                    .unwrap_or_default();
+                self.editor
+                    .comment_boxes
+                    .extend(notes.iter().map(|(id, row, body)| {
+                        crate::widgets::editor::CommentBox {
                             id: *id,
                             line: *row,
-                            author: author.clone(),
+                            author: author.to_string(),
                             body: body.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                        }
+                    }));
+            }
             // Review threads (#366) join the navigator's rather than
             // replacing them: both are comments on the same lines, and a
             // reviewer reading a PR with a navigator session open wants
             // both. Appended after, so a navigator note and a review
             // comment on one line keep a stable order.
-            if let Some((path, threads)) = &self.review_boxes
+            if let Some((path, threads)) = &self.review.boxes
                 && self.editor.path.as_deref() == Some(path.as_path())
             {
                 let lines = self.editor.lines.len();
@@ -928,7 +1039,9 @@ impl App {
             }
             // Sticky notes (#367) on this file, at their re-found lines.
             self.note_box_ids.clear();
-            if let Some(file) = self.note_file_key() {
+            if !self.notes.all().is_empty()
+                && let Some(file) = self.note_file_key()
+            {
                 let lines = &self.editor.lines;
                 let boxes: Vec<(u64, String, crate::widgets::editor::CommentBox)> = self
                     .notes
@@ -953,8 +1066,8 @@ impl App {
                 }
             }
             // Pending review comments (#366) on this file, until submitted.
-            if !self.review_pending.is_empty()
-                && let Some((root, _)) = &self.review_pr
+            if !self.review.pending.is_empty()
+                && let Some((root, _)) = &self.review.pr
                 && let Some(rel) = self.editor.path.as_deref().and_then(|p| {
                     let top = self.git_worker_for_root(root).status().repo_root.clone()?;
                     p.strip_prefix(&top).ok().map(|r| {
@@ -966,7 +1079,7 @@ impl App {
                 })
             {
                 let lines = self.editor.lines.len();
-                for (i, c) in self.review_pending.iter().enumerate() {
+                for (i, c) in self.review.pending.iter().enumerate() {
                     if c.path == rel {
                         self.editor
                             .comment_boxes
@@ -979,18 +1092,22 @@ impl App {
                     }
                 }
             }
-            // A focused box that vanished (ignored elsewhere, cleared, or
-            // re-anchored away) releases the keyboard back to the buffer.
+            if let Some(id) = self.reveal_box.take() {
+                self.editor.reveal_comment_box(id);
+            }
+            self.editor.comment_waiting = self.reply_waiting;
+            // Review boxes are loaded one file at a time. Losing sight of
+            // a thread must not discard a reply while its file is hidden.
             if let Some(focus) = &self.editor.comment_focus
                 && !self.editor.comment_boxes.iter().any(|b| b.id == focus.id)
             {
-                self.editor.comment_focus = None;
+                self.editor.release_comment_focus();
             }
             for group in self.editor_layout.inactive_groups_mut() {
                 for ed in &mut group.editors {
                     ed.stream_stop_line = None;
                     ed.comment_boxes.clear();
-                    ed.comment_focus = None;
+                    ed.release_comment_focus();
                 }
             }
             // Render the editor group layout tree. The active group is hoisted
@@ -998,7 +1115,6 @@ impl App {
             // Lay the leaves out and paint each at its rect (depth-first order),
             // reporting the active group's rect so popups anchor there.
             self.editor_layout_area = editor_area;
-            let rects = self.editor_layout.leaf_rects(editor_area, EDITOR_SPLIT_MIN);
             // The layout icons sit over the right end of the editor area's top
             // row; any group's tab strip that reaches it stops short of them.
             let icons_left = if editor_area.width >= LAYOUT_ICONS_W {
@@ -1013,13 +1129,13 @@ impl App {
                     0
                 }
             };
-            if self.scrubber.is_some() && self.scrub_for != self.editor.path {
+            if self.scrub.scrubber.is_some() && self.scrub.view_for != self.editor.path {
                 self.rebuild_scrub_view();
             }
-            let paint_history = self.scrub_view.is_some();
+            let paint_history = self.scrub.view.is_some();
             let active_idx = self.editor_layout.active_dfs_index();
             let focused_area = if self.editor_layout.is_split() {
-                let mut rects = rects;
+                let mut rects = self.editor_layout.leaf_rects(editor_area, EDITOR_SPLIT_MIN);
                 // The active group carries the minimap (#1231).
                 let minimap = self.carve_minimap(rects[active_idx]);
                 if let Some((ed_rect, full_strip, _)) = minimap {
@@ -1094,7 +1210,7 @@ impl App {
             // text (#371); the tab strip stays the live one, while the breadcrumbs
             // and Outline follow the commit (see `sync_outline`).
             if paint_history
-                && let Some(view) = self.scrub_view.as_mut()
+                && let Some(view) = self.scrub.view.as_mut()
                 && self.editor.last_body.width > 0
             {
                 view.theme = self.theme;
@@ -1112,14 +1228,14 @@ impl App {
             }
             self.render_scrub_slider(frame);
             if self.focus == Pane::Editor
-                && self.completion_popup.is_some()
+                && self.completion.popup.is_some()
                 && let Some((cx, cy)) = self.editor.cursor_screen_pos()
             {
-                if let Some(popup) = self.completion_popup.as_mut() {
+                if let Some(popup) = self.completion.popup.as_mut() {
                     popup.anchor = (cx, cy);
                     popup.theme = self.theme;
                 }
-                let popup_ref = self.completion_popup.as_ref().unwrap();
+                let popup_ref = self.completion.popup.as_ref().unwrap();
                 let area = popup_ref.area_for(focused_area);
                 if area.width > 0 && area.height > 0 {
                     frame.render_widget(popup_ref, area);
@@ -1169,19 +1285,11 @@ impl App {
             self.paint_layout_icons(frame, strip_row);
         }
         crate::startup_trace::mark("editor drawn");
+        // Every tab and button of the panel starts the frame with no area,
+        // drawn or not: one that is not drawn this frame must not keep the
+        // last frame's, whose cells now belong to whatever is drawn there.
+        self.panel_hits.reset();
         if let Some(area) = terminal_area {
-            // Left/Right panel alignment narrows the terminal to one half of
-            // its band; paint the leftover strip with the editor background so
-            // the vacated cells don't ghost the previous frame.
-            if let Some(band) = terminal_band
-                && (band.width != area.width || band.x != area.x)
-            {
-                frame.render_widget(
-                    ratatui::widgets::Block::default()
-                        .style(Style::default().bg(self.theme.editor_bg())),
-                    band,
-                );
-            }
             // The panel group's tab strip (PROBLEMS / TERMINAL) takes the top
             // row; the active tab's view fills the rest. Mirrors VS Code's
             // bottom-panel tab bar.
@@ -1208,25 +1316,22 @@ impl App {
                 area
             };
             self.paint_panel_tabs(frame, strip);
-            // The render-time pointer cell, fed to the panel's views as it is
-            // to the side bar's above, so the row under the mouse lights up on
-            // every move and goes dark when the pointer leaves (#2068).
-            let panel_pointer = self.pointer_cell;
-            self.problems.hover_pointer = panel_pointer;
-            self.output.hover_pointer = panel_pointer;
-            self.ports.hover_pointer = panel_pointer;
-            self.captures.hover_pointer = panel_pointer;
+            // The panel's views draw with this frame's pointer, so the row
+            // under the mouse lights up on every move and goes dark when the
+            // pointer leaves (#2068), and with the panel's focus.
+            let panel_cx = self.view_cx(self.focus == Pane::Terminal);
             match self.bottom_panel_tab {
                 BottomPanelTab::Terminal => {
                     let n = self.terminals.len().max(1);
                     let multi = self.terminals.len() > 1;
                     let maximized = self.terminal_pane_maximized && multi;
-                    self.clear_terminal_rail();
                     // Maximize mode: the active pane owns the panel's width
                     // minus a right rail listing every terminal (VS Code's
                     // terminal-tabs list); hidden panes drop their hit rects
                     // so clicks can't phantom-match. Otherwise: even split.
-                    let cols: Vec<Rect> = if maximized {
+                    let single_col;
+                    let multi_cols: Vec<Rect>;
+                    let cols: &[Rect] = if maximized {
                         // The rail is a fixed, very narrow switcher column:
                         // icon + 4 label characters, nothing adaptive.
                         let rail_w = TERMINAL_RAIL_W.min(content.width.saturating_sub(20));
@@ -1243,7 +1348,7 @@ impl App {
                             height: content.height,
                         };
                         self.paint_terminal_rail(frame, rail);
-                        (0..n)
+                        multi_cols = (0..n)
                             .map(|i| {
                                 if i == self.active_terminal {
                                     pane
@@ -1251,7 +1356,11 @@ impl App {
                                     Rect::default()
                                 }
                             })
-                            .collect()
+                            .collect();
+                        &multi_cols
+                    } else if n == 1 {
+                        single_col = [content];
+                        &single_col
                     } else {
                         // Collapsed panes (#313) keep a one-column strip and
                         // the rest divide what is left. Read off the panes
@@ -1261,11 +1370,12 @@ impl App {
                         let collapsed: Vec<bool> = (0..n)
                             .map(|i| self.terminals.get(i).is_some_and(|t| t.collapsed))
                             .collect();
-                        Layout::default()
+                        multi_cols = Layout::default()
                             .direction(Direction::Horizontal)
                             .constraints(terminal_pane_constraints(&collapsed))
                             .split(content)
-                            .to_vec()
+                            .to_vec();
+                        &multi_cols
                     };
                     // Theme the terminal background like VS Code's integrated
                     // terminal: prefill each pane with the theme bg before the
@@ -1308,30 +1418,24 @@ impl App {
                         }
                     }
                     let show_close = multi;
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
                     // Croft Loch hangs a lone terminal's `∨ +` on the tab row,
                     // just left of the panel chevron, as VS Code does: the
                     // panel's controls then share one row instead of stepping
                     // down onto the pane, whose top edge stays a clean rule.
                     // Only when both fit between the last tab and the chevron;
                     // otherwise they keep the pane's top row.
-                    let header_slot = (crate::widgets::surface::tones(self.theme).is_some()
+                    let header_slot = (crate::theme::tones(self.theme).is_some()
                         && self.terminals.len() == 1
                         && !self.terminals[0].collapsed
                         && strip.height == 1
-                        && !self.panel_maximize_button.is_empty())
+                        && !self.panel_hits.maximize_button.is_empty())
                     .then(|| {
                         let tabs_end = [
-                            self.problems_tab_rect,
-                            self.output_tab_rect,
-                            self.terminal_tab_rect,
-                            self.ports_tab_rect,
-                            self.captures_tab_rect,
+                            self.panel_hits.problems_tab,
+                            self.panel_hits.output_tab,
+                            self.panel_hits.terminal_tab,
+                            self.panel_hits.ports_tab,
+                            self.panel_hits.captures_tab,
                         ]
                         .iter()
                         .map(|r| r.right())
@@ -1343,7 +1447,7 @@ impl App {
                         // lays that column on the chevron's own padding, so
                         // `+` sits two cells from the chevron's glyph, the
                         // same step as between `∨` and `+`.
-                        let x1 = self.panel_maximize_button.x + 1;
+                        let x1 = self.panel_hits.maximize_button.x + 1;
                         Rect::new(x0, strip.y, x1.saturating_sub(x0), 1)
                     })
                     .filter(|slot| {
@@ -1356,12 +1460,12 @@ impl App {
                         // Hidden panes still push placeholders so a button's
                         // position in each vec names its terminal index.
                         if col.width == 0 {
-                            self.terminal_add_buttons.push(Rect::default());
-                            self.terminal_profile_buttons.push(Rect::default());
-                            self.terminal_close_buttons.push(Rect::default());
-                            self.terminal_label_rects.push(Rect::default());
-                            self.terminal_collapse_buttons.push(Rect::default());
-                            self.terminal_strip_rects.push(Rect::default());
+                            self.panel_hits.add_buttons.push(Rect::default());
+                            self.panel_hits.profile_buttons.push(Rect::default());
+                            self.panel_hits.close_buttons.push(Rect::default());
+                            self.panel_hits.pane_labels.push(Rect::default());
+                            self.panel_hits.collapse_buttons.push(Rect::default());
+                            self.panel_hits.collapsed_strips.push(Rect::default());
                             continue;
                         }
                         // A collapsed pane's whole chrome is its strip: no
@@ -1369,15 +1473,15 @@ impl App {
                         // gesture it offers is the way back out.
                         if self.terminals[i].collapsed && !maximized {
                             let strip = self.paint_terminal_collapsed_strip(frame, *col, i);
-                            self.terminal_add_buttons.push(Rect::default());
-                            self.terminal_profile_buttons.push(Rect::default());
-                            self.terminal_close_buttons.push(Rect::default());
-                            self.terminal_label_rects.push(Rect::default());
-                            self.terminal_collapse_buttons.push(Rect::default());
-                            self.terminal_strip_rects.push(strip);
+                            self.panel_hits.add_buttons.push(Rect::default());
+                            self.panel_hits.profile_buttons.push(Rect::default());
+                            self.panel_hits.close_buttons.push(Rect::default());
+                            self.panel_hits.pane_labels.push(Rect::default());
+                            self.panel_hits.collapse_buttons.push(Rect::default());
+                            self.panel_hits.collapsed_strips.push(strip);
                             continue;
                         }
-                        self.terminal_strip_rects.push(Rect::default());
+                        self.panel_hits.collapsed_strips.push(Rect::default());
                         let buttons = paint_terminal_pane_buttons(
                             frame,
                             header_slot.unwrap_or(*col),
@@ -1386,13 +1490,17 @@ impl App {
                             self.theme,
                             self.pointer_cell,
                         );
-                        self.terminal_add_buttons
+                        self.panel_hits
+                            .add_buttons
                             .push(buttons.add.unwrap_or_default());
-                        self.terminal_profile_buttons
+                        self.panel_hits
+                            .profile_buttons
                             .push(buttons.profile.unwrap_or_default());
-                        self.terminal_close_buttons
+                        self.panel_hits
+                            .close_buttons
                             .push(buttons.close.unwrap_or_default());
-                        self.terminal_collapse_buttons
+                        self.panel_hits
+                            .collapse_buttons
                             .push(buttons.collapse.unwrap_or_default());
                         // Auto/manual pane label at top-left, only with 2+ panes
                         // (a lone pane needs no name). Kept clear of the buttons.
@@ -1415,8 +1523,7 @@ impl App {
                             // keep the normal pill. The marker paints even
                             // while the pane's auto-label is still empty.
                             let receiving = self.broadcast_input
-                                && (i == self.active_terminal
-                                    || !self.terminals[i].broadcast_excluded);
+                                && self.pane_receives_broadcast(i, self.active_terminal);
                             // An agent pane wears its badge in the pill
                             // (`◆ claude ◐`, #344); the badge takes the room
                             // first and the label is clipped to what is left.
@@ -1463,7 +1570,7 @@ impl App {
                                         .fg(Color::Black)
                                         .bg(Color::Rgb(r, g, b))
                                         .add_modifier(Modifier::BOLD)
-                                } else if let Some(t) = crate::widgets::surface::tones(self.theme) {
+                                } else if let Some(t) = crate::theme::tones(self.theme) {
                                     // Croft Loch names the pane with the
                                     // keyboard in the strong ink, the rest
                                     // muted, so the labels say where focus is.
@@ -1498,102 +1605,13 @@ impl App {
                                 };
                             }
                         }
-                        self.terminal_label_rects.push(label_rect);
+                        self.panel_hits.pane_labels.push(label_rect);
                     }
                 }
-                BottomPanelTab::Problems => {
-                    // The terminals are hidden behind the PROBLEMS view; drop
-                    // their hit rects so a click never phantom-matches a pane
-                    // that isn't painted (mirrors the hidden-panel reset).
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
-                    frame.render_widget(&mut self.problems, content);
-                    self.paint_panel_view_top(frame, content);
-                }
-                BottomPanelTab::Output => {
-                    self.output.sync();
-                    // Same hidden-terminal reset as PROBLEMS: the OUTPUT view
-                    // covers the panes, so their hit rects must not linger.
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
-                    frame.render_widget(&mut self.output, content);
-                    self.paint_panel_view_top(frame, content);
-                }
-                BottomPanelTab::Ports => {
-                    // Same hidden-terminal reset: the PORTS view covers the
-                    // panes, so their hit rects must not linger.
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
-                    frame.render_widget(&mut self.ports, content);
-                    self.paint_panel_view_top(frame, content);
-                }
-                BottomPanelTab::Captures => {
-                    // Same hidden-terminal reset as the PORTS arm above.
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
-                    frame.render_widget(&mut self.captures, content);
-                    self.paint_panel_view_top(frame, content);
-                }
+                _ => self.render_non_terminal_panel(frame, &panel_cx, content),
             }
         } else {
-            self.terminal_add_buttons.clear();
-            self.terminal_profile_buttons.clear();
-            self.terminal_close_buttons.clear();
-            self.terminal_focus_button = Rect::default();
-            self.panel_maximize_button = Rect::default();
-            self.terminal_label_rects.clear();
-            self.terminal_collapse_buttons.clear();
-            self.terminal_strip_rects.clear();
-            self.clear_terminal_rail();
-            self.problems_tab_rect = Rect::default();
-            self.output_tab_rect = Rect::default();
-            self.ports_tab_rect = Rect::default();
-            self.captures_tab_rect = Rect::default();
-            self.terminal_tab_rect = Rect::default();
-            // A hidden terminal must not keep stale hit rects alive, or
-            // `terminal_at_pos` would phantom-match clicks meant for
-            // whatever now occupies those cells (mirrors the SYSTEM
-            // panel's hidden-state reset).
-            for t in self.terminals.iter_mut() {
-                t.last_area = Rect::default();
-                t.redacted_on_screen = 0;
-            }
+            self.hide_terminal_panes();
             // The panel's other views likewise: their rows would take the
             // clicks, hover and right-clicks of the editor that now fills
             // their cells (#2740).
@@ -1616,21 +1634,64 @@ impl App {
         }
 
         crate::startup_trace::mark("panel drawn");
-        // Owned snapshot: the spans borrow the status, and borrowing it
-        // through scm_worker() would pin all of &self for the whole render.
-        let scm_status = self.scm_worker().status().clone();
+        // Render the on-screen keyboard band before the status bar so the
+        // status bar can borrow `&self` fields without cloning them.
+        if let Some(osk) = self.osk.as_mut() {
+            if osk_h > 0 {
+                crate::widgets::osk::render_osk(osk, outer[1], frame.buffer_mut(), self.theme);
+            } else {
+                // Collapsed (frame too short): zero the hit rect so the
+                // invisible band can't swallow clicks.
+                osk.last_area = Rect::default();
+            }
+        }
+        // A message seen for the first time is kept, in full, in the Messages
+        // output channel, and may take the whole bar until the next key or
+        // click (#1609): elided to fit, its middle was gone for good.
+        if self.status != self.status_logged {
+            self.status_logged = self.status.clone();
+            // The idle "Ready" says nothing worth the cluster's room.
+            self.status_wide = !self.status.is_empty() && self.status != "Ready";
+            if !self.status.is_empty() {
+                crate::output::push(
+                    crate::output::CHANNEL_MESSAGES,
+                    crate::output::OutputLevel::Info,
+                    &crate::i18n::tr(&self.status),
+                );
+            }
+        }
+        self.announce_pos = None;
+        // Every clickable item of the bar starts with no area and is recorded
+        // again below where it is drawn. The update pill's hover below reads
+        // the last frame's area before we reset `status_hits`.
+        let prev_offer_hit = self.status_hits.offer;
+        self.status_hits = StatusHitAreas::default();
+
+        let status_rect = outer[2].intersection(frame.area());
+        let status_visible = status_h > 0 && status_rect.height > 0 && status_rect.width > 0;
         let status_bg = status_bar_bg(self.theme);
         let tones = StatusTones::new(self.theme, status_bg);
-        let mut spans: Vec<Span> = Vec::with_capacity(26);
-        let workspace_name = self
+        let bg_style = Style::default().bg(status_bg);
+        if status_visible {
+            let buf = frame.buffer_mut();
+            for x in status_rect.left()..status_rect.right() {
+                let cell = &mut buf[(x, status_rect.y)];
+                cell.set_symbol(" ");
+                cell.set_style(bg_style);
+            }
+        }
+        use std::borrow::Cow;
+        use std::fmt::Write as _;
+        let mut left = StatusPainter::new(frame.buffer_mut(), status_rect);
+        let workspace_name: Cow<'_, str> = self
             .workspace_root()
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.workspace_root().display().to_string());
-        spans.extend(workspace_cap_spans(self.theme, &workspace_name));
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| Cow::Owned(self.workspace_root().display().to_string()));
+        left.paint_spans(workspace_cap_spans(self.theme, &workspace_name));
         if self.overwrite_mode {
-            spans.push(Span::raw(" "));
-            spans.push(overwrite_mode_span());
+            left.paint_str(" ", Style::default());
+            left.paint_span(&overwrite_mode_span());
         }
         let redacted = self.redacted_on_screen();
         if redacted > 0 || self.redactions_revealed() {
@@ -1648,19 +1709,18 @@ impl App {
                     Color::Rgb(0x3a, 0x3f, 0x4b),
                 )
             };
-            spans.extend(status_pill(&label, self.theme.ui(bg), Color::White));
-            spans.push(Span::raw(" "));
+            left.paint_spans(status_pill(&label, self.theme.ui(bg), Color::White));
+            left.paint_str(" ", Style::default());
         }
         if let Some(span) = self.perf.status_span() {
-            spans.push(span);
+            left.paint_span(&span);
         }
         // The pill the update card rises from and Later folds it into; a
         // click opens or folds the card. Recorded as (start column, width).
-        let offer_chip_x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
+        let offer_chip_x = left.col;
         if let Some(toast) = self.update_toast.as_ref().filter(|t| !t.ready) {
-            let hovered =
-                crate::widgets::hover::contains(self.status_offer_rect, self.pointer_cell);
-            spans.extend(crate::widgets::update_popup::pill_spans(
+            let hovered = crate::widgets::hover::contains(prev_offer_hit, self.pointer_cell);
+            left.paint_spans(crate::widgets::update_popup::pill_spans(
                 &format!(
                     "{} Update Available: v{}",
                     crate::widgets::update_popup::PACKAGE_GLYPH,
@@ -1670,17 +1730,15 @@ impl App {
                 Color::White,
             ));
         }
-        let offer_chip_end: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-        let offer_chip =
-            (offer_chip_end > offer_chip_x).then(|| (offer_chip_x, offer_chip_end - offer_chip_x));
+        let offer_chip = (left.col > offer_chip_x).then(|| (offer_chip_x, left.col - offer_chip_x));
         if offer_chip.is_some() {
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         // Both update pills are one click target, doing what the updater
         // chord does (#865); recorded as (start column, width).
-        let update_chip_x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
+        let update_chip_x = left.col;
         if self.any_update_ready() {
-            spans.extend(crate::widgets::update_popup::pill_spans(
+            left.paint_spans(crate::widgets::update_popup::pill_spans(
                 &format!(
                     "{} Update ready - {UPDATE_CROFT_CHORD} to relaunch",
                     crate::widgets::update_popup::READY_GLYPH
@@ -1699,20 +1757,19 @@ impl App {
         {
             // Amber, persistent: the binary predates its own source tree
             // (#242). One keypress rebuilds it in the background.
-            spans.push(Span::styled(
-                format!(
+            left.paint_str(
+                &format!(
                     " ⟳ croft {} < repo {current} - {UPDATE_CROFT_CHORD} to rebuild ",
-                    env!("CROFT_GIT_HASH")
+                    crate::cli::git_hash()
                 ),
                 Style::default()
                     .bg(self.theme.ui(Color::Rgb(0x8a, 0x60, 0x00)))
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
-        let update_chip_end: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-        let update_chip = (update_chip_end > update_chip_x)
-            .then(|| (update_chip_x, update_chip_end - update_chip_x));
+        let update_chip =
+            (left.col > update_chip_x).then(|| (update_chip_x, left.col - update_chip_x));
         if self.any_update_in_progress() {
             // Red + a spinning circular-arrow glyph to draw the eye to the
             // in-progress background update. It is the update's one progress
@@ -1724,93 +1781,112 @@ impl App {
                 .filter(|_| self.staged_status == UpdateStatus::InProgress)
                 .map(|s| format!(" to v{}", s.version))
                 .unwrap_or_default();
-            spans.push(Span::styled(
-                format!(
+            left.paint_str(
+                &format!(
                     " {} Updating croft{target} in the background ",
                     self.update_spinner_glyph()
                 ),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0xff, 0x45, 0x4d)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         if let Some(progress) = self.lsp_progress_status() {
             // A busy language server (rust-analyzer priming its crate graph,
             // etc.) is otherwise invisible: hover/completion just return empty
             // until it finishes. Surfacing "rust-analyzer: Indexing " tells
             // the user to wait rather than assume the server is dead.
-            spans.push(Span::styled(
-                format!(" ⟳ {progress} "),
+            left.paint_str(
+                &format!(" ⟳ {progress} "),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         if let Some(label) = &self.mcp_busy_label {
             // An in-flight extension command (install + tool call on a worker
             // thread) is otherwise invisible; an animated badge says it's working.
-            spans.push(Span::styled(
-                format!(" {} {label} ", self.mcp_spinner_glyph()),
+            left.paint_str(
+                &format!(" {} {label} ", self.mcp_spinner_glyph()),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0x2d, 0xd4, 0xbf)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         if let Some((agent, until)) = &self.auto_approve {
-            let left = until
+            let left_secs = until
                 .saturating_duration_since(std::time::Instant::now())
                 .as_secs();
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &format!(
                     "\u{2713} auto-approving {agent} {}:{:02}",
-                    left / 60,
-                    left % 60
+                    left_secs / 60,
+                    left_secs % 60
                 ),
                 self.theme.ui(Color::Rgb(0x8a, 0x60, 0x00)),
                 Color::White,
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         if let Some(chip) = self.notebook_kernel_chip() {
-            spans.push(Span::styled(
-                chip,
+            left.paint_str(
+                &chip,
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0xf3, 0x9c, 0x12)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         // A running CodeQL query (#578): what runs and for how long, and a
         // click on it cancels the run.
         let mut codeql_chip: Option<(u16, u16)> = None;
-        if let Some((_, since)) = &self.codeql_run {
+        if let Some((_, since)) = &self.codeql_jobs.run {
             let secs = since.elapsed().as_secs();
-            let pill = status_pill(
+            let x = left.col;
+            left.paint_spans(status_pill(
                 &format!(
                     "\u{27f3} CodeQL {} {}:{:02} \u{2715}",
-                    self.codeql_run_name,
+                    self.codeql_jobs.run_name,
                     secs / 60,
                     secs % 60
                 ),
                 self.theme.ui(Color::Rgb(0x2b, 0x5d, 0x8a)),
                 Color::White,
-            );
-            let x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-            let w: u16 = pill.iter().map(|s| status_cells(&s.content)).sum();
-            codeql_chip = Some((x, w));
-            spans.extend(pill);
-            spans.push(Span::raw(" "));
+            ));
+            codeql_chip = Some((x, left.col - x));
+            left.paint_str(" ", Style::default());
         }
-        if let Some((_, _, started)) = &self.recording {
-            // A terminal recording (#356) is the other state a user can
+        // An in-flight `.http` request (#1086): elapsed clock and click to cancel.
+        let mut http_chip: Option<(u16, u16)> = None;
+        if let Some(run) = &self.http_run {
+            let secs = run.started.elapsed().as_secs();
+            let x = left.col;
+            left.paint_spans(status_pill(
+                &format!("\u{27f3} Sending {}:{:02} \u{2715}", secs / 60, secs % 60),
+                self.theme.ui(Color::Rgb(0x2b, 0x5d, 0x8a)),
+                Color::White,
+            ));
+            http_chip = Some((x, left.col - x));
+            left.paint_str(" ", Style::default());
+        }
+        if let Some(rec) = &self.recording {
+            // A terminal recording (#356, #961) is the other state a user can
             // leave on; it is not the macro recorder, so it has its own
-            // badge and says how long it has run.
-            let secs = started.elapsed().as_secs();
-            spans.extend(status_pill(
-                &format!("\u{25cf} CAST {}:{:02}", secs / 60, secs % 60),
+            // badge, says how long it has run, and names which terminal pane
+            // is pinned when multiple panes exist.
+            let secs = rec.started.elapsed().as_secs();
+            let badge = if self.terminals.len() > 1
+                && let Some(idx) = self.terminals.iter().position(|t| t.uid() == rec.pane_uid)
+            {
+                format!("\u{25cf} CAST #{} {}:{:02}", idx + 1, secs / 60, secs % 60)
+            } else {
+                format!("\u{25cf} CAST {}:{:02}", secs / 60, secs % 60)
+            };
+            left.paint_spans(status_pill(
+                &badge,
                 self.theme.ui(Color::Rgb(0x8a, 0x1c, 0x5a)),
                 Color::White,
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         if let Some(rec) = &self.macro_recording {
             // Recording is state a user can forget they left on, so it gets a
@@ -1820,16 +1896,16 @@ impl App {
                 Some(r) => format!("● REC @{r}"),
                 None => String::from("● REC"),
             };
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &label,
                 self.theme.ui(Color::Rgb(0xc0, 0x2b, 0x2b)),
                 Color::White,
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         if self.vim.enabled {
-            let (text, bg) = match self.vim.command_line() {
-                Some(cmd) => (cmd.to_string(), self.theme.ui(Color::Rgb(0x33, 0x33, 0x33))),
+            let (text, bg): (Cow<'_, str>, Color) = match self.vim.command_line() {
+                Some(cmd) => (Cow::Owned(cmd), self.theme.ui(Color::Rgb(0x33, 0x33, 0x33))),
                 None => {
                     let label = self.vim.mode_label().unwrap_or("NORMAL");
                     let bg = match self.vim.mode() {
@@ -1839,11 +1915,11 @@ impl App {
                         }
                         _ => self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff)),
                     };
-                    (label.to_string(), bg)
+                    (Cow::Borrowed(label), bg)
                 }
             };
-            spans.extend(status_pill(&text, bg, Color::White));
-            spans.push(Span::raw(" "));
+            left.paint_spans(status_pill(&text, bg, Color::White));
+            left.paint_str(" ", Style::default());
         }
         // Zones are set apart by air rather than by drawn dividers, the way
         // VS Code's status bar spaces its items: the bar reads as a few
@@ -1851,47 +1927,42 @@ impl App {
         // cell, so no click target moves.
         let zone_div = Style::default();
         let div = " ";
-        let scm_spans = git_status_spans(&scm_status, self.theme);
+        let scm_status = self.scm_worker().status();
+        let scm_present = scm_status.in_repo;
+        if scm_present {
+            left.paint_spans(git_status_spans(scm_status, self.theme));
+        }
         // The git spans open with their own air and the cap ends on its
         // rounded edge, so the spacer takes one more cell only when the
         // branch segment painted.
-        let scm_present = !scm_spans.is_empty();
-        spans.extend(scm_spans);
-        spans.push(Span::styled(
-            if scm_present {
-                format!(" {div}")
-            } else {
-                div.to_string()
-            },
-            zone_div,
-        ));
+        left.paint_str(if scm_present { "  " } else { div }, zone_div);
         // Persistent orange badge for a remote session with no dtach: it can't
         // survive a transport drop, so flag it for the whole session (rendered
         // before the transient status so a status update never hides it).
         if let Some(warning) = self.persistence_warning {
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &format!("\u{26a0} {warning}"),
                 self.theme.ui(Color::Rgb(0xff, 0x9d, 0x2f)),
                 self.theme.ui(Color::Rgb(0x10, 0x13, 0x1a)),
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         // Multiplayer roster badge: how many clients are attached to this
         // persistent session, painted only when someone else is here
         // (manage them via Session: Participants, Cmd+K A).
         if self.session_participants.len() > 1 {
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &format!("\u{f0c0} {} attached", self.session_participants.len()),
                 self.theme.ui(Color::Rgb(0x2f, 0x6f, 0xd0)),
                 self.theme.ui(Color::Rgb(0xff, 0xff, 0xff)),
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         // AI-stream badge: a pilot is streaming an edit into a shared file;
         // orange like the persistence warning (attention, not decoration),
         // naming the cancel chord so the stop path is one glance away.
-        if let Some(stream) = &self.collab_stream {
-            spans.extend(status_pill(
+        if let Some(stream) = &self.collab.stream {
+            left.paint_spans(status_pill(
                 &format!(
                     "\u{23f9} {} streaming into {} (Cmd+K X to stop)",
                     stream.name, stream.file
@@ -1899,17 +1970,17 @@ impl App {
                 self.theme.ui(Color::Rgb(0xff, 0x9d, 0x2f)),
                 self.theme.ui(Color::Rgb(0x10, 0x13, 0x1a)),
             ));
-            spans.push(Span::raw(" "));
-        } else if let Some(host) = &self.pair_host {
+            left.paint_str(" ", Style::default());
+        } else if let Some(host) = &self.pair.host {
             // Resident navigator seated and idle: presence, not attention —
             // the stream badge above takes over whenever it is typing.
-            spans.push(Span::styled(
-                format!(" \u{25c6} {} seated ", host.title()),
+            left.paint_str(
+                &format!(" \u{25c6} {} seated ", host.title()),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0xff, 0x9d, 0x2f)))
                     .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::raw(" "));
+            );
+            left.paint_str(" ", Style::default());
         }
         // Diagnostics counts (click → PROBLEMS), VS Code-style, after git.
         // Always shown so the bar reads as a health indicator at a glance,
@@ -1917,221 +1988,99 @@ impl App {
         // that has something to say.
         let err_count = self.problems.error_count();
         let warn_count = self.problems.warning_count();
-        let diag_start_col: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-        // diag_len is measured from the very strings that render, so the hit
-        // rect can never drift from the visible text.
-        let diag_parts: [(String, Style); 4] = [
-            (
-                String::from(" \u{ea87} "),
-                Style::default().fg(if err_count > 0 {
-                    self.theme.ui(Color::Rgb(0xf1, 0x4c, 0x4c))
-                } else {
-                    tones.dim
-                }),
-            ),
-            (
-                err_count.to_string(),
-                Style::default().fg(if err_count > 0 { tones.text } else { tones.dim }),
-            ),
-            (
-                String::from(" \u{ea6c} "),
-                Style::default().fg(if warn_count > 0 {
-                    self.theme.ui(Color::Rgb(0xe5, 0xb5, 0x4a))
-                } else {
-                    tones.dim
-                }),
-            ),
-            (
-                format!("{warn_count} "),
-                Style::default().fg(if warn_count > 0 {
-                    tones.text
-                } else {
-                    tones.dim
-                }),
-            ),
-        ];
-        let diag_len: u16 = diag_parts.iter().map(|(t, _)| status_cells(t)).sum();
-        spans.extend(diag_parts.into_iter().map(|(t, st)| Span::styled(t, st)));
-        // Transient status message (e.g. "Saved editor.rs"), no keybinding
-        // cheat-sheet — those live in F1 / the Command Palette now. Set apart
-        // and muted so commentary reads apart from the clickable clusters
-        // around it.
-        // Screen reader mode shows the announcement in the status slot, and
-        // every status passes through the UI catalog (#621). While a `Cmd+K`
-        // leader waits for its second key the slot says so, as VS Code's
-        // does; the message under it shows again once the wait ends.
-        let status_text = one_line(if let Some(waiting) = self.cmd_k_waiting_line() {
-            crate::i18n::tr(&waiting).into_owned()
-        } else if self.screen_reader && !self.announcer.line.is_empty() {
-            self.announcer.line.clone()
-        } else {
-            crate::i18n::tr(&self.status).into_owned()
-        });
-        // Paths inside the workspace read relative to it, as Quick Open and
-        // the tabs name them: `Saved src/main.rs`, not the absolute path
-        // with the workspace's own location in front. The Messages channel
-        // below keeps the message as it was said.
-        let status_text = workspace_relative(&status_text, self.workspace_root());
-        // A message seen for the first time is kept, in full, in the Messages
-        // output channel, and may take the whole bar until the next key or
-        // click (#1609): elided to fit, its middle was gone for good.
-        if self.status != self.status_logged {
-            self.status_logged = self.status.clone();
-            // The idle "Ready" says nothing worth the cluster's room.
-            self.status_wide = !self.status.is_empty() && self.status != "Ready";
-            if !self.status.is_empty() {
-                crate::output::push(
-                    crate::output::CHANNEL_MESSAGES,
-                    crate::output::OutputLevel::Info,
-                    &crate::i18n::tr(&self.status),
-                );
-            }
-        }
-        self.announce_pos = None;
-        self.status_message_rect = Rect::default();
-        let mut status_x: u16 = 0;
-        if !status_text.is_empty() {
-            spans.push(Span::styled(format!("{div} "), zone_div));
-            let x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-            status_x = x;
-            if status_h > 0 && x < outer[2].width {
-                self.announce_pos = Some((outer[2].x + x, outer[2].y));
-            }
-            spans.push(Span::styled(
-                status_text.clone(),
-                Style::default().fg(tones.muted),
-            ));
-        }
-
-        if let Some(osk) = self.osk.as_mut() {
-            if osk_h > 0 {
-                crate::widgets::osk::render_osk(osk, outer[1], frame.buffer_mut(), self.theme);
+        let diag_start_col = left.col;
+        left.paint_str(
+            " \u{ea87} ",
+            Style::default().fg(if err_count > 0 {
+                self.theme.ui(Color::Rgb(0xf1, 0x4c, 0x4c))
             } else {
-                // Collapsed (frame too short): zero the hit rect so the
-                // invisible band can't swallow clicks.
-                osk.last_area = Rect::default();
-            }
-        }
-
-        let status_rect = outer[2];
-        // The F1 cheat-sheet is gone; F1 / the palette still open Shortcuts.
-        self.shortcuts_hit_rect = None;
-        self.status_codeql_rect = match codeql_chip {
-            Some((x, w)) if status_h > 0 && x < status_rect.width => Rect {
-                x: status_rect.x + x,
-                y: status_rect.y,
-                width: w.min(status_rect.width - x),
-                height: 1,
-            },
-            _ => Rect::default(),
-        };
-        self.status_update_rect = match update_chip {
-            Some((x, w)) if status_h > 0 && x < status_rect.width => Rect {
-                x: status_rect.x + x,
-                y: status_rect.y,
-                width: w.min(status_rect.width - x),
-                height: 1,
-            },
-            _ => Rect::default(),
-        };
-        self.status_offer_rect = match offer_chip {
-            Some((x, w)) if status_h > 0 && x < status_rect.width => Rect {
-                x: status_rect.x + x,
-                y: status_rect.y,
-                width: w.min(status_rect.width - x),
-                height: 1,
-            },
-            _ => Rect::default(),
-        };
-        // Diagnostics hit rect (left group), for click-to-PROBLEMS.
-        self.status_diag_rect = if status_h > 0 {
-            Rect {
-                x: status_rect.x.saturating_add(diag_start_col),
-                y: status_rect.y,
-                width: diag_len.min(status_rect.width.saturating_sub(diag_start_col)),
-                height: 1,
-            }
+                tones.dim
+            }),
+        );
+        left.paint_usize(
+            err_count,
+            Style::default().fg(if err_count > 0 { tones.text } else { tones.dim }),
+        );
+        left.paint_str(
+            " \u{ea6c} ",
+            Style::default().fg(if warn_count > 0 {
+                self.theme.ui(Color::Rgb(0xe5, 0xb5, 0x4a))
+            } else {
+                tones.dim
+            }),
+        );
+        let warn_num_style = Style::default().fg(if warn_count > 0 {
+            tones.text
         } else {
-            Rect::default()
-        };
+            tones.dim
+        });
+        left.paint_usize(warn_count, warn_num_style);
+        left.paint_str(" ", warn_num_style);
+        let diag_len = left.col - diag_start_col;
 
         // ---- Right cluster: document facts, right-justified. Indentation /
         // encoding / EOL / language are clickable to change (hit rects recorded
-        // below). A hairline │ marks each seam so the segments read as
-        // separate controls, one shade brighter than the transient message so
-        // controls and commentary stop sharing a costume; the clickable ones
-        // take a hover fill under the pointer (spans are built after `rx` is
-        // known, below, so hover can be computed against this frame's rects).
-        // The active file's coverage rides the Ln/Col readout (#263): that
-        // segment is not a click target, so the clickable ones keep their
-        // indices.
-        let coverage = self
-            .editor
-            .coverage
-            .as_ref()
-            .and_then(|l| l.percent)
-            .map(|p| format!(" \u{b7} {p:.0}% covered"))
-            .unwrap_or_default();
+        // below). Measured into stack buffers so steady-state frames allocate
+        // nothing (#2062).
+        let mut pos_buf = StackFmt::<96>::new();
+        let _ = write!(
+            pos_buf,
+            " Ln {}, Col {}",
+            self.editor.cursor_row + 1,
+            self.editor.cursor_visual_col(),
+        );
+        if let Some(p) = self.editor.coverage.as_ref().and_then(|l| l.percent) {
+            let _ = write!(pos_buf, " \u{b7} {p:.0}% covered");
+        }
+        // The file refuses this user's writes (#1379).
+        if self.editor.write_protected {
+            let _ = pos_buf.write_str(" \u{b7} Read-only");
+        }
         // Column Selection Mode (#1560) rides the same segment, as VS Code
         // shows it beside the position.
-        let column_mode = if self.editor.column_selection_mode {
-            " \u{b7} Column Selection"
-        } else {
-            ""
-        };
+        if self.editor.column_selection_mode {
+            let _ = pos_buf.write_str(" \u{b7} Column Selection");
+        }
+        let _ = pos_buf.write_str(" ");
+        let pos_str = pos_buf.as_str();
+
+        let indent = self.editor.indent_style();
+        let mut indent_buf = StackFmt::<24>::new();
+        let _ = write!(
+            indent_buf,
+            "{}: {}",
+            if indent.use_spaces {
+                "Spaces"
+            } else {
+                "Tab Size"
+            },
+            indent.width,
+        );
+        let indent_label = indent_buf.as_str();
+        let encoding_label = self.editor.encoding.name();
+        let eol_label = self.editor.eol.label();
+        let lang_label = self.editor.language_label();
         let language_icon = {
-            let name = self
+            let name: Cow<'_, str> = self
                 .editor
                 .path
                 .as_deref()
                 .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let suffix = name
-                .rfind('.')
-                .map(|i| name[i..].to_string())
-                .unwrap_or_default();
-            crate::icons::for_path(&name, &suffix)
+                .map(|n| n.to_string_lossy())
+                .unwrap_or(Cow::Borrowed(""));
+            let suffix = name.rfind('.').map_or("", |i| &name[i..]);
+            crate::icons::for_path(&name, suffix)
         };
-        let mut seg_texts: Vec<String> = vec![
-            format!(
-                " Ln {}, Col {}{coverage}{}{column_mode} ",
-                self.editor.cursor_row + 1,
-                self.editor.cursor_visual_col(),
-                // The file refuses this user's writes (#1379).
-                if self.editor.write_protected {
-                    " \u{b7} Read-only"
-                } else {
-                    ""
-                }
-            ),
-            format!(" {} ", self.editor.indent_style().label()),
-            format!(" {} ", self.editor.encoding.name()),
-            format!(" {} ", self.editor.eol.label()),
-            // The language rides a pill with the file's own icon, the
-            // right-hand counterpart of the workspace cap.
-            format!(
-                "{PILL_CAP_L}{} {}{PILL_CAP_R}",
-                language_icon.glyph,
-                self.editor.language_label()
-            ),
-        ];
+        let mut lang_glyph_utf8 = [0u8; 4];
+        let lang_glyph_str = language_icon.glyph.encode_utf8(&mut lang_glyph_utf8);
+
         // `2 agents · 1 waiting` (#344), only while an agent is seated; a
         // click focuses the waiting pane.
         let (seated, waiting) = self.agent_counts();
-        // The review queue rides the same chip (#345): a file an agent
-        // changed while you were looking elsewhere is the thing you most
-        // need to be told about, and it outlives the agent's own pane.
-        // The set the Explorer is drawing, not a fresh count off the ledger:
-        // this is the per-frame render path, and `unreviewed_files` clones
-        // every path to build a set it then throws away. Reading the cache
-        // also makes the chip and the dots the SAME number by construction
-        // rather than by two code paths agreeing.
+        // The review queue rides the same chip (#345): reading the cache
+        // avoids cloning every path per frame and keeps chip and dots equal.
         let unreviewed = self.tree.agent_touched.len();
-        if seated > 0 || unreviewed > 0 {
-            // With nothing seated the agent half would read "0 agents",
-            // which is not what the chip is reporting any more: the queue
-            // outlives the pane, so the chip becomes the queue's.
+        let agents_seg: Option<String> = if seated > 0 || unreviewed > 0 {
             let agents_part = if seated > 0 {
                 format!(
                     "{seated} agent{}{}",
@@ -2146,8 +2095,6 @@ impl App {
                 String::new()
             };
             let review_part = if unreviewed > 0 {
-                // A "+" when the watcher dropped events: the count is a
-                // floor, and a bare number would read as a total.
                 format!(
                     "{unreviewed}{} to review",
                     if self.agent_ledger.may_be_incomplete() {
@@ -2164,23 +2111,83 @@ impl App {
                 (false, true) => agents_part,
                 _ => review_part,
             };
-            seg_texts.push(format!(" \u{25c6} {joined} "));
+            Some(format!(" \u{25c6} {joined} "))
+        } else {
+            None
+        };
+        let python_seg = (lang_label == "Python").then(|| {
+            let root = self
+                .editor
+                .path
+                .as_deref()
+                .and_then(|p| self.roots.owning_root(p))
+                .unwrap_or_else(|| self.roots.primary());
+            self.python_interpreter_statuses
+                .get(root)
+                .map(String::as_str)
+                .unwrap_or(&self.python_interpreter_status)
+        });
+        #[derive(Clone, Copy)]
+        enum RightSeg {
+            Position,
+            Indent,
+            Encoding,
+            Eol,
+            Python,
+            Language,
+            Agents,
         }
-        let widths: Vec<u16> = seg_texts.iter().map(|s| status_cells(s)).collect();
-        // One cell of margin after the last segment, so the language pill's
-        // rounded end does not touch the frame edge.
-        let mut right_total: u16 =
-            widths.iter().sum::<u16>() + (seg_texts.len() as u16 - 1) + STATUS_RIGHT_MARGIN;
-        // The right cluster paints OVER the left paragraph, so an over-long
-        // transient loses exactly its tail — for "Opened <deep path>" that
-        // was the filename, the one informative part (#100). Middle-elide
-        // the transient (always the last span) into the room that survives.
+        let segs = [
+            Some((RightSeg::Position, status_cells(pos_str))),
+            Some((RightSeg::Indent, status_cells(indent_label) + 2)),
+            Some((RightSeg::Encoding, status_cells(encoding_label) + 2)),
+            Some((RightSeg::Eol, status_cells(eol_label) + 2)),
+            python_seg.map(|py| (RightSeg::Python, status_cells(py))),
+            Some((
+                RightSeg::Language,
+                status_cells(PILL_CAP_L)
+                    + status_cells(lang_glyph_str)
+                    + 1
+                    + status_cells(lang_label)
+                    + status_cells(PILL_CAP_R),
+            )),
+            agents_seg
+                .as_deref()
+                .map(|agents| (RightSeg::Agents, status_cells(agents))),
+        ];
+        let mut right_total = segs
+            .iter()
+            .flatten()
+            .enumerate()
+            .fold(STATUS_RIGHT_MARGIN, |n, (i, (_, w))| {
+                n.saturating_add(*w).saturating_add(u16::from(i > 0))
+            });
+
+        // Transient status message (e.g. "Saved editor.rs"), no keybinding
+        // cheat-sheet — those live in F1 / the Command Palette now.
+        // Screen reader mode shows the announcement in the status slot, and
+        // every status passes through the UI catalog (#621).
+        let waiting_owned = self.cmd_k_waiting_line();
+        let raw_status: Cow<'_, str> = if let Some(waiting) = waiting_owned.as_deref() {
+            crate::i18n::tr(waiting)
+        } else if self.screen_reader && !self.announcer.line.is_empty() {
+            Cow::Borrowed(self.announcer.line.as_str())
+        } else {
+            crate::i18n::tr(&self.status)
+        };
+        let status_line = one_line(raw_status);
+        // Paths inside the workspace read relative to it, as Quick Open and
+        // the tabs name them: `Saved src/main.rs`, not the absolute path.
+        let status_text = workspace_relative(&status_line, self.workspace_root());
+        let mut announce_pos = None;
+        let mut msg_hit = Rect::default();
         if !status_text.is_empty() {
-            let left_fixed: u16 = spans
-                .iter()
-                .take(spans.len().saturating_sub(1))
-                .map(|s| status_cells(&s.content))
-                .sum();
+            left.paint_str("  ", zone_div);
+            let status_x = left.col;
+            let left_fixed = left.col;
+            if status_visible && status_x < status_rect.width {
+                announce_pos = Some((status_rect.x + status_x, status_rect.y));
+            }
             let fits_beside = |right: u16| {
                 status_rect
                     .width
@@ -2190,168 +2197,193 @@ impl App {
             };
             // A fresh message that does not fit beside the cluster takes the
             // cluster's room until the next key or click (#1609).
-            let text_cells = |t: &str| unicode_width::UnicodeWidthStr::width(t) as u16;
-            if self.status_wide && text_cells(&status_text) > fits_beside(right_total) {
+            let text_w = status_cells(&status_text);
+            if self.status_wide && text_w > fits_beside(right_total) {
                 right_total = 0;
             }
             let avail = fits_beside(right_total);
-            if let Some(last) = spans.last_mut()
-                && text_cells(&last.content) > avail
-            {
-                // Keep the message's dim style through the elision so a
-                // truncated transient doesn't suddenly brighten.
-                *last = Span::styled(elide_middle(&status_text, avail as usize), last.style);
-            }
-            if status_h > 0 && status_x < status_rect.width {
-                let shown = spans.last().map_or(0, |l| text_cells(&l.content));
-                self.status_message_rect = Rect {
+            let shown_text: Cow<'_, str> = if text_w > avail {
+                Cow::Owned(elide_middle(&status_text, avail as usize))
+            } else {
+                Cow::Borrowed(&status_text)
+            };
+            left.paint_str(&shown_text, Style::default().fg(tones.muted));
+            if status_visible && status_x < status_rect.width {
+                let shown = status_cells(&shown_text);
+                msg_hit = Rect {
                     x: status_rect.x + status_x,
                     y: status_rect.y,
                     width: shown.min(status_rect.width - status_x),
-                    height: 1,
+                    height: status_rect.height,
                 };
             }
         }
 
-        // Left fills the whole bar (background + left text); the right cluster
-        // overwrites the right portion.
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(status_bg)),
-            status_rect,
-        );
-        // Reset clickable rects; re-record only when the right cluster fits.
-        self.status_indent_rect = Rect::default();
-        self.status_encoding_rect = Rect::default();
-        self.status_eol_rect = Rect::default();
-        self.status_language_rect = Rect::default();
-        self.status_agents_rect = Rect::default();
-        self.status_position_rect = Rect::default();
-        if status_h > 0 && right_total > 0 && right_total <= status_rect.width {
+        self.announce_pos = announce_pos;
+        if status_visible {
+            let chip = |(x, w): (u16, u16)| {
+                (x < status_rect.width).then(|| Rect {
+                    x: status_rect.x + x,
+                    y: status_rect.y,
+                    width: w.min(status_rect.width - x),
+                    height: status_rect.height,
+                })
+            };
+            let hits = &mut self.status_hits;
+            hits.message = msg_hit;
+            hits.codeql = codeql_chip.and_then(chip).unwrap_or_default();
+            hits.http = http_chip.and_then(chip).unwrap_or_default();
+            hits.update = update_chip.and_then(chip).unwrap_or_default();
+            hits.offer = offer_chip.and_then(chip).unwrap_or_default();
+            hits.diagnostics = Rect {
+                x: status_rect.x.saturating_add(diag_start_col),
+                y: status_rect.y,
+                width: diag_len.min(status_rect.width.saturating_sub(diag_start_col)),
+                height: status_rect.height,
+            };
+        }
+
+        // The right cluster paints OVER the left bar, only when it fits.
+        if status_visible && right_total > 0 && right_total <= status_rect.width {
             let rx = status_rect.right() - right_total;
-            if self.status_message_rect.right() > rx {
-                self.status_message_rect.width = rx.saturating_sub(self.status_message_rect.x);
+            if self.status_hits.message.right() > rx {
+                self.status_hits.message.width = rx.saturating_sub(self.status_hits.message.x);
             }
-            // The right cluster paints OVER the left paragraph, so the
-            // diagnostics hit rect must stop where it starts. Clipped only to
-            // the frame edge, it went on answering for cells that now read
-            // "Ln 1, Col 1" — opening PROBLEMS from a click on the position
-            // readout, with the counts it claimed not even on screen.
-            if self.status_codeql_rect.x >= rx {
-                self.status_codeql_rect = Rect::default();
-            } else if self.status_codeql_rect.right() > rx {
-                self.status_codeql_rect.width = rx - self.status_codeql_rect.x;
+            // The right cluster paints OVER the left bar, so any hit rect
+            // behind it must stop where it starts.
+            let hits = &mut self.status_hits;
+            for area in [
+                &mut hits.codeql,
+                &mut hits.http,
+                &mut hits.update,
+                &mut hits.offer,
+                &mut hits.diagnostics,
+            ] {
+                *area = ends_before(*area, rx);
             }
-            if self.status_update_rect.x >= rx {
-                self.status_update_rect = Rect::default();
-            } else if self.status_update_rect.right() > rx {
-                self.status_update_rect.width = rx - self.status_update_rect.x;
+            let right_rect = Rect {
+                x: rx,
+                y: status_rect.y,
+                width: right_total,
+                height: status_rect.height,
+            };
+            {
+                let buf = frame.buffer_mut();
+                for x in right_rect.left()..right_rect.right() {
+                    let cell = &mut buf[(x, right_rect.y)];
+                    cell.set_symbol(" ");
+                    cell.set_style(bg_style);
+                }
             }
-            if self.status_offer_rect.x >= rx {
-                self.status_offer_rect = Rect::default();
-            } else if self.status_offer_rect.right() > rx {
-                self.status_offer_rect.width = rx - self.status_offer_rect.x;
-            }
-            if self.status_diag_rect.x >= rx {
-                // Entirely behind the cluster: not on screen, so not a target.
-                self.status_diag_rect = Rect::default();
-            } else if self.status_diag_rect.right() > rx {
-                self.status_diag_rect.width = rx - self.status_diag_rect.x;
-            }
-            // Build the spans now that x positions are known. The settings
-            // (indentation, encoding, line endings) are muted; the position
-            // reads its numbers in the text tone over dim labels; the
-            // language sits in a pill. A clickable segment takes a fill
-            // under the pointer, the same affordance as the activity bar.
-            // Ln/Col (index 0) opens Go to Line, so it hovers like the rest.
-            // Hit rects recorded in the same pass.
             let seg_style = Style::default().fg(tones.muted);
             let lift = match self.theme.surfaces() {
                 Some(s) => s.hairline(),
                 None => self.theme.ui(Color::Rgb(0x2a, 0x31, 0x40)),
             };
             let hover_style = Style::default().bg(lift).fg(tones.text);
-            let mut right: Vec<Span> = Vec::with_capacity(seg_texts.len() * 4);
+            let mut right = StatusPainter::new(frame.buffer_mut(), right_rect);
             let mut cx = rx;
-            for (i, text) in seg_texts.iter().enumerate() {
+            for (i, &(seg, w)) in segs.iter().flatten().enumerate() {
                 if i > 0 {
-                    right.push(Span::styled(div, zone_div));
+                    right.paint_str(div, zone_div);
                     cx = cx.saturating_add(1);
                 }
                 let r = Rect {
                     x: cx,
                     y: status_rect.y,
-                    width: widths[i],
-                    height: 1,
+                    width: w,
+                    height: status_rect.height,
                 };
                 let hovered = self
                     .pointer_cell
                     .is_some_and(|(pc, pr)| rect_contains(r, pc, pr));
-                if i == 4 {
-                    // The language pill: lit in the selection tint under
-                    // the pointer, so it hovers like the workspace cap reads.
-                    let fill = if hovered {
-                        self.theme.selection()
-                    } else {
-                        lift
-                    };
-                    let label = self.editor.language_label();
-                    right.push(Span::styled(PILL_CAP_L, Style::default().fg(fill)));
-                    right.push(Span::styled(
-                        language_icon.glyph.to_string(),
-                        Style::default().fg(language_icon.color).bg(fill),
-                    ));
-                    right.push(Span::styled(
-                        format!(" {label}"),
-                        Style::default().fg(tones.text).bg(fill),
-                    ));
-                    right.push(Span::styled(PILL_CAP_R, Style::default().fg(fill)));
-                } else if i == 0 && !hovered {
-                    // Numbers in the text tone, the words around them dim.
-                    let mut run = String::new();
-                    let mut run_digit = false;
-                    for c in text.chars() {
-                        let d = c.is_ascii_digit();
-                        if d != run_digit && !run.is_empty() {
-                            right.push(Span::styled(
-                                std::mem::take(&mut run),
-                                Style::default().fg(if run_digit { tones.text } else { tones.dim }),
-                            ));
+                let style = if hovered { hover_style } else { seg_style };
+                match seg {
+                    RightSeg::Position if !hovered => {
+                        // Numbers in the text tone, the words around them dim.
+                        let mut run_start = 0;
+                        let mut run_digit = false;
+                        for (idx, ch) in pos_str.char_indices() {
+                            let d = ch.is_ascii_digit();
+                            if idx > run_start && d != run_digit {
+                                right.paint_str(
+                                    &pos_str[run_start..idx],
+                                    Style::default().fg(if run_digit {
+                                        tones.text
+                                    } else {
+                                        tones.dim
+                                    }),
+                                );
+                                run_start = idx;
+                            }
+                            run_digit = d;
                         }
-                        run_digit = d;
-                        run.push(c);
+                        if run_start < pos_str.len() {
+                            right.paint_str(
+                                &pos_str[run_start..],
+                                Style::default().fg(if run_digit { tones.text } else { tones.dim }),
+                            );
+                        }
                     }
-                    if !run.is_empty() {
-                        right.push(Span::styled(
-                            run,
-                            Style::default().fg(if run_digit { tones.text } else { tones.dim }),
-                        ));
+                    RightSeg::Position => right.paint_str(pos_str, hover_style),
+                    RightSeg::Indent => {
+                        right.paint_str(" ", style);
+                        right.paint_str(indent_label, style);
+                        right.paint_str(" ", style);
                     }
-                } else {
-                    right.push(Span::styled(
-                        text.clone(),
-                        if hovered { hover_style } else { seg_style },
-                    ));
+                    RightSeg::Encoding => {
+                        right.paint_str(" ", style);
+                        right.paint_str(encoding_label, style);
+                        right.paint_str(" ", style);
+                    }
+                    RightSeg::Eol => {
+                        right.paint_str(" ", style);
+                        right.paint_str(eol_label, style);
+                        right.paint_str(" ", style);
+                    }
+                    RightSeg::Python => {
+                        if let Some(py) = python_seg {
+                            right.paint_str(py, style);
+                        }
+                    }
+                    RightSeg::Language => {
+                        // The language pill: lit in the selection tint under
+                        // the pointer, so it hovers like the workspace cap reads.
+                        let fill = if hovered {
+                            self.theme.selection()
+                        } else {
+                            lift
+                        };
+                        let cap_style = Style::default().fg(fill);
+                        let text_style = Style::default().fg(tones.text).bg(fill);
+                        right.paint_str(PILL_CAP_L, cap_style);
+                        right.paint_str(
+                            lang_glyph_str,
+                            Style::default()
+                                .fg(self.theme.icon_fg(language_icon.color))
+                                .bg(fill),
+                        );
+                        right.paint_str(" ", text_style);
+                        right.paint_str(lang_label, text_style);
+                        right.paint_str(PILL_CAP_R, cap_style);
+                    }
+                    RightSeg::Agents => {
+                        if let Some(ref agents) = agents_seg {
+                            right.paint_str(agents, style);
+                        }
+                    }
                 }
-                match i {
-                    0 => self.status_position_rect = r,
-                    1 => self.status_indent_rect = r,
-                    2 => self.status_encoding_rect = r,
-                    3 => self.status_eol_rect = r,
-                    4 => self.status_language_rect = r,
-                    5 => self.status_agents_rect = r,
-                    _ => {}
+                match seg {
+                    RightSeg::Position => self.status_hits.position = r,
+                    RightSeg::Indent => self.status_hits.indent = r,
+                    RightSeg::Encoding => self.status_hits.encoding = r,
+                    RightSeg::Eol => self.status_hits.eol = r,
+                    RightSeg::Python => self.status_hits.python_interpreter = r,
+                    RightSeg::Language => self.status_hits.language = r,
+                    RightSeg::Agents => self.status_hits.agents = r,
                 }
-                cx = cx.saturating_add(widths[i]);
+                cx = cx.saturating_add(w);
             }
-            frame.render_widget(
-                Paragraph::new(Line::from(right)).style(Style::default().bg(status_bg)),
-                Rect {
-                    x: rx,
-                    y: status_rect.y,
-                    width: right_total,
-                    height: status_rect.height,
-                },
-            );
         }
 
         // Terminal-pane inline image: sync after the panes have painted so
@@ -2362,6 +2394,88 @@ impl App {
         // The shell's grey history suggestion is part of its typed line, so
         // it is drawn with the panes, under every pop-up (#2667).
         self.paint_terminal_suggestion(frame);
+        // Ambient radial backdrop pass (Croft Present): washes every
+        // pane's resting background across the workbench before pop-ups draw
+        // (so modal scrims dim the glowing panes and picture occlusion notes
+        // see the final pane cells). On Kitty, deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`)
+        // image placements keep `Color::Reset` so Kitty shows them beneath text
+        // and pop-ups; on non-Kitty protocols, opaque activity-bar icon cells
+        // keep their untouched `Color::Reset`.
+        if self.theme.ambient_glow().is_some() {
+            if self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty {
+                let mut reset_buf = [Rect::default(); 6];
+                let mut reset_len = 0usize;
+                let mut push_rect = |r: Rect| {
+                    if r.width > 0 && r.height > 0 && reset_len < reset_buf.len() {
+                        reset_buf[reset_len] = r;
+                        reset_len += 1;
+                    }
+                };
+                for side in 0..2 {
+                    if self.overlays.editor[side].has_image()
+                        && let Some(l) = self.overlays.editor[side].layout()
+                    {
+                        push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                    }
+                }
+                if self.overlays.terminal_image.has_image()
+                    && let Some(l) = self.overlays.terminal_image.layout()
+                {
+                    push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                }
+                if self.overlays.markdown_image.has_image()
+                    && let Some(l) = self.overlays.markdown_image.layout()
+                {
+                    push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                }
+                if self.show_tree
+                    && self.sidebar_view == SidebarView::SourceControl
+                    && !self.source_control.status.in_repo
+                    && self.source_control.inline_hero_image_active
+                    && self.cell_pixel.is_some()
+                    && !self.theme.is_light()
+                {
+                    push_rect(self.source_control.last_hero_area);
+                }
+                if self.show_tree
+                    && self.sidebar_view == SidebarView::Remote
+                    && self.remote.targets.is_empty()
+                    && self.overlays.ssh.has_image()
+                    && let Some((cx, cy)) = self.remote.last_image_cell
+                {
+                    push_rect(Rect::new(
+                        cx,
+                        cy,
+                        crate::widgets::remote::SSH_EMPTY_STATE_CELLS_W,
+                        crate::widgets::remote::SSH_EMPTY_STATE_CELLS_H,
+                    ));
+                }
+                crate::widgets::surface::paint_ambient_backdrop(
+                    frame.buffer_mut(),
+                    self.theme,
+                    crate::widgets::surface::AmbientBackdropMasks {
+                        preserve_reset: true,
+                        skip_reset: &[],
+                        reset_resting: &reset_buf[..reset_len],
+                    },
+                );
+            } else {
+                let skip_reset: &[Rect] = if self.overlays.activity.has_images() {
+                    self.sidebar_areas.activity_icons.all()
+                } else {
+                    &[]
+                };
+                crate::widgets::surface::paint_ambient_backdrop(
+                    frame.buffer_mut(),
+                    self.theme,
+                    crate::widgets::surface::AmbientBackdropMasks {
+                        preserve_reset: false,
+                        skip_reset,
+                        reset_resting: &[],
+                    },
+                );
+            }
+        }
         // Every picture's place is known now and nothing is drawn over the
         // panes yet: what lies under each picture is noted, to compare with
         // the finished frame (#2663).
@@ -2370,9 +2484,6 @@ impl App {
             frame.render_widget(popup, area);
         }
 
-        // Overlays render last so they sit on top of everything else. The port
-        // toast goes first so modals/menus paint above it.
-        //
         // The hover note popup (editor symbol hover / terminal annotation
         // note) renders here against the WHOLE frame, not the editor's
         // focused_area: its anchor may sit in the terminal panel, and the
@@ -2385,7 +2496,7 @@ impl App {
                 frame.render_widget(&*popup, area);
             }
         }
-        if let Some(popup) = self.hover_popup.as_mut() {
+        if let Some(popup) = self.thinking_popup.as_mut() {
             popup.theme = self.theme;
             let area = popup.area_for(frame.area());
             popup.last_area = area;
@@ -2393,54 +2504,17 @@ impl App {
                 frame.render_widget(&*popup, area);
             }
         }
-        self.render_port_toast(frame);
-        self.render_update_toast(frame);
-        self.render_zen_hint(frame);
-        // Source Control's menus hang from the view's `⋯` pill and the
-        // Commit button's `▾`: with the view or what they hang from off
-        // screen they close, so they never take keys unseen.
-        if !scm_drawn || self.scm_menu_layout().is_none() {
-            self.close_scm_menus();
+        if let Some(popup) = self.hover.popup.as_mut() {
+            popup.theme = self.theme;
+            let area = popup.area_for(frame.area());
+            popup.last_area = area;
+            if area.width > 0 && area.height > 0 {
+                frame.render_widget(&*popup, area);
+            }
         }
-        self.render_context_menu(frame);
-        self.render_prompt(frame);
-        self.render_local_open_confirm(frame);
-        self.render_discard_confirm(frame);
-        self.render_revert_hunk_confirm(frame);
-        self.render_discard_all_confirm(frame);
-        self.render_stash_drop_confirm(frame);
-        self.render_unsaved_scm_confirm(frame);
-        self.render_replace_all_confirm(frame);
-        self.render_broadcast_confirm(frame);
-        self.render_terminal_paste_confirm(frame);
-        self.render_run_block_confirm(frame);
-        self.render_unsaved_confirm(frame);
-        self.render_lossy_save_confirm(frame);
-        self.render_editor_find(frame);
-        self.render_terminal_find(frame);
-        self.render_file_finder(frame);
-        self.render_command_palette(frame);
-        // Above the pickers a tour step opens (#863), so they never hide
-        // the caption explaining them.
-        self.render_tour_caption(frame);
-        self.render_go_to_symbol(frame);
-        self.render_workspace_symbols(frame);
-        self.render_process_picker(frame);
-        self.render_zoxide_jump(frame);
-        self.render_command_history_popup(frame);
-        self.render_branch_picker(frame);
-        // Below the input prompt: Enter on a number or text setting opens
-        // the prompt over the editor, and drawn after it the editor hid it.
-        self.render_settings_editor(frame);
-        self.render_input_prompt(frame);
-        self.render_list_picker(frame);
-        self.render_shortcuts_modal(frame);
-        self.render_connect_dialog(frame);
-        // The startup unsupported-terminal nudge renders last so it sits above
-        // every other overlay until the user dismisses it.
-        self.render_approval_popup(frame);
-        self.render_terminal_warning(frame);
-        self.drop_covered_update_controls(frame.buffer_mut());
+        if self.has_any_overlay_to_render() {
+            self.render_active_overlays(frame, scm_drawn);
+        }
 
         // Chrome button-hint tooltip. Rendered at the top level against the
         // whole frame (not the editor's `focused_area`) because the controls it
@@ -2465,6 +2539,10 @@ impl App {
                 frame.render_widget(&*popup, area);
                 tooltip_area = Some(area);
             }
+            // Where the box actually landed, after the shift: the mouse keeps a
+            // long hint open while the pointer is on it and wheel-scrolls its
+            // hidden lines against this rect (#1104).
+            popup.last_area = tooltip_area.unwrap_or_default();
         }
         // Record the box so the post-draw flush can RE-PAINT it on top of any
         // sidebar OSC-1337 illustration (the no-repo hero / SSH empty-state).
@@ -2472,7 +2550,9 @@ impl App {
         // composite over the tooltip; re-emitting the box last wins the cell.
         self.ui_tooltip_area = tooltip_area;
 
-        self.render_screencast(frame, main_area);
+        if self.screencast.is_on() {
+            self.render_screencast(frame, main_area);
+        }
         // The last of the frame's drawing: a picture whose cells changed
         // since the note above has a pop-up over it, and waits (#2663).
         self.note_pictures_after_popups(frame.buffer_mut());
@@ -2486,30 +2566,37 @@ impl App {
             && self.cursor_visible_phase()
             && let Some((cx, cy)) = self.quick_input_caret()
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
 
         // A pane's caret shows only while no pop-up or right-click menu is
         // open: an open one has the keys, and a caret blinking through it
         // would point at text it is not about to edit (#2669). The quick
         // inputs, the New File box and the list picker are pop-ups too.
-        let pane_caret =
-            self.context_menu.is_none() && !self.popup_open() && self.cursor_visible_phase();
+        let pane_caret = self.context_menu.is_none()
+            && !self.popup_open()
+            && self.thinking_popup.is_none()
+            && self.cursor_visible_phase();
 
         // The host draws the editor caret, using the shape from sync_caret_style.
         if self.focus == Pane::Editor
             && pane_caret
-            && !self.hover_popup.as_ref().is_some_and(|popup| {
+            && !self.hover.popup.as_ref().is_some_and(|popup| {
                 popup.keyboard == crate::widgets::hover_popup::HoverKeyboard::Focused
             })
         {
             let pos = if self.editor.diff.is_some() {
                 self.editor.diff_caret_screen_pos()
+            } else if let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.notebook
+                && md.notebook_editing.is_some()
+            {
+                md.notebook_caret_screen_pos()
             } else {
                 self.editor.cursor_screen_pos()
             };
             if let Some((cx, cy)) = pos {
-                frame.set_cursor_position((cx, cy));
+                self.set_frame_cursor(frame, (cx, cy));
             }
         }
 
@@ -2520,9 +2607,9 @@ impl App {
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::SourceControl
             && pane_caret
-            && let Some((cx, cy)) = self.source_control.cursor_screen_pos()
+            && let Some((cx, cy)) = self.source_control.cursor_screen_pos(true)
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
 
         // Search-panel field caret and Extensions filter caret. Same software
@@ -2532,22 +2619,241 @@ impl App {
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Search
             && pane_caret
-            && let Some((cx, cy)) = self.search.cursor_screen_pos()
+            && let Some((cx, cy)) = self.search.cursor_screen_pos(true)
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Extensions
             && pane_caret
-            && let Some((cx, cy)) = self.extensions.cursor_screen_pos()
+            && let Some((cx, cy)) = self.extensions.cursor_screen_pos(true)
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
         self.park_screen_reader_cursor(frame);
         crate::startup_trace::mark("status bar and popups drawn");
     }
 
+    #[cold]
+    #[inline(never)]
+    fn render_non_explorer_sidebar(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        side_cx: &crate::widgets::view_cx::ViewCx,
+        usable_area: Rect,
+    ) -> bool {
+        let mut scm_drawn = false;
+        match self.sidebar_view {
+            SidebarView::Explorer => {}
+            SidebarView::Search => self.search.draw(side_cx, usable_area, frame.buffer_mut()),
+            SidebarView::SourceControl => {
+                scm_drawn = true;
+                // The COMMITS graph section docks under the change list,
+                // capped at half the strip (like the Explorer sub-views).
+                // Hidden entirely while the repo empty-state hero shows.
+                let graph_h = if self.source_control.status.in_repo {
+                    self.commit_graph
+                        .desired_height(usable_area.height)
+                        .min(usable_area.height.saturating_sub(6))
+                } else {
+                    0
+                };
+                let scm_area = Rect {
+                    height: usable_area.height - graph_h,
+                    ..usable_area
+                };
+                self.sync_nested_repos();
+                self.source_control
+                    .draw(side_cx, scm_area, frame.buffer_mut());
+                if graph_h > 0 {
+                    let graph_area = Rect {
+                        y: usable_area.y + usable_area.height - graph_h,
+                        height: graph_h,
+                        ..usable_area
+                    };
+                    self.commit_graph.has_keys = self.source_control.keys
+                        == crate::widgets::source_control::KeyStop::Commits;
+                    self.commit_graph
+                        .draw(side_cx, graph_area, frame.buffer_mut());
+                } else {
+                    self.commit_graph.last_area = Rect::default();
+                }
+            }
+            SidebarView::Remote => self.remote.draw(side_cx, usable_area, frame.buffer_mut()),
+            SidebarView::RunDebug => {
+                // Keep active file / runnability / launch.json count synced
+                // whenever the focused file changes while Run & Debug stays
+                // open (#2943), and refresh breakpoints before drawing.
+                self.sync_run_debug_if_file_changed();
+                self.sync_breakpoint_list();
+                self.run_debug
+                    .draw(side_cx, usable_area, frame.buffer_mut())
+            }
+            SidebarView::Extensions => {
+                self.extensions
+                    .draw(side_cx, usable_area, frame.buffer_mut())
+            }
+            SidebarView::Testing => self.testing.draw(side_cx, usable_area, frame.buffer_mut()),
+            SidebarView::CodeQL => {
+                let running = self.codeql_jobs.run.as_ref().map(|(_, since)| {
+                    (self.codeql_jobs.run_name.clone(), since.elapsed().as_secs())
+                });
+                self.codeql.set_running(running);
+                self.codeql.draw(side_cx, usable_area, frame.buffer_mut())
+            }
+        }
+        scm_drawn
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn render_non_terminal_panel(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        panel_cx: &crate::widgets::view_cx::ViewCx,
+        content: Rect,
+    ) {
+        match self.bottom_panel_tab {
+            BottomPanelTab::Terminal => {}
+            BottomPanelTab::Problems => {
+                // The terminals are hidden behind the PROBLEMS view.
+                self.hide_terminal_panes();
+                self.problems.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+            BottomPanelTab::Output => {
+                self.hide_terminal_panes();
+                // Drawn from the channel as it is now (#2861): the tab may
+                // have been shown since the tick last brought it up to date.
+                self.output.sync();
+                self.output.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+            BottomPanelTab::Ports => {
+                self.hide_terminal_panes();
+                self.ports.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+            BottomPanelTab::Captures => {
+                self.hide_terminal_panes();
+                self.captures.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+        }
+    }
+
+    fn has_any_overlay_to_render(&self) -> bool {
+        self.port_toast.is_some()
+            || self.update_toast.is_some()
+            || self.update_card_rect.is_some()
+            || self.zen_hint_until.is_some()
+            || self.context_menu.is_some()
+            || self.prompt.is_some()
+            || self.pending_local_open.is_some()
+            || self.pending_discard.is_some()
+            || self.pending_revert_hunk.is_some()
+            || self.pending_discard_all
+            || self.pending_stash_drop.is_some()
+            || self.pending_unsaved_scm.is_some()
+            || self.pending_replace_all.is_some()
+            || self.pending_broadcast_enable
+            || self.pending_terminal_paste.is_some()
+            || self.pending_run_block.is_some()
+            || self.pending_rerun_command.is_some()
+            || self.pending_unsaved.is_some()
+            || self.pending_lossy_save.is_some()
+            || self.editor_find.is_some()
+            || self.terminal_find.is_some()
+            || self.file_finder.is_some()
+            || self.command_palette.is_some()
+            || self.tour.is_some()
+            || self.go_to_symbol.is_some()
+            || self.workspace_symbols.is_some()
+            || self.process_picker.is_some()
+            || self.zoxide_jump.is_some()
+            || self.command_history_popup.is_some()
+            || self.branch_picker.is_some()
+            || self.settings_editor.is_some()
+            || self.input_prompt.is_some()
+            || self.list_picker.is_some()
+            || self.shortcuts_modal.is_some()
+            || self.shortcut_capture.is_some()
+            || self.connect_dialog.is_some()
+            || self.approval_ui.is_some()
+            || self.message_card.is_some()
+            || self.pending_terminal_warning
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn render_active_overlays(&mut self, frame: &mut ratatui::Frame, scm_drawn: bool) {
+        // Overlays render last so they sit on top of everything else. The port
+        // toast goes first so modals/menus paint above it.
+        self.render_port_toast(frame);
+        self.render_update_toast(frame);
+        self.render_zen_hint(frame);
+        // Source Control's menus hang from the view's `⋯` pill and the
+        // Commit button's `▾`: with the view or what they hang from off
+        // screen they close, so they never take keys unseen.
+        if !scm_drawn || self.scm_menu_layout().is_none() {
+            self.close_scm_menus();
+        }
+        self.render_context_menu(frame);
+        self.render_prompt(frame);
+        self.render_local_open_confirm(frame);
+        self.render_discard_confirm(frame);
+        self.render_revert_hunk_confirm(frame);
+        self.render_discard_all_confirm(frame);
+        self.render_stash_drop_confirm(frame);
+        self.render_unsaved_scm_confirm(frame);
+        self.render_replace_all_confirm(frame);
+        self.render_broadcast_confirm(frame);
+        self.render_terminal_paste_confirm(frame);
+        self.render_run_block_confirm(frame);
+        self.render_rerun_command_confirm(frame);
+        self.render_unsaved_confirm(frame);
+        self.render_lossy_save_confirm(frame);
+        self.render_editor_find(frame);
+        self.render_terminal_find(frame);
+        self.render_file_finder(frame);
+        self.render_command_palette(frame);
+        // Above the pickers a tour step opens (#863), so they never hide
+        // the caption explaining them. The theme picker its palette step
+        // opens is a list picker (#1036), drawn further up: the caption goes
+        // over that one, or its backdrop dims the caption.
+        let caption_over_list_picker = self.list_picker.is_some()
+            && self.tour.as_ref().is_some_and(|run| run.step_opened_modal);
+        if !caption_over_list_picker {
+            self.render_tour_caption(frame);
+        }
+        self.render_go_to_symbol(frame);
+        self.render_workspace_symbols(frame);
+        self.render_process_picker(frame);
+        self.render_zoxide_jump(frame);
+        self.render_command_history_popup(frame);
+        self.render_branch_picker(frame);
+        // Below the input prompt: Enter on a number or text setting opens
+        // the prompt over the editor, and drawn after it the editor hid it.
+        self.render_settings_editor(frame);
+        self.render_input_prompt(frame);
+        self.render_list_picker(frame);
+        if caption_over_list_picker {
+            self.render_tour_caption(frame);
+        }
+        self.render_shortcuts_modal(frame);
+        self.render_connect_dialog(frame);
+        // The startup unsupported-terminal nudge renders last so it sits above
+        // every other overlay until the user dismisses it.
+        self.render_approval_popup(frame);
+        self.render_shortcut_capture(frame);
+        self.render_message_card(frame);
+        self.render_terminal_warning(frame);
+        self.drop_covered_update_controls(frame.buffer_mut());
+    }
+
     /// What screen reader mode describes this frame (#621).
+    #[cold]
+    #[inline(never)]
     pub(super) fn a11y_snapshot(&self) -> crate::a11y::Snapshot {
         use crate::a11y::Snapshot;
         let tr = |s: &str| crate::i18n::tr(s).into_owned();
@@ -2595,13 +2901,7 @@ impl App {
         if let Some(p) = &self.branch_picker {
             use super::scm::BranchPurpose;
             use crate::widgets::branch_picker::BranchAction;
-            let title = match self.branch_purpose {
-                BranchPurpose::Checkout => "Checkout / Create Branch",
-                BranchPurpose::CreateFrom => "Create Branch from",
-                BranchPurpose::Delete => "Delete Branch",
-                BranchPurpose::Merge => "Merge Branch",
-                BranchPurpose::Rebase => "Rebase onto Branch",
-            };
+            let title = self.branch_purpose.title();
             let item = if self.branch_purpose == BranchPurpose::Checkout {
                 p.selected_action().map(|a| match a {
                     BranchAction::Checkout(name) | BranchAction::Track { name, .. } => name,
@@ -2634,7 +2934,12 @@ impl App {
             } else {
                 j.selected_path().map(|p| p.display().to_string())
             };
-            return picker("Jump to Directory", item);
+            let heading = if j.add_folder {
+                "Add Folder to Workspace"
+            } else {
+                "Jump to Directory"
+            };
+            return picker(heading, item);
         }
         if let Some(p) = &self.process_picker {
             return picker(
@@ -2716,7 +3021,8 @@ impl App {
                     )),
                     diagnostic,
                     item: self
-                        .completion_popup
+                        .completion
+                        .popup
                         .as_ref()
                         .and_then(|c| c.selected_item())
                         .map(|c| c.label.clone()),
@@ -2814,6 +3120,16 @@ impl App {
             (tr(title), item)
         };
         let yes_no = |yes: &str| format!("{}. {}", tr(yes), tr("N or Escape, no"));
+        if let Some(card) = &self.message_card {
+            return Some(said(
+                &card.title,
+                std::slice::from_ref(&card.text),
+                &[tr("Escape closes. C copies")],
+            ));
+        }
+        if let Some((body, action)) = self.shortcut_capture_text() {
+            return Some(said("Keyboard Shortcut", &[body], &[action]));
+        }
         if self.pending_terminal_warning {
             return Some(said(
                 "Unsupported terminal",
@@ -2890,7 +3206,11 @@ impl App {
                 .unwrap_or_else(|| String::from("Enter to confirm, Escape to cancel"));
             return Some(said(&p.title, &[tr(&p.placeholder)], &[tr(&hint)]));
         }
-        if let Some(ed) = &self.settings_editor {
+        // A choice picker opened from the Settings editor sits on top of it;
+        // let `a11y_snapshot` speak the picker instead of the setting behind it.
+        if self.list_picker.is_none()
+            && let Some(ed) = &self.settings_editor
+        {
             let target = if ed.target == crate::config_layers::LayerKind::Workspace {
                 tr("Settings, writing to workspace")
             } else {
@@ -2930,6 +3250,23 @@ impl App {
                     format!("D, {}", tr(&format!("D{discard}"))),
                     tr("Escape, cancel"),
                 ],
+            ));
+        }
+        if let Some(pending) = &self.pending_rerun_command {
+            let title = if !pending.authenticated {
+                "Re-run unverified command?"
+            } else if pending.destructive {
+                "Re-run command? It looks destructive"
+            } else {
+                "Re-run command?"
+            };
+            return Some(said(
+                title,
+                &[
+                    format!("{} {}", tr("in pane"), pending.pane_name),
+                    pending.cmd.lines().collect::<Vec<_>>().join("; "),
+                ],
+                &[yes_no("Y, yes, run")],
             ));
         }
         if let Some(block) = &self.pending_run_block {
@@ -2981,12 +3318,7 @@ impl App {
             ));
         }
         if self.pending_broadcast_enable {
-            let receiving = self
-                .terminals
-                .iter()
-                .filter(|t| !t.broadcast_excluded)
-                .count()
-                .max(1);
+            let receiving = self.broadcast_target_count().max(1);
             return Some(said(
                 "Broadcast input to all panes?",
                 &[format!(
@@ -3006,9 +3338,11 @@ impl App {
                 tr("Files are rewritten on disk"),
             ];
             if skipped > 0 {
-                parts.push(format!(
-                    "{skipped} open file(s) with unsaved changes will be skipped"
-                ));
+                parts.push(
+                    self.replace_all_skip_notice(skipped)
+                        .trim_end_matches('.')
+                        .to_string(),
+                );
             }
             return Some(said(
                 "Replace all?",
@@ -3351,22 +3685,32 @@ impl App {
 
     /// Accessibility: Toggle Screen Reader Mode (#621), persisted.
     pub(super) fn toggle_screen_reader(&mut self) {
-        self.screen_reader = !self.screen_reader;
-        self.announcer.reset();
-        self.a11y_event = None;
+        self.set_screen_reader(!self.screen_reader);
         self.status = String::from(if self.screen_reader {
             "Screen reader mode: on"
         } else {
             "Screen reader mode: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_screen_reader(self.screen_reader));
-        }
+        let on = self.screen_reader;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_screen_reader(on)
+        };
+        self.note_saved_setting(saved, |s| s.screen_reader = on);
+    }
+
+    /// Turn screen reader mode on or off: the toggle, and a settings reload
+    /// that changed it (#2907). What was being announced starts over.
+    pub(super) fn set_screen_reader(&mut self, on: bool) {
+        self.screen_reader = on;
+        self.announcer.reset();
+        self.a11y_event = None;
     }
 
     /// Where screen reader mode parks the cursor when no caret is showing:
     /// the terminal's own cursor, else the start of the announcement.
-    pub(super) fn park_screen_reader_cursor(&self, frame: &mut ratatui::Frame) {
+    pub(super) fn park_screen_reader_cursor(&mut self, frame: &mut ratatui::Frame) {
         if !self.screen_reader {
             return;
         }
@@ -3391,7 +3735,7 @@ impl App {
                     .modifier
                     .insert(ratatui::style::Modifier::REVERSED);
             }
-            frame.set_cursor_position(pos);
+            self.set_frame_cursor(frame, pos);
             return;
         }
         if self.cursor_should_be_visible() {
@@ -3401,17 +3745,18 @@ impl App {
         // the reader belongs on what the pop-up says (#2673 review).
         if self.focus == Pane::Terminal
             && !self.popup_open()
+            && self.thinking_popup.is_none()
             && self.context_menu.is_none()
             && let Some(pos) = self
                 .terminals
                 .get(self.active_terminal)
                 .and_then(|t| t.screen_cursor())
         {
-            frame.set_cursor_position(pos);
+            self.set_frame_cursor(frame, pos);
             return;
         }
         if let Some(pos) = self.announce_pos {
-            frame.set_cursor_position(pos);
+            self.set_frame_cursor(frame, pos);
         }
     }
 }

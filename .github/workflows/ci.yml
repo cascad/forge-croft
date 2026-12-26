@@ -27,7 +27,17 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request makes the run on its previous head redundant: only
+# the run on the current head decides whether it can merge, and the runners are
+# shared, so each replaced commit's run used to wait its turn and hold a runner
+# the current heads were waiting for (#2870). Pushes to main group by commit, so
+# none of them is cancelled. macos.yml does the same.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
+  CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # The branch this pull request lands on: the checks below diff against it.
@@ -36,6 +46,10 @@ env:
   # request below this one as part of it, and a split declaring
   # `pure-move: true` failed on a doc fix made in the one under it (#2390).
   PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+  # The commit that branch was at when this run's event fired. For a stacked
+  # pull request whose base has since merged and been deleted, the steps use
+  # it in the branch's place (#2774).
+  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
 jobs:
   release-hygiene:
@@ -53,7 +67,14 @@ jobs:
     # version-bump.yml notes the crates that moved itself.
     name: release notes
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    # Only the owner's pushes and same-repository PRs can request a worker.
+    # The controller checks the source independently before registering a
+    # single-use runner for this attempt. Unset CI_LINUX_POOL to opt out.
+    runs-on: &linux-runner >-
+      ${{ vars.CI_LINUX_POOL == 'croft-aci' && github.actor == github.repository_owner &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          format('croft-aci-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     # This job runs a SCRIPT from the submitted branch, so it takes the same
     # posture the doc-ownership job below documents: only what it needs to
     # read the diff, and no checkout token left in the local git config for
@@ -79,7 +100,11 @@ jobs:
         # src/release_notes/<version>.md, whether or not it ships.
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$PR_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/release.py check "$base" HEAD
 
   doc-ownership:
@@ -96,7 +121,7 @@ jobs:
     # is the exact fingerprint. Validated against both known instances.
     name: doc comments stay with their function
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: *linux-runner
     # This job runs a script FROM the submitted branch, so a PR can change what
     # executes here. Give it only what it needs to read the diff, and keep the
     # checkout token out of the local git config where that script could reach
@@ -112,7 +137,11 @@ jobs:
       - name: No function may lose its doc comment
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$PR_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/check_doc_ownership.py "$base" HEAD
       # The pure-move check asks the pinned rustfmt whether an item that a
       # wider visibility made too long was only laid out anew.
@@ -126,7 +155,11 @@ jobs:
       - name: A declared pure move only moves code
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$PR_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/check_pure_move.py --if-declared "$base" HEAD
       # ARCHITECTURE.md's tree carries the reasons behind each module, and a
       # rewrite can cut a line's rationale away while the row and its
@@ -136,7 +169,11 @@ jobs:
       - name: No module may lose its reasoning
         run: |
           set -euo pipefail
-          base="$(git merge-base "origin/$PR_BASE_REF" HEAD)"
+          # A stacked base branch is deleted once it merges; a run that
+          # waited past that compares with the commit it was stacked on.
+          from="origin/$PR_BASE_REF"
+          git rev-parse -q --verify "$from^{commit}" >/dev/null || from="$PR_BASE_SHA"
+          base="$(git merge-base "$from" HEAD)"
           python3 scripts/check_arch_content.py "$base"
 
       - name: binstall metadata must match what release.yml builds
@@ -148,9 +185,20 @@ jobs:
 
   test:
     name: clippy + tests
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the ubuntu-26.04 image ubuntu-latest started
+    # rolling to (20261207) ships no Ubuntu archive in its apt sources, so
+    # `apt-get update` refreshes only packages.microsoft.com and the install
+    # step below cannot find zsh or poppler-utils on any runner it lands on.
+    # Move to 26.04 once that image installs them.
+    runs-on: >-
+      ${{ vars.CI_LINUX_POOL == 'croft-aci' && github.actor == github.repository_owner &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          format('croft-aci-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The suite's terminal tests drive /bin/zsh (the shim they exist to
       # cover) and the PDF tests rasterise through poppler's pdftoppm - the
       # same binaries croft needs at runtime on a Linux box. The Forge smoke
@@ -204,43 +252,45 @@ jobs:
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Formatting (pinned rustfmt, zero diffs)
-        run: cargo fmt --check
-      - name: Package stays under crates.io's 10 MiB limit
+        run: cargo fmt --all --check
+      - name: Packages stay under crates.io's 10 MiB limit
         # crates.io refuses a .crate over 10 MiB (10485760 bytes), and only
         # the upload finds out: publish-crate.yml uploads last, after the
         # tag and the GitHub release are out, and its dry run before them
-        # never reaches the upload. The package was 9308884 bytes when this
-        # gate went in, so it fails at 9.5 MiB, while there is still room to
-        # choose what to drop. --no-verify: this measures the archive only,
-        # in seconds; that dry run is what proves it builds. Early in the
-        # job so a failing test cannot skip it.
+        # never reaches the upload. Fail at 9.5 MiB on every workspace crate so
+        # there is still room to choose what to drop. --no-verify: this
+        # measures the archives only, in seconds; that dry run is what proves
+        # they build. Early in the job so a failing test cannot skip it.
         run: |
           set -euo pipefail
-          # Exactly one .crate may be measured, so none is left from an
-          # earlier version in a restored target/.
+          # Only this run's .crate files may be measured, so none is left from
+          # an earlier version in a restored target/.
           rm -rf target/package
-          cargo package --locked --no-verify --allow-dirty
-          crates=(target/package/croft-software-*.crate)
-          [ "${#crates[@]}" -eq 1 ] && [ -f "${crates[0]}" ] \
-            || { echo "::error::expected one croft-software .crate in target/package"; exit 1; }
-          size="$(stat -c %s "${crates[0]}")"
+          cargo package --workspace --locked --no-verify --allow-dirty
+          crates=(target/package/croft-software*.crate)
+          [ "${#crates[@]}" -eq 6 ] \
+            || { echo "::error::expected 6 workspace .crate archives in target/package, found ${#crates[@]}: ${crates[*]}"; exit 1; }
           limit=9961472
-          echo "${crates[0]} is $size bytes; this gate fails above $limit, crates.io above 10485760"
-          if [ "$size" -gt "$limit" ]; then
-            echo "::error::the crate is $size bytes, over the $limit-byte gate. Add files the build never reads to \`exclude\` in Cargo.toml (include_str! and include_bytes! read only assets/, src/, docs/*.md and README.md), or shrink an included asset. \`cargo package --list\` shows what ships; the largest files (uncompressed) follow."
-            # sed, not head: head stops reading early, sort then dies of
-            # SIGPIPE, and pipefail ends the step before the `exit 1`.
-            tar -tvzf "${crates[0]}" | sort -k3,3nr | sed -n '1,15p'
-            exit 1
-          fi
+          for archive in "${crates[@]}"; do
+            [ -f "$archive" ] || { echo "::error::missing archive $archive"; exit 1; }
+            size="$(stat -c %s "$archive")"
+            echo "$archive is $size bytes; this gate fails above $limit, crates.io above 10485760"
+            if [ "$size" -gt "$limit" ]; then
+              echo "::error::$archive is $size bytes, over the $limit-byte gate. Add files the build never reads to \`exclude\` in Cargo.toml, or shrink an included asset. \`cargo package --list\` shows what ships; the largest files (uncompressed) follow."
+              # sed, not head: head stops reading early, sort then dies of
+              # SIGPIPE, and pipefail ends the step before the `exit 1`.
+              tar -tvzf "$archive" | sort -k3,3nr | sed -n '1,15p'
+              exit 1
+            fi
+          done
       - name: Clippy (zero warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Issue-vetting script tests (stdlib, no venv)
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Tests
         # The suite spawns PTYs and real shells; keep the thread count modest
         # so the timing-sensitive terminal tests are not starved.
-        run: cargo test --locked
+        run: cargo test --workspace --locked
         env:
           RUST_TEST_THREADS: 4
       - name: Forge workbench smoke tests
@@ -264,7 +314,7 @@ jobs:
 
   cross-musl:
     name: ship-path build (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: *linux-runner
     strategy:
       fail-fast: false
       matrix:
@@ -274,6 +324,8 @@ jobs:
           - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup show
       - name: Add the target to the PINNED toolchain

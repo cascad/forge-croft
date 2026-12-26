@@ -115,12 +115,7 @@ pub fn resolve(
             source: Source::Settings,
         };
     }
-    let on_path = path_env
-        .map(|p| std::env::split_paths(p).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join(exe_name()))
-        .find(|p| p.is_file());
+    let on_path = crate::proc::find::on_path_in(exe_name(), path_env);
     if let Some(program) = on_path {
         return Resolved {
             program,
@@ -219,15 +214,18 @@ pub fn install_from_zip(zip: &Path, root: &Path, version: &str) -> Result<PathBu
 
 /// Fetch the newest release's version from [`RELEASES_LATEST_URL`].
 fn fetch_latest() -> Result<String, String> {
-    let resp = crate::net::builder(RELEASES_LATEST_URL)
+    let mut resp = crate::net::builder(RELEASES_LATEST_URL)
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .get(RELEASES_LATEST_URL)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| e.to_string())?;
-    let body = resp.into_string().map_err(|e| e.to_string())?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
     crate::update_check::latest_from_release_json(&body)
         .ok_or_else(|| String::from("GitHub's answer named no release version"))
 }
@@ -242,10 +240,10 @@ fn download(url: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<(),
         .timeout_read(std::time::Duration::from_secs(60))
         .build()
         .get(url)
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| e.to_string())?;
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_body().into_reader();
     let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 1 << 16];
     let mut total = 0u64;
@@ -354,9 +352,34 @@ pub fn write_test_archive(zip: &Path, launcher: &str) {
 mod tests {
     use super::*;
 
+    /// An empty program at `path` that can run.
     fn touch(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// #2808: a `codeql` on PATH that cannot run is passed over for the
+    /// next one, as a shell passes it over.
+    #[test]
+    fn a_codeql_on_path_that_cannot_run_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, second) = (tmp.path().join("a"), tmp.path().join("b"));
+        touch(&first.join(exe_name()));
+        std::fs::set_permissions(
+            first.join(exe_name()),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        touch(&second.join(exe_name()));
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let r = resolve(None, None, Some(&path), &tmp.path().join("cache"));
+        assert_eq!(
+            (r.program, r.source),
+            (second.join(exe_name()), Source::Path)
+        );
     }
 
     #[test]

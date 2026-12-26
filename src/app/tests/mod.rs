@@ -182,6 +182,12 @@ fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
 }
 
+/// Whether side-bar `view` has the keyboard: the side bar has focus and
+/// shows it, which is what the side bar draws the view's focus from.
+fn side_view_has_keys(app: &App, view: SidebarView) -> bool {
+    app.focus == Pane::Tree && app.sidebar_view == view
+}
+
 /// A key check of the key router.
 #[cfg(not(target_os = "macos"))]
 type KeyPredicate = fn(KeyEvent) -> bool;
@@ -219,8 +225,15 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_toggle_line_comment_key,
         is_toggle_block_comment_key,
         is_toggle_wrap_key,
+        is_align_cursors_key,
+        is_align_cursors_pad_front_key,
+        is_align_cursors_using_tabs_key,
+        is_align_cursors_using_auto_key,
+        is_align_line_last_cursors_key,
+        is_run_selected_text_key,
         is_switch_header_source_key,
         is_tree_zoxide_jump_key,
+        is_tree_redo_key,
         is_tree_new_file_key,
         is_tree_new_folder_key,
         is_tree_rename_key,
@@ -304,14 +317,13 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_peek_definition_key,
         is_go_to_references_key,
         is_run_to_cursor_key,
+        is_jump_to_cursor_key,
         is_show_context_menu_key,
         is_peek_references_key,
         is_go_to_declaration_key,
         is_go_to_type_definition_key,
         is_go_to_implementation_key,
         is_vim_toggle_key,
-        is_editor_line_home_key,
-        is_editor_line_end_key,
         is_editor_kill_to_eol_key,
         is_editor_kill_to_bol_key,
         is_editor_open_line_below_key,
@@ -465,6 +477,11 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         Some(&root.join("selected-for-compare.rs")),
     );
     all.extend(tree.into_iter().map(|(_, a)| a));
+    let mut node = file_node(root);
+    node.is_dir = true;
+    let folder =
+        build_tree_context_menu_items(Some(&node), root, &[root.to_path_buf()], root, None, None);
+    all.extend(folder.into_iter().map(|(_, a)| a));
     let (row, col, line) = (0, 0, 0);
     let path = file.to_path_buf();
     all.extend([
@@ -495,6 +512,18 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         MenuAction::ShowCommandPalette,
         MenuAction::OpenThemePicker,
         MenuAction::ToggleBreakpointAt { line },
+        MenuAction::DebugCursorAt {
+            path: file.into(),
+            line,
+            inspection: 0,
+            jump: false,
+        },
+        MenuAction::DebugCursorAt {
+            path: file.into(),
+            line,
+            inspection: 0,
+            jump: true,
+        },
         MenuAction::EditBreakpointConditionAt { line },
         MenuAction::EditLogpointAt { line },
         MenuAction::ToggleBookmarkAt { line },
@@ -513,6 +542,8 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
             last: 0,
         },
         MenuAction::MakeRoot(root.join("src")),
+        MenuAction::ExplorerUndo,
+        MenuAction::ExplorerRedo,
         MenuAction::TerminalCopySelection,
         MenuAction::TerminalPaste,
         MenuAction::TerminalQuickSelect,
@@ -538,6 +569,7 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         input: None,
         output_start: 0,
         output_end: 0,
+        authenticated: true,
     };
     all.extend([
         MenuAction::CopyCommandOutput(0, finished),
@@ -800,6 +832,7 @@ fn file_node(path: &Path) -> crate::widgets::file_tree::Node {
         expanded: false,
         loaded: false,
         folded: 0,
+        symlink: None,
     }
 }
 
@@ -816,7 +849,7 @@ fn type_into_sheet(app: &mut App, text: &str) {
 fn prices_xlsx_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("prices.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("item");
     ws.cell_mut((2u32, 1u32)).set_value("price");
@@ -824,7 +857,7 @@ fn prices_xlsx_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
         ws.cell_mut((1u32, row as u32 + 2)).set_value(*item);
         ws.cell_mut((2u32, row as u32 + 2)).set_value_number(*price);
     }
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
     assert!(app.editor.sheet.is_some());
@@ -842,7 +875,7 @@ fn sheet_cell_on_screen(app: &App, row: usize, col: usize) -> (u16, u16) {
 }
 
 fn xlsx_value(p: &std::path::Path, col: u32, row: u32) -> String {
-    let book = umya_spreadsheet::reader::xlsx::read(p).unwrap();
+    let book = crate::sheet::test_xlsx::read(p).unwrap();
     book.sheet(0)
         .unwrap()
         .cell((col, row))
@@ -1195,7 +1228,7 @@ fn own_settings(app: &mut App) -> tempfile::TempDir {
 /// clipboard, or `None` when nothing went over the relay.
 fn relay_copied(app: &mut App, copy: impl FnOnce(&mut App)) -> Option<String> {
     let home = tempfile::tempdir().unwrap();
-    app.is_relay_session = true;
+    app.session.relay_key = Some(String::from("testrelay"));
     let (log, inbox) = with_relay_home(home.path(), || {
         let log = app.relay_log_path().expect("relay log path derivable");
         let inbox = app.relay_inbox_path().expect("relay inbox path derivable");
@@ -1392,7 +1425,7 @@ fn python_module(defs: usize) -> String {
 /// outline keys on it.
 fn note_edit_for_outline(app: &mut App) {
     let path = app.editor.path.clone().unwrap();
-    app.lsp_last_seen.insert(path, app.editor.edit_seq);
+    app.lsp.last_seen.insert(path, app.editor.edit_seq);
 }
 
 fn diag(
@@ -1652,6 +1685,7 @@ fn local_test_spawn(cfg: &crate::pair::PairConfig) -> anyhow::Result<crate::pair
         task: None,
         provider: crate::pair::Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     })
 }
@@ -1675,10 +1709,10 @@ fn owner_and_pilot_on(tmp: &tempfile::TempDir, text: &str) -> (App, crate::colla
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     owner.open_file_at_launch(&file);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.collab.is_none() {
+    while owner.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner never joined the relay");
         owner.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
@@ -1798,6 +1832,30 @@ fn place_editor_pane(app: &mut App) -> (u16, u16) {
 
 fn wheel(app: &mut App, kind: crossterm::event::MouseEventKind, col: u16, row: u16) {
     app.handle_mouse(mouse(kind, col, row));
+}
+
+/// Let the PDF previews' work that runs off the UI thread land (#2824): a
+/// page turn, the page count and a click's link read are jobs, and the tick
+/// shows what finished.
+fn settle_pdf(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.poll_pdf_previews();
+        let busy = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|group| group.editors.iter())
+            .any(|ed| ed.pdf_jobs.busy() || ed.pdf_jobs.waiting_click.is_some());
+        if !busy {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF work must land; status: {}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn require_pdf_backend() {
@@ -2064,12 +2122,14 @@ fn linked_tick_only(app: &mut App) -> Option<u64> {
 }
 
 fn answer_linked(app: &App, id: u64, ranges: Vec<(u32, u32, u32, u32)>) {
-    app.lsp.as_ref().unwrap().push_linked_editing_for_test(
-        crate::lsp::manager::LinkedEditingResult {
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_linked_editing_for_test(crate::lsp::manager::LinkedEditingResult {
             request_id: id,
             ranges,
-        },
-    );
+        });
 }
 
 /// A file with two functions, `fn b` the LAST thing in it (no trailing
@@ -2380,7 +2440,7 @@ fn app_with_breakpoints() -> (tempfile::TempDir, App, PathBuf, PathBuf) {
 /// Poll until the set shrinks below `from` members or two seconds pass.
 fn poll_until_shrinks(app: &mut App, from: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.debug_sessions.len() >= from && std::time::Instant::now() < deadline {
+    while app.debug.sessions.len() >= from && std::time::Instant::now() < deadline {
         app.poll_dap();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -2575,6 +2635,7 @@ fn long_task(label: &str) -> crate::tasks::Task {
         is_build: false,
         is_default: false,
         problem_matcher: None,
+        runs_pytest: false,
         is_background: false,
         vscode: None,
     }
@@ -2661,7 +2722,7 @@ fn fake_codeql(dir: &std::path::Path, body: &str, code: i32, err: &str) -> std::
 /// Drain the query run until it lands, or fail after a few seconds.
 fn wait_for_codeql(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.codeql_run.is_some() {
+    while app.codeql_jobs.run.is_some() {
         app.drain_codeql_run();
         assert!(
             std::time::Instant::now() < deadline,
@@ -2842,7 +2903,7 @@ fn settle_viewed_writes(app: &mut App) {
         "the viewed mutations",
         || {
             app.poll_pr_gh();
-            app.pr_viewed_queue.is_empty() && app.pr_viewed_write.is_none()
+            app.review.pr_viewed_queue.is_empty() && app.review.pr_viewed_write.is_none()
         },
     );
 }

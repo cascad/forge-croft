@@ -38,6 +38,7 @@ permissions:
   contents: read
 
 env:
+  CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -79,6 +80,12 @@ jobs:
         # From the checkout, so rust-toolchain.toml resolves the channel.
         run: rustup target add ${{ matrix.target }}
 
+      - name: Add llvm-tools for PGO profile merging
+        # Ensures llvm-profdata matches the pinned rustc's exact LLVM version
+        # regardless of the runner image's Xcode Command Line Tools or system LLVM.
+        if: endsWith(matrix.target, '-apple-darwin') || matrix.target == 'x86_64-unknown-linux-musl'
+        run: rustup component add llvm-tools
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
@@ -93,12 +100,19 @@ jobs:
 
       - name: Build
         run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            WORK_DIR="${RUNNER_TEMP:-/tmp}/croft-linux-pgo-${{ matrix.target }}" \
+              scripts/build_release_linux_musl.sh \
+              --target "${{ matrix.target }}" \
+              --output "target/${{ matrix.target }}/release/croft"
+          elif [ "${{ matrix.cross }}" = "true" ]; then
             cargo zigbuild --profile release --locked --bin croft \
               --target ${{ matrix.target }}
           else
-            cargo build --profile release --locked --bin croft \
-              --target ${{ matrix.target }}
+            WORK_DIR="${RUNNER_TEMP:-/tmp}/croft-macos-pgo-${{ matrix.target }}" \
+              scripts/build_release_macos.sh \
+              --target "${{ matrix.target }}" \
+              --output "target/${{ matrix.target }}/release/croft"
           fi
 
       - name: The artifact must exist and be the right kind of binary
@@ -118,8 +132,16 @@ jobs:
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)  file "$bin" | grep -qE 'ELF 64-bit LSB.*x86-64' ;;
             aarch64-unknown-linux-musl) file "$bin" | grep -qE 'ELF 64-bit LSB.*aarch64' ;;
-            x86_64-apple-darwin)        file "$bin" | grep -qE 'Mach-O 64-bit.*(x86_64|x86-64)' ;;
-            aarch64-apple-darwin)       file "$bin" | grep -qE 'Mach-O 64-bit.*arm64e?' ;;
+            x86_64-apple-darwin)
+              file "$bin" | grep -qE 'Mach-O 64-bit.*(x86_64|x86-64)'
+              codesign --verify --deep --strict --verbose=2 "$bin"
+              codesign -dv --verbose=2 "$bin" 2>&1 | grep -q 'runtime'
+              ;;
+            aarch64-apple-darwin)
+              file "$bin" | grep -qE 'Mach-O 64-bit.*arm64e?'
+              codesign --verify --deep --strict --verbose=2 "$bin"
+              codesign -dv --verbose=2 "$bin" 2>&1 | grep -q 'runtime'
+              ;;
             # A `case` with no match exits 0, so without this arm the whole
             # assertion becomes a silent no-op for any target the list does
             # not name - green step, unchecked artifact (#551). Adding a
@@ -149,6 +171,7 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --locked --version 0.5.9
           cargo cyclonedx --format json --spec-version 1.5 \
+            --describe binaries \
             --target ${{ matrix.target }} \
             --override-filename "croft-${{ matrix.target }}.cdx"
           mv "croft-${{ matrix.target }}.cdx.json" dist/
@@ -294,7 +317,7 @@ jobs:
           # hashes the bytes that actually arrived.
           sha256sum -c SHA256SUMS
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Sign the checksum file, not each archive: every archive and SBOM is
       # bound to SHA256SUMS by its sum, so one signature covers all eight.
@@ -400,7 +423,7 @@ jobs:
           fi
           # --no-verify: the build jobs above already compiled this exact
           # commit for every target; verifying would build it once more.
-          cargo publish --locked --no-verify
+          cargo publish --workspace --locked --no-verify
 
   homebrew:
     name: bump the Homebrew formula

@@ -39,7 +39,7 @@ impl App {
     }
 
     pub fn drain_lsp_definition(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let mut peek = None;
@@ -88,7 +88,7 @@ impl App {
     }
 
     pub fn drain_lsp_declaration(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let Some(reply) = take_reply(
@@ -108,7 +108,7 @@ impl App {
     }
 
     pub fn drain_lsp_type_definition(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let Some(reply) = take_reply(
@@ -154,7 +154,7 @@ impl App {
         let mut unsupported = false;
         let mut responded = false;
         {
-            let Some(lsp) = self.lsp.as_ref() else {
+            let Some(lsp) = self.lsp.manager.as_ref() else {
                 return false;
             };
             while let Some(result) = lsp.drain_implementation() {
@@ -189,7 +189,7 @@ impl App {
     }
 
     pub fn drain_lsp_references(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let Some(reply) = take_reply(
@@ -250,6 +250,7 @@ impl App {
         targets: Vec<(PathBuf, u32, u32)>,
         noun: &str,
     ) {
+        self.dismiss_stale_context_menu();
         // Same guard as present_call_hierarchy_menu: the LSP can answer
         // seconds later, and the reply must not replace a menu the user
         // opened while waiting (or yank focus to the editor).
@@ -283,6 +284,7 @@ impl App {
         // Start on the reference the caret is on, as VS Code's peek does.
         menu.selected = current;
         self.context_menu = Some(menu);
+        self.bind_context_menu_to_active_editor();
     }
 
     /// Which of `targets` the caret is on: the one in this file, on the
@@ -330,7 +332,7 @@ impl App {
             return;
         };
         let (uline, uchar) = self.editor.pos_to_utf16(line, c);
-        let Some(lsp) = self.lsp.as_mut() else {
+        let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
         };
         let id = lsp.request_definition(path, uline, uchar);
@@ -404,7 +406,7 @@ impl App {
             .editor
             .pos_to_utf16(self.editor.cursor_row, self.editor.cursor_col);
         let path = self.editor.path.clone()?;
-        let lsp = self.lsp.as_mut()?;
+        let lsp = self.lsp.manager.as_mut()?;
         Some(request(lsp, path, line, character))
     }
 

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::hash::Hasher;
 use std::io::{BufRead, BufReader};
@@ -15,7 +14,7 @@ mod config_push;
 mod control;
 mod cross_build;
 mod forward;
-mod hosts;
+use crate::ssh_hosts as hosts;
 mod install;
 mod install_stream;
 mod launch_command;
@@ -24,6 +23,7 @@ mod pull;
 mod relay;
 mod session;
 mod source;
+mod ssh;
 pub(crate) use clipboard::MAX_COPY_PAYLOAD_BYTES;
 use clipboard::*;
 pub use config_push::SyncResolution;
@@ -39,10 +39,8 @@ pub(crate) use cross_build::raise_fd_limit;
 use cross_build::*;
 use forward::*;
 pub use hosts::RemoteTarget;
-pub use hosts::SshConfigState;
 pub use hosts::discover_ssh_targets;
 pub use hosts::primary_ssh_config_path;
-pub use hosts::ssh_config_state;
 use hosts::*;
 pub(crate) use install::FORCE_SOURCE_BUILD;
 pub use install::REMOTE_COMPILE_SIDE_EFFECTS;
@@ -78,6 +76,9 @@ pub use session::running_over_ssh;
 use session::*;
 pub(crate) use source::shell_quote_for_e_arg;
 use source::*;
+pub(crate) use ssh::Ssh;
+pub(crate) use ssh::dialog_master_args;
+pub(crate) use ssh::rsync_transport;
 
 pub struct SshControl {
     host: String,
@@ -125,6 +126,9 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod recorded_calls;
 
 mod config_repush;
 #[cfg(test)]

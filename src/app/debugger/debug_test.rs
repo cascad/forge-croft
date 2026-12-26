@@ -7,24 +7,27 @@ use super::*;
 impl App {
     /// Debug the test the editor caret sits in (Cmd+K Shift+Enter, palette).
     pub(in crate::app) fn debug_test_at_cursor(&mut self) {
-        let Some(name) =
-            crate::testing::locate::enclosing_fn_name(&self.editor.lines, self.editor.cursor_row)
-        else {
+        let Some(name) = crate::testing::locate::enclosing_test_name(
+            self.editor.path.as_deref(),
+            &self.editor.lines,
+            self.editor.cursor_row,
+        ) else {
             self.status = String::from("Debug Test at Cursor: no function at the caret");
             return;
         };
         self.debug_named_test(name);
     }
 
-    /// The runner for a test in the focused file under `root` (#1408): the
+    /// The runner for a test in the test file `file` under `root` (#1408): the
     /// one for the file's language, so a pytest test in a maturin crate
     /// debugs under debugpy, not as a cargo test binary.
-    pub(in crate::app) fn test_runner_for_focused_file(
+    pub(in crate::app) fn test_runner_for_file(
         &self,
         root: &Path,
+        file: Option<&Path>,
     ) -> Option<crate::testing::worker::Runner> {
         let runners = crate::testing::worker::runners_for(&self.extensions_dir(), root);
-        crate::testing::worker::runner_for_file(&runners, self.editor.path.as_deref())
+        crate::testing::worker::runner_for_file(&runners, file)
     }
 
     /// Hand the test `name` to the debugger — the M6 wedge: pytest runs as a
@@ -32,7 +35,7 @@ impl App {
     /// binary launches under lldb-dap with the name as its libtest filter.
     /// Shared by debug-at-cursor and Alt+click on the gutter play glyph.
     pub(in crate::app) fn debug_named_test(&mut self, name: String) {
-        if !self.debug_sessions.is_empty() {
+        if !self.debug.sessions.is_empty() {
             self.status = String::from("A debug session is already running (Shift+F5 stops it)");
             return;
         }
@@ -40,8 +43,18 @@ impl App {
     }
 
     pub(in crate::app) fn debug_named_test_now(&mut self, name: String) {
+        // A launch still waiting to start would replace this test's session
+        // when its wait ends (#567, #2803).
+        self.supersede_waiting_launches();
+        let file = self.editor.path.clone();
+        self.debug_test_in(name, file);
+    }
+
+    /// Debug the test `name` in the test file `file`: the file it was asked
+    /// for in, kept for a launch that waits for its debugger (#2803), so a
+    /// file opened meanwhile does not change which test runs.
+    pub(in crate::app) fn debug_test_in(&mut self, name: String, file: Option<PathBuf>) {
         use std::collections::BTreeMap;
-        self.pending_python_debug.clear();
         let root = self.tree.root.clone();
         // #373: if the last run of this test failed and named a place in
         // the user's own code, break there — the whole point of "debug this
@@ -56,14 +69,12 @@ impl App {
             .iter()
             .map(|(p, lines)| (p.clone(), self.editor.source_breakpoints(p, lines)))
             .collect();
-        match self.test_runner_for_focused_file(&root) {
+        match self.test_runner_for_file(&root, file.as_deref()) {
             Some(crate::testing::worker::Runner::Pytest) => {
                 // The interpreter F5 and Live Run pick, from the test file's
                 // folder up (#864), not only a root `.venv`; refused before
                 // any setup when debugpy cannot run under it.
-                let test_dir = self
-                    .editor
-                    .path
+                let test_dir = file
                     .as_deref()
                     .and_then(Path::parent)
                     .filter(|dir| dir.starts_with(&root))
@@ -72,75 +83,81 @@ impl App {
                 let project_py =
                     debuggee_python(&test_dir, &root, std::env::var_os("PATH").as_deref());
                 let project_found = project_py.is_some();
-                let source = self.editor.path.clone();
-                let folders = self.workspace_folders();
-                self.prepare_python_debug(move |app, adapter_py| {
-                    let project_py = project_py.unwrap_or_else(|| adapter_py.clone());
-                    let mut request =
-                        crate::dap::session::pytest_debug_launch_request(&project_py, &root, &name);
-                    // A launch.json config for debugging tests (#1398) brings
-                    // its env, cwd, args and debugpy settings, as in VS Code.
-                    let configs = crate::dap::configs::discover_configs(&root);
-                    let test_config = crate::dap::configs::debug_test_config(&configs);
-                    if let Some(cfg) = test_config {
-                        let ctx = crate::dap::configs::SubstCtx {
-                            workspace_folder: root.clone(),
-                            file: source,
-                            inputs: cfg.answers.clone(),
-                            folders,
-                        };
-                        match crate::dap::configs::resolve(cfg, &ctx) {
-                            Ok(rc) => {
-                                request = crate::dap::configs::with_debug_test_config(request, &rc);
-                            }
-                            Err(e) => {
-                                app.debug_error(e);
-                                return;
-                            }
+                let Some(adapter_py) = self.debug_python_or_park(|| ParkedLaunch::Test {
+                    name: name.clone(),
+                    file: file.clone(),
+                }) else {
+                    // Armed again when the test starts.
+                    self.disarm_failure_breakpoint();
+                    return;
+                };
+                let project_py = project_py.unwrap_or_else(|| adapter_py.clone());
+                let mut request =
+                    crate::dap::session::pytest_debug_launch_request(&project_py, &root, &name);
+                // A launch.json config for debugging tests (#1398) brings
+                // its env, cwd, args and debugpy settings, as in VS Code.
+                let configs = crate::dap::configs::discover_configs(&root);
+                let test_config = crate::dap::configs::debug_test_config(&configs);
+                if let Some(cfg) = test_config {
+                    let ctx = crate::dap::configs::SubstCtx {
+                        workspace_folder: root.clone(),
+                        file: file.clone(),
+                        inputs: cfg.answers.clone(),
+                        folders: self.workspace_folders(),
+                    };
+                    match crate::dap::configs::resolve(cfg, &ctx) {
+                        Ok(rc) => {
+                            request = crate::dap::configs::with_debug_test_config(request, &rc);
                         }
-                    }
-                    // Checked once the config has had its say, so a `python`
-                    // it names is the one validated (#1398).
-                    let note = match debug_test_python(&request, &root, &adapter_py, project_found)
-                        .as_deref()
-                        .map_or(Ok(None), debuggee_python_note)
-                    {
-                        Ok(note) => note,
-                        Err(refusal) => {
-                            app.debug_error(refusal);
+                        Err(e) => {
+                            self.disarm_failure_breakpoint();
+                            self.debug_error(e);
                             return;
                         }
-                    };
-                    let using = test_config
-                        .map(|c| format!(" with \"{}\"", c.name))
-                        .unwrap_or_default();
-                    let adapter_args = vec![String::from("-m"), String::from("debugpy.adapter")];
-                    match crate::dap::session::DapSession::launch_with(
-                        &adapter_py.to_string_lossy(),
-                        &adapter_args,
-                        &root,
-                        request,
-                        breakpoints,
-                    ) {
-                        Ok(session) => {
-                            app.adopt_debug_session(name.clone(), session, LaunchSlot::Replace);
-                            app.run_debug.feedback = Some(format!("Debugging test {name}{using}"));
-                            app.run_debug.feedback_is_error = false;
-                            let lead = with_python_note(
-                                format!("Debugging test {name}{using}"),
-                                note.as_deref(),
-                            );
-                            app.status = app.with_failure_note(format!(
-                                "{lead} — F5 continue · F10 step over · Shift+F5 stop"
-                            ));
-                            app.reveal_debug_view();
-                            if note.is_some() {
-                                app.debug_console_push(lead);
-                            }
-                        }
-                        Err(e) => app.debug_error(format!("Failed to start debugger: {e}")),
                     }
-                });
+                }
+                // Checked once the config has had its say, so a `python`
+                // it names is the one validated (#1398).
+                let note = match debug_test_python(&request, &root, &adapter_py, project_found)
+                    .as_deref()
+                    .map_or(Ok(None), debuggee_python_note)
+                {
+                    Ok(note) => note,
+                    Err(refusal) => {
+                        self.disarm_failure_breakpoint();
+                        self.debug_error(refusal);
+                        return;
+                    }
+                };
+                let using = test_config
+                    .map(|c| format!(" with \"{}\"", c.name))
+                    .unwrap_or_default();
+                let adapter_args = vec![String::from("-m"), String::from("debugpy.adapter")];
+                match crate::dap::session::DapSession::launch_with(
+                    &adapter_py.to_string_lossy(),
+                    &adapter_args,
+                    &root,
+                    request,
+                    breakpoints,
+                ) {
+                    Ok(session) => {
+                        self.adopt_debug_session(name.clone(), session, LaunchSlot::Replace);
+                        self.run_debug.feedback = Some(format!("Debugging test {name}{using}"));
+                        self.run_debug.feedback_is_error = false;
+                        let lead = with_python_note(
+                            format!("Debugging test {name}{using}"),
+                            note.as_deref(),
+                        );
+                        self.status = self.with_failure_note(format!(
+                            "{lead} — F5 continue · F10 step over · Shift+F5 stop"
+                        ));
+                        self.reveal_debug_view();
+                        if note.is_some() {
+                            self.debug_console_push(lead);
+                        }
+                    }
+                    Err(e) => self.debug_error(format!("Failed to start debugger: {e}")),
+                }
             }
             Some(crate::testing::worker::Runner::Cargo) => {
                 if lldb_dap_path().is_none() {
@@ -149,13 +166,19 @@ impl App {
                 }
                 // The file the gesture happened in narrows the harness: a
                 // lib test and an integration test can share a bare fn name.
-                let source = self.editor.path.clone();
+                let source = file.clone();
                 self.start_test_binary_build(root, name, source);
             }
             Some(crate::testing::worker::Runner::Go) => {
                 self.start_delve_test_session(&root, &name, breakpoints);
             }
-            Some(crate::testing::worker::Runner::Vitest | crate::testing::worker::Runner::Jest) => {
+            Some(
+                crate::testing::worker::Runner::Vitest
+                | crate::testing::worker::Runner::Jest
+                | crate::testing::worker::Runner::NodeTest
+                | crate::testing::worker::Runner::Mocha
+                | crate::testing::worker::Runner::NpmScript,
+            ) => {
                 // No session will start, so the armed breakpoint has nothing
                 // to be cleaned up by (#373).
                 self.disarm_failure_breakpoint();
@@ -244,7 +267,7 @@ impl App {
     /// background build hands over the binary.
     pub(in crate::app) fn launch_lldb_test_debug(&mut self, binary: &Path, name: &str) {
         use std::collections::BTreeMap;
-        if !self.debug_sessions.is_empty() {
+        if !self.debug.sessions.is_empty() {
             // The build took minutes and the user started another session
             // meanwhile: this launch is abandoned, so the breakpoint it
             // armed has nothing to clean up after it (#373).
@@ -257,6 +280,12 @@ impl App {
             return;
         };
         let root = self.tree.root.clone();
+        let Some(formatters) = self.rust_formatters_or_park(&root, || ParkedLaunch::TestBinary {
+            binary: binary.to_path_buf(),
+            name: name.to_string(),
+        }) else {
+            return;
+        };
         let breakpoints: BTreeMap<PathBuf, Vec<crate::dap::session::SourceBreakpoint>> = self
             .editor
             .breakpoints
@@ -265,8 +294,16 @@ impl App {
             .collect();
         // The bare name is libtest's substring filter (run-at-cursor has no
         // full module path); --nocapture keeps output visible.
-        let args = vec![name.to_string(), String::from("--nocapture")];
-        let request = crate::dap::session::lldb_test_launch_request(binary, &args);
+        let mut args = if let Some(scope) = crate::testing::worker::cargo_selection(name) {
+            vec![scope.filter.to_owned(), String::from("--exact")]
+        } else {
+            vec![name.to_owned()]
+        };
+        args.push(String::from("--nocapture"));
+        let request = crate::dap::session::with_lldb_init_commands(
+            crate::dap::session::lldb_test_launch_request(binary, &args),
+            &formatters,
+        );
         match crate::dap::session::DapSession::launch_with(
             &adapter,
             &[],
@@ -303,6 +340,14 @@ impl App {
         name: &str,
     ) -> Option<crate::testing::failure_site::FailureSite> {
         use crate::testing::failure_site::is_failure_banner;
+        if let Some(failure) = self.testing.failure(name) {
+            return failure.site.as_ref().map(|(file, line)| {
+                crate::testing::failure_site::FailureSite {
+                    file: file.clone(),
+                    line: *line,
+                }
+            });
+        }
         let lines = crate::output::snapshot(crate::output::CHANNEL_TESTS)?;
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         // Walk backwards to the most recent BANNER for this test, so a
@@ -329,7 +374,7 @@ impl App {
     /// Set a TEMPORARY breakpoint at the assertion the last run of `name`
     /// failed on (#373), unless the user already has one there.
     ///
-    /// Recorded in `debug_temp_breakpoint` so [`Self::disarm_failure_breakpoint`]
+    /// Recorded in `debug.temp_breakpoint` so [`Self::disarm_failure_breakpoint`]
     /// can take exactly this one back out: a breakpoint croft set and then
     /// left behind would be indistinguishable from one the user set, and
     /// would keep stopping them on a line they never chose.
@@ -348,12 +393,12 @@ impl App {
         if !lines.insert(line) {
             return;
         }
-        self.debug_temp_breakpoint = Some((file.clone(), line));
+        self.debug.temp_breakpoint = Some((file.clone(), line));
         // Recorded for the caller to append to whatever message it shows:
         // setting `status` here would be overwritten moments later by the
         // launch's own ("Building test binary…"), so the user would never
         // learn a breakpoint had been set for them.
-        self.debug_temp_note = Some(format!(
+        self.debug.temp_note = Some(format!(
             "breaking at {}:{line} where it last failed",
             file.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -363,7 +408,7 @@ impl App {
 
     /// Append the armed-breakpoint note to `msg`, if one was armed (#373).
     pub(in crate::app) fn with_failure_note(&self, msg: String) -> String {
-        match &self.debug_temp_note {
+        match &self.debug.temp_note {
             Some(note) => format!("{msg} — {note}"),
             None => msg,
         }
@@ -373,8 +418,8 @@ impl App {
     /// still ours. The user may have removed it themselves mid-session, in
     /// which case there is nothing to take back.
     pub(in crate::app) fn disarm_failure_breakpoint(&mut self) {
-        self.debug_temp_note = None;
-        let Some((file, line)) = self.debug_temp_breakpoint.take() else {
+        self.debug.temp_note = None;
+        let Some((file, line)) = self.debug.temp_breakpoint.take() else {
             return;
         };
         if let Some(lines) = self.editor.breakpoints.get_mut(&file) {

@@ -34,6 +34,7 @@ use terminal_setup::*;
 use theme_import::*;
 pub use typos::misspelled_subcommand;
 use version::*;
+pub(crate) use version::{git_hash, git_hash_full};
 use vscode_import::*;
 use workspace::*;
 
@@ -64,9 +65,9 @@ pub struct Cli {
     #[arg(long, hide = true, value_name = "DIRECTORY")]
     pub check_forge_profile: Option<PathBuf>,
 
-    /// Open this file in the editor on launch (the workspace stays rooted at
-    /// PATH). Used by "Move/Copy into New Window", and handy on its own:
-    /// `croft ~/project --open-file ~/project/src/main.rs`.
+    /// Open a file on launch. Relative paths start at the workspace root
+    /// (the first folder of a .code-workspace). For example,
+    /// `croft ~/project --open-file src/main.rs:12`.
     #[arg(long, value_name = "FILE")]
     pub open_file: Option<PathBuf>,
 
@@ -80,6 +81,11 @@ pub struct Cli {
     /// before a self-update re-exec. Not intended for manual use.
     #[arg(long, hide = true)]
     pub restore_session: Option<PathBuf>,
+
+    /// Internal: set when launched inside `session_host` by cloud auto-host,
+    /// so the inner croft does not wrap itself a second time.
+    #[arg(long, hide = true, default_value_t = false)]
+    pub inner_hosted: bool,
 
     #[command(subcommand)]
     pub command: Option<CliCommand>,

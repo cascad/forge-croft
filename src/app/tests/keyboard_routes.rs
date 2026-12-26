@@ -97,7 +97,8 @@ fn check_route(route: Route, item: &str, wrong: &mut Vec<String>) {
 /// The hit-area fields of `SourceControlPanel`, read from its source: those
 /// whose type records a `Rect` a click lands on.
 fn scm_hit_fields() -> Vec<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/widgets/source_control.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/croft-software-widgets/src/widgets/source_control.rs");
     let text = std::fs::read_to_string(path).unwrap();
     let start = text
         .find("pub struct SourceControlPanel {")
@@ -397,16 +398,16 @@ mod menus {
         let mut by_command = App::new(tmp.path().to_path_buf()).unwrap();
         for side in [MinimapSide::Left, MinimapSide::Right] {
             assert!(
-                by_command.minimap_side != side,
+                by_command.minimap.side != side,
                 "setup: {side:?} is the other edge"
             );
             by_row.dispatch_menu_action(MenuAction::SetMinimapSide(side), tmp.path().to_path_buf());
             by_command.run_command(crate::widgets::command_palette::Command::ToggleMinimapSide);
             assert!(
-                by_command.minimap_side == side,
+                by_command.minimap.side == side,
                 "the toggle lands on {side:?}"
             );
-            assert!(by_row.minimap_side == side);
+            assert!(by_row.minimap.side == side);
         }
     }
 }

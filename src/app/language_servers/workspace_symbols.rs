@@ -10,6 +10,7 @@ impl App {
     /// after Quick Open's `#`). The query goes to every running language
     /// server; results stream in via [`Self::drain_lsp_workspace_symbols`].
     pub(in crate::app) fn open_workspace_symbols(&mut self, initial: &str) {
+        self.dismiss_context_menu();
         if self.workspace_symbols.is_some() {
             return;
         }
@@ -84,7 +85,7 @@ impl App {
         if query.is_empty() {
             return;
         }
-        let Some(lsp) = self.lsp.as_mut() else {
+        let Some(lsp) = self.lsp.manager.as_mut() else {
             if let Some(p) = self.workspace_symbols.as_mut() {
                 p.loading = false;
                 p.unsupported = true;
@@ -117,7 +118,7 @@ impl App {
 
     pub fn drain_lsp_workspace_symbols(&mut self) -> bool {
         let mut results = Vec::new();
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             while let Some(r) = lsp.drain_workspace_symbols() {
                 results.push(r);
             }

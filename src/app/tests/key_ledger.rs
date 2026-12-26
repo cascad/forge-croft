@@ -204,7 +204,7 @@ const COUNTED: &[&str] = &[
     "Cmd+g N g",
     "Cmd+N Cmd+g g",
     "Cmd+N Cmd+d d",
-    "Cmd+N Cmd+y y",
+    "Super+N Super+y y",
 ];
 
 /// The keys Linux presses for each key sequence `hint` names, or why one
@@ -631,9 +631,9 @@ fn explorer(tree: &crate::widgets::file_tree::FileTree, root: &Path) -> String {
 /// is while it is focused, the text selected in the query or another field,
 /// the replace and file fields while shown, the options on, and the hits
 /// with the one selected.
-fn search_view(s: &crate::widgets::search::SearchPanel) -> String {
+fn search_view(s: &crate::widgets::search::SearchPanel, focused: bool) -> String {
     let mut out = format!("{:?}", s.query);
-    if s.focused {
+    if focused {
         out.push_str(&format!(" @{:?}:{}", s.field, s.caret()));
     }
     // A selection is what the next copy or typed key acts on.
@@ -666,9 +666,9 @@ fn search_view(s: &crate::widgets::search::SearchPanel) -> String {
 
 /// The Source Control view: the commit message and its caret, what has
 /// focus, the selected changes and every change listed.
-fn scm_view(sc: &crate::widgets::source_control::SourceControlPanel) -> String {
+fn scm_view(sc: &crate::widgets::source_control::SourceControlPanel, focused: bool) -> String {
     let mut out = format!("{:?}@{}", sc.message, sc.message_cursor);
-    if sc.focused {
+    if focused {
         out.push_str(" +focus");
     }
     match sc.keys {
@@ -737,8 +737,14 @@ fn fingerprint(app: &App, root: &Path) -> Seen {
     // Read from the disk and git once: they are the same for both passes.
     let read = [
         explorer(&app.tree, root),
-        search_view(&app.search),
-        scm_view(&app.source_control),
+        search_view(
+            &app.search,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search,
+        ),
+        scm_view(
+            &app.source_control,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::SourceControl,
+        ),
         git_state(root),
         files_digest(root),
     ];
@@ -876,10 +882,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
         vec![
             ("quit", on(app.quit)),
             ("drop_to_local", on(app.drop_to_local)),
-            ("minimap", on(app.minimap_visible)),
-            ("minimap_left", on(app.minimap_side == MinimapSide::Left)),
+            ("minimap", on(app.minimap.visible)),
+            ("minimap_left", on(app.minimap.side == MinimapSide::Left)),
             ("wrap", on(ed.wrap_enabled())),
-            ("zen", on(app.zen_mode)),
+            ("zen", on(app.zen_mode())),
             ("aux", on(app.secondary_side_bar_visible)),
             ("activity_bar", on(app.activity_bar_visible)),
             ("status_bar", on(app.status_bar_visible)),
@@ -993,10 +999,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
                     .as_ref()
                     .map(|(refs, i)| format!("{i}/{}", refs.len())),
             ),
-            ("hover", on(app.hover_popup.is_some())),
+            ("hover", on(app.hover.popup.is_some())),
             (
                 "completion",
-                app.completion_popup.as_ref().map(|c| {
+                app.completion.popup.as_ref().map(|c| {
                     let row = c.items.get(c.selected).map_or("", |r| &r.label);
                     format!("{} > {}", quote(&c.prefix), quote(row))
                 }),
@@ -1004,10 +1010,22 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
             ("signature", on(app.signature_help_popup.is_some())),
             ("comment", on(ed.comment_focus.is_some())),
             ("leader", on(app.cmd_k_leader.is_some())),
-            ("recording_shortcut", on(app.recording_shortcut.is_some())),
-            ("confirm_shortcut", on(app.confirming_shortcut.is_some())),
-            ("scrubber", on(app.scrubber.is_some())),
-            ("scrub_view", on(app.scrub_view.is_some())),
+            (
+                "recording_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Recording { .. })
+                )),
+            ),
+            (
+                "confirm_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Confirming { .. })
+                )),
+            ),
+            ("scrubber", on(app.scrub.scrubber.is_some())),
+            ("scrub_view", on(app.scrub.view.is_some())),
             ("tour", on(app.tour.is_some())),
             ("unsaved", on(app.pending_unsaved.is_some())),
             ("lossy_save", on(app.pending_lossy_save.is_some())),
@@ -1016,6 +1034,7 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
             ("stash_drop", on(app.pending_stash_drop.is_some())),
             ("discard_all", on(app.pending_discard_all)),
             ("run_block", on(app.pending_run_block.is_some())),
+            ("rerun_command", on(app.pending_rerun_command.is_some())),
             ("terminal_paste", on(app.pending_terminal_paste.is_some())),
             ("terminal_warning", on(app.pending_terminal_warning)),
             ("broadcast", on(app.pending_broadcast_enable)),
@@ -1192,9 +1211,18 @@ fn a_keys_effects_name_the_text_selected_in_the_search_view() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "main.rs", "fn main() {}\n");
     app.search.query = String::from("total");
-    assert!(!search_view(&app.search).contains("sel="));
+    assert!(
+        !search_view(
+            &app.search,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search
+        )
+        .contains("sel=")
+    );
     app.search.select_all_query();
-    let view = search_view(&app.search);
+    let view = search_view(
+        &app.search,
+        app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search,
+    );
     assert!(view.contains(" sel=0-5"), "what a copy takes: {view}");
 }
 
@@ -1317,6 +1345,11 @@ const MACHINE_BOUND: &[(&[&str], &str, &str)] = &[
         &["explorer"],
         "ctrl+z",
         "jumps with zoxide, installed or not",
+    ),
+    (
+        &["explorer"],
+        "ctrl+alt+r",
+        "opens the containing folder with xdg-open, installed or not",
     ),
 ];
 
@@ -1458,8 +1491,8 @@ fn build(ctx: &Context) -> Built {
     let cache = crate::session_state::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
-    app.lsp = None;
-    app.is_remote = false;
+    app.lsp.manager = None;
+    app.session.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
     let quiet = PtyTerminal::new_running(
         "/bin/sh",
@@ -1906,8 +1939,72 @@ fn scm_list_on(app: &mut App, path: &str) {
     );
 }
 
+/// A middle code cell can move either way. The second result makes
+/// clearing all outputs observably different from clearing one. Use a
+/// pre-ID notebook so two independent insertions produce comparable text.
+fn notebook_at(app: &mut App, selected: usize) {
+    open_new(
+        app,
+        "cells.ipynb",
+        r#"{"nbformat":4,"nbformat_minor":4,"metadata":{},"cells":[
+        {"cell_type":"markdown","source":["Top"],"metadata":{}},
+        {"cell_type":"code","source":["1"],"metadata":{},"execution_count":1,"outputs":[]},
+        {"cell_type":"code","source":["2"],"metadata":{},"execution_count":2,"outputs":[]}
+    ]}"#,
+        (0, 0),
+    );
+    app.notebook_select_cell(selected);
+}
+
 /// The places beyond the ledger's own contexts.
 const PROOF_PLACES: &[ProofPlace] = &[
+    ProofPlace {
+        context: Context {
+            name: "build problems on either side of the caret",
+            repo: false,
+            setup: |app| {
+                app.focus_pane(Pane::Editor);
+                let root = app.workspace_root().to_path_buf();
+                let output = "error: first\n --> main.rs:2:2\nerror: last\n --> main.rs:7:2\n";
+                assert!(app.apply_build_scan(0, Some(&root), "cargo build", output));
+                assert_eq!(app.problems.total_count(), 2);
+            },
+        },
+        commands: &[
+            Command::GoToNextProblem,
+            Command::GoToPrevProblem,
+            Command::GoToNextProblemInFile,
+            Command::GoToPrevProblemInFile,
+        ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "notebook code cell",
+            repo: false,
+            setup: |app| notebook_at(app, 1),
+        },
+        commands: &[
+            Command::NotebookEditCell,
+            Command::NotebookInsertCodeAbove,
+            Command::NotebookInsertCodeBelow,
+            Command::NotebookInsertMarkdownAbove,
+            Command::NotebookInsertMarkdownBelow,
+            Command::NotebookDeleteCell,
+            Command::NotebookMoveCellUp,
+            Command::NotebookMoveCellDown,
+            Command::NotebookChangeCellToMarkdown,
+            Command::NotebookClearCellOutputs,
+            Command::NotebookClearAllOutputs,
+        ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "notebook Markdown cell",
+            repo: false,
+            setup: |app| notebook_at(app, 0),
+        },
+        commands: &[Command::NotebookChangeCellToCode],
+    },
     ProofPlace {
         context: Context {
             name: "trailing whitespace and blank lines",
@@ -2134,6 +2231,60 @@ const PROOF_PLACES: &[ProofPlace] = &[
             },
         },
         commands: &[Command::GitInitializeRepository],
+    },
+    ProofPlace {
+        context: Context {
+            name: "an HTTP request in flight",
+            repo: false,
+            setup: |app| {
+                open_new(app, "req.http", "GET https://example.com\n", (0, 0));
+                let (_tx, rx) = std::sync::mpsc::channel();
+                app.http_run = Some(HttpRun {
+                    rx,
+                    raw_line: String::from("GET https://example.com"),
+                    started: std::time::Instant::now(),
+                    cancel: crate::net::RequestCancel::default(),
+                });
+            },
+        },
+        commands: &[Command::CancelHttpRequest],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after renaming a file",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerUndo],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after undoing a rename",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.undo_explorer_op();
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerRedo],
     },
 ];
 

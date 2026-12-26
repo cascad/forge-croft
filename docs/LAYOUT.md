@@ -84,6 +84,7 @@ The gear's Color Theme picker offers:
   * The brand gradient along the focused pane's top edge.
   * A card-style Command Palette with keycap shortcuts.
   * Every pane and click target exactly where the other themes put it.
+* **Croft Present:** Croft Loch's layered obsidian surfaces bathed in a subtle dual-corner ambient radial glow (cool teal top-left, warm amber bottom-right) across every pane background, with the teal-to-amber brand gradient along the focused pane's top edge.
 * **Croft Dark (Blue)** (`#1e222e`).
 * **Croft Light.**
 * **Ten editor-inspired dark themes:** One Dark Pro, Dracula, Monokai, Nord, Gruvbox Dark, Tokyo Night, Catppuccin Mocha, Solarized Dark, GitHub Dark, Darcula.
@@ -127,6 +128,7 @@ The aggregated workspace diagnostics view. The tab carries an orange count badge
 * **Text filter:** with the tab focused, typing filters the list by a case-insensitive substring of the message or the file path.
   * It composes with the severity filter and is shown beside the toolbar's severity chip.
   * `Backspace` pops a character. `Esc` clears the filter before handing focus back to the editor.
+* **F8** and **Shift+F8** jump to the next and previous problem matching the filters. Add Alt to stay in the current file. Navigation wraps at the end of the list and reveals the destination in a collapsed group.
 * **Hints** stay out of the list and its count, as in VS Code. The editor shows them instead:
   * Code a server marks unnecessary (unused names, unreachable code) is faded.
   * Deprecated code is struck through.
@@ -166,7 +168,8 @@ A new message too long for the room beside the status bar's Ln/Col and file fact
 
 #### Keyboard and mouse
 
-* **PROBLEMS or OUTPUT focused:** the arrow / page keys scroll the list. The mouse wheel scrolls it from anywhere.
+* In **PROBLEMS**, Up, Down, Page Up and Page Down select a diagnostic or related location. Enter opens it and keeps focus in the list. Enter on a folded header reopens the group.
+* In **OUTPUT**, the arrow and page keys scroll the list. The mouse wheel scrolls either view.
 * **`Esc`** returns focus to the editor. In PROBLEMS the first `Esc` clears the text filter; it returns focus once the filter is empty.
 * **`Cmd`/`Ctrl`+`Shift`+`M`** shows PROBLEMS and **`Cmd`/`Ctrl`+`Shift`+`U`** shows OUTPUT, as in VS Code.
 * **`Cmd`+`Shift`+`T`** brings TERMINAL forward.
@@ -190,7 +193,7 @@ The popup groups:
 
 * Visibility toggles: Activity Bar, Primary Side Bar, Secondary Side Bar, Panel, Status Bar.
 * **Primary Side Bar Position** — Left/Right; the activity bar moves with it.
-* **Panel Alignment** — Left/Center/Right/Justify, where Justify spans the panel across the full content width under the side bar.
+* **Panel Alignment** — Left/Center/Right/Justify: Center spans the editor column; Left and Right extend the panel under the left or right side bar (and activity bar); Justify spans the full content width.
 * **Quick Input Position** — Top/Center, for the Command Palette / Go to File.
 * **Zen Mode** (`Cmd`/`Ctrl`+`K` `Z`) — hides all chrome and restores it on the next toggle, or on `Esc` `Esc` in the editor.
   * It centres the editor too, as VS Code's `zenMode.centerLayout` does. Set `"zen_center_layout": false` under `layout` to keep the full width.
@@ -199,6 +202,14 @@ The popup groups:
   * A window no wider than that is unchanged.
 
 Every choice except the frequently-toggled side-bar / panel visibility persists in `~/.config/croft/config.json`.
+
+To start with the terminal panel hidden, set `"hide_terminal_on_start": true` under `layout`:
+
+```json
+{ "layout": { "hide_terminal_on_start": true } }
+```
+
+`Ctrl`+`J` brings the panel back for the session. Like the rest of `layout`, it is read when croft starts.
 
 ## Auto-hide side bar
 
@@ -732,13 +743,13 @@ Running tasks:
 Click a segment to change it:
 
 * **Indentation** opens the Select Indentation menu: Indent Using Spaces / Tabs, change the tab size, or convert the buffer's existing indentation.
-* **Encoding** reopens the file with a different encoding.
+* **Encoding** offers **Reopen with Encoding** for a clean file and **Save with Encoding** to convert the current text, including unsaved edits. Both are also in the Command Palette under **Change File Encoding**.
 * **Line ending** switches LF/CRLF.
-* **Language mode** overrides the language mode.
+* **Language mode** opens the searchable **Change Language Mode** picker, also available in the Command Palette. Choose a language to switch highlighting and the language server together. **Plain Text** turns off both for the tab. **Auto Detect** clears a manual choice.
 
 ## Screencast Mode
 
-For recording a demo, a talk or a pull request GIF. `Shift+F8` (or the palette's **Developer: Toggle Screencast Mode**, as in VS Code) shows every key you press as a key cap in a box at the bottom of the screen, gone a moment after the last one.
+For recording a demo, a talk or a pull request GIF. `Ctrl+Shift+F8` (or the palette's **Developer: Toggle Screencast Mode**, as in VS Code) shows every key you press as a key cap in a box at the bottom of the screen, gone a moment after the last one.
 
 * **Commands:** a palette pick or a `keybindings.json` chord is named beside its key (`Enter  View: Toggle Zen Mode`), so a viewer sees what ran after the palette has closed.
 * **Clicks:** a click lights the cell it landed on, since a terminal recording has no mouse pointer.
@@ -852,7 +863,7 @@ Which server runs per language:
 | Language | Server |
 |---|---|
 | Python | Astral's `ty` as the primary, `basedpyright` as a fallback for the few capabilities `ty` does not yet advertise, and `ruff` for lint |
-| TypeScript / JavaScript | `vtsls` |
+| TypeScript / JavaScript | `vtsls` and [project ESLint](SETTINGS.md#project-eslint) after confirmation |
 | YAML | `yaml-language-server` |
 | JSON / HTML / CSS, SCSS, Less | the VS Code servers: `vscode-json-language-server`, `vscode-html-language-server`, `vscode-css-language-server`, which also serves `.scss` and `.less`; `.sass` is highlighted only |
 | Bash | `bash-language-server` |
@@ -880,7 +891,7 @@ Files written as JSON with comments open as `jsonc`, as in VS Code, so comments 
 
 croft provisions these for itself on first use:
 
-* **Via npm:** `vtsls`, `yaml-language-server`, the JSON / HTML / CSS servers, and `bash-language-server`.
+* **Via npm:** `vtsls`, `vscode-eslint-language-server`, `yaml-language-server`, the JSON / HTML / CSS servers, and `bash-language-server`.
 * **Via uv:** `ty` / `ruff` / `rumdl`. On Termux, `ty` and `ruff` come from `pkg`, which packages no `rumdl`.
 * **Prebuilt binaries:** `taplo`, `clangd`, `rust-analyzer`, and `marksman`. croft downloads the right release for your platform into `~/.croft/servers`.
   * On Termux `rust-analyzer` and `marksman` come from `pkg`, since the glibc releases can't run on bionic.

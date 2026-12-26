@@ -114,10 +114,15 @@ impl App {
     /// F5: start debugging the active file, or resume if already paused.
     pub fn debug_start_or_continue(&mut self) {
         use crate::dap::session::SessionPhase;
-        if let Some(session) = self.debug_sessions.focused_mut() {
+        if let Some(session) = self.debug.sessions.focused_mut() {
             if session.phase == SessionPhase::Stopped {
+                if session.goto_in_flight() {
+                    self.status = String::from("Wait for Jump to Cursor to finish");
+                    return;
+                }
                 session.continue_execution();
-                self.editor.stop_line = None;
+                self.debug.revealed_stop = None;
+                self.clear_all_stop_lines();
                 self.clear_inline_values();
                 self.announce_event(String::from("Continued"));
             }
@@ -137,9 +142,10 @@ impl App {
     pub(in crate::app) fn start_selected_debug_now(&mut self) {
         if let Some(name) = self.selected_debug_compound.clone() {
             let root = self.active_workspace_root();
-            self.debug_compounds = crate::dap::configs::discover_compounds(&root);
+            self.debug.compounds = crate::dap::configs::discover_compounds(&root);
             if let Some(compound) = self
-                .debug_compounds
+                .debug
+                .compounds
                 .iter()
                 .find(|c| c.name == name)
                 .cloned()
@@ -156,8 +162,8 @@ impl App {
         }
         if let Some(name) = self.selected_debug_config.clone() {
             let root = self.active_workspace_root();
-            self.debug_configs = crate::dap::configs::discover_configs(&root);
-            if let Some(cfg) = self.debug_configs.iter().find(|c| c.name == name).cloned() {
+            self.debug.configs = crate::dap::configs::discover_configs(&root);
+            if let Some(cfg) = self.debug.configs.iter().find(|c| c.name == name).cloned() {
                 self.launch_debug_config(&cfg);
                 return;
             }
@@ -195,15 +201,14 @@ impl App {
                 return;
             }
         }
-        if !self.debug_sessions.is_empty() {
+        if !self.debug.sessions.is_empty() {
             self.debug_stop();
         }
-        self.pending_debug_launch = None;
-        self.debug_build = None;
+        self.supersede_waiting_launches();
+        self.debug.build = None;
         self.pending_cargo_launches.clear();
-        self.pending_python_debug.clear();
         // A new run: the previous run's cleanup is not this one's.
-        self.debug_post_tasks.clear();
+        self.debug.post_tasks.clear();
         // A compound member from another workspace folder resolves, and
         // finds its preLaunchTask, there (#1425).
         let root = cfg
@@ -348,41 +353,46 @@ impl App {
                             ))
                         })
                 } else {
-                    self.prepare_python_debug(move |app, py| {
-                        let adapter_args =
-                            vec![String::from("-m"), String::from("debugpy.adapter")];
-                        let program_py = config_project_python(&rc, &cwd, &workspace_root, &py);
-                        let request = configs::debugpy_request(&rc, &program_py);
-                        let note = if rc.request == RequestKind::Launch {
-                            match launch_request_python(&request, &cwd)
-                                .as_deref()
-                                .map_or(Ok(None), debuggee_python_note)
-                            {
-                                Ok(note) => note,
-                                Err(refusal) => {
-                                    app.debug_error(format!("config \"{name}\": {refusal}"));
-                                    return;
+                    let Some(py) = self.debug_python_or_park(|| {
+                        ParkedLaunch::Resolved(Box::new(rc.clone()), slot)
+                    }) else {
+                        return;
+                    };
+                    adapter_location = Some(format!("debugpy adapter: {}", py.display()));
+                    {
+                        {
+                            let adapter_args =
+                                vec![String::from("-m"), String::from("debugpy.adapter")];
+                            let program_py = config_project_python(
+                                &rc,
+                                &cwd,
+                                &self.active_workspace_root(),
+                                &py,
+                            );
+                            let request = configs::debugpy_request(&rc, &program_py);
+                            // Whichever interpreter runs the program, the
+                            // config's own included (#864).
+                            if rc.request == RequestKind::Launch {
+                                match launch_request_python(&request, &cwd)
+                                    .as_deref()
+                                    .map_or(Ok(None), debuggee_python_note)
+                                {
+                                    Ok(note) => launch_note = note,
+                                    Err(refusal) => {
+                                        self.debug_error(format!("config \"{name}\": {refusal}"));
+                                        return;
+                                    }
                                 }
                             }
-                        } else {
-                            None
-                        };
-                        let result = crate::dap::session::DapSession::launch_with(
-                            &py.to_string_lossy(),
-                            &adapter_args,
-                            &cwd,
-                            request,
-                            breakpoints,
-                        );
-                        app.finish_config_launch(
-                            rc,
-                            slot,
-                            note,
-                            Some(format!("debugpy adapter: {}", py.display())),
-                            result,
-                        );
-                    });
-                    return;
+                            crate::dap::session::DapSession::launch_with(
+                                &py.to_string_lossy(),
+                                &adapter_args,
+                                &cwd,
+                                request,
+                                breakpoints,
+                            )
+                        }
+                    }
                 }
             }
             AdapterKind::LldbDap => {
@@ -420,11 +430,30 @@ impl App {
                     return;
                 };
                 adapter_location = Some(format!("LLDB adapter: {adapter}"));
+                let formatters = if configs::lldb_debugs_rust(&rc) {
+                    // The launch waits in the folder its formatters are
+                    // asked for, and resumes there: focusing a file in
+                    // another workspace folder meanwhile must not move it
+                    // (#998).
+                    rc.cwd.get_or_insert_with(|| cwd.clone());
+                    let Some(formatters) = self.rust_formatters_or_park(&cwd, || {
+                        ParkedLaunch::Resolved(Box::new(rc.clone()), slot)
+                    }) else {
+                        return;
+                    };
+                    formatters
+                } else {
+                    Vec::new()
+                };
+                let request = crate::dap::session::with_lldb_init_commands(
+                    configs::lldb_request(&rc),
+                    &formatters,
+                );
                 crate::dap::session::DapSession::launch_with(
                     &adapter,
                     &[],
                     &cwd,
-                    configs::lldb_request(&rc),
+                    request,
                     breakpoints,
                 )
             }
@@ -488,24 +517,18 @@ impl App {
                     return;
                 }
                 let browser = configs::browser_type(&rc.type_name).is_some();
-                let node = match crate::dap::install::node_program() {
-                    Ok(n) => n,
-                    Err(e) => {
-                        self.debug_error(format!("{e}"));
-                        return;
-                    }
-                };
-                let server = match crate::dap::install::ensure_js_debug() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.debug_error(format!("Debugger setup failed: {e}"));
-                        return;
-                    }
+                let Some((node, server)) =
+                    self.debug_js_or_park(|| ParkedLaunch::Resolved(Box::new(rc.clone()), slot))
+                else {
+                    return;
                 };
                 let mut request = configs::js_request(&rc);
                 // A browser croft has no screen for would open where no one
                 // sees it (#1410): it runs headless, and the status says so.
-                if browser && rc.request == RequestKind::Launch && no_display_for_a_browser() {
+                if browser
+                    && rc.request == RequestKind::Launch
+                    && no_display_for_a_browser(self.session.is_remote)
+                {
                     request = configs::with_headless_browser(request);
                     launch_note = Some(String::from(
                         "(no display here, so the browser runs headless)",
@@ -579,8 +602,8 @@ impl App {
     ) {
         session.set_function_breakpoints(self.function_breakpoints.clone());
         match slot {
-            LaunchSlot::Replace => self.debug_sessions.replace_with(name, session),
-            LaunchSlot::Add => self.debug_sessions.push(name, session),
+            LaunchSlot::Replace => self.debug.sessions.replace_with(name, session),
+            LaunchSlot::Add => self.debug.sessions.push(name, session),
         }
     }
 }
@@ -588,12 +611,10 @@ impl App {
 /// Whether a browser croft launches would have no screen to open on
 /// (#1410): croft is reached over SSH, or on Linux no X or Wayland display
 /// is set. macOS and Windows always have one locally.
-pub(in crate::app) fn no_display_for_a_browser() -> bool {
-    no_display(
-        crate::remote::running_over_ssh(),
-        cfg!(target_os = "linux"),
-        |k| std::env::var_os(k).is_some_and(|v| !v.is_empty()),
-    )
+pub(in crate::app) fn no_display_for_a_browser(is_remote: bool) -> bool {
+    no_display(is_remote, cfg!(target_os = "linux"), |k| {
+        std::env::var_os(k).is_some_and(|v| !v.is_empty())
+    })
 }
 
 /// Whether there is no display, given whether croft runs over SSH, whether

@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// What last produced a terminal pane's PROBLEMS rows of one source (#948):
+/// the command line, and whether a user matcher of that name scanned it
+/// rather than the built-in table, so a later command clears them only when
+/// it reruns that producer.
+pub(super) struct BuildProducer {
+    pub(super) command: String,
+    pub(super) user_matcher: bool,
+}
+
 /// Rows the port toast takes: its box, a title line and a button row. The
 /// update card stacks above it when both are up.
 pub(super) const PORT_TOAST_HEIGHT: u16 = 4;
@@ -17,10 +26,6 @@ pub(super) enum PortToastAction {
 
 /// How long the port-detection toast lingers before auto-dismissing.
 pub(super) const PORT_TOAST_TTL: Duration = Duration::from_secs(12);
-
-/// How often the socket-table poll runs (the output scrape is continuous;
-/// this is the backstop for servers that announce nothing).
-pub(super) const PORT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// What activating a PORTS row (Enter / double-click) should do, computed from
 /// the entry and whether this is a remote (relay-active) session. Pure so it's
@@ -52,6 +57,29 @@ pub(super) fn plan_port_open(
         Some(url) => PortOpenAction::OpenDirect(url),
         None => PortOpenAction::Nothing,
     }
+}
+
+/// What a finished whole-project check job sends back to the UI thread
+/// (#256, #1105).
+pub(super) struct ProjectCheckDone {
+    pub(super) automatic: bool,
+    pub(super) cwd: PathBuf,
+    pub(super) outcome: ProjectCheckOutcome,
+}
+
+/// How a whole-project check job ended (#1105).
+pub(super) enum ProjectCheckOutcome {
+    /// No applicable project marker, or an empty TypeScript project.
+    NothingToCheck,
+    EmptyTsconfig,
+    /// An unasked `auto` run found the workspace over the file cap and
+    /// declined without invoking `tsc`. `hinted`: it sent the session's
+    /// one-time size hint.
+    Declined {
+        hinted: bool,
+    },
+    /// The checker ran, or could not be started.
+    Ran(Vec<ProjectCheckToolResult>),
 }
 
 impl App {
@@ -100,7 +128,7 @@ impl App {
             if !current.insert(path.clone()) {
                 continue;
             }
-            if self.lsp.as_ref().is_some_and(|lsp| {
+            if self.lsp.manager.as_ref().is_some_and(|lsp| {
                 lsp.document_reported_by(path, crate::markdown_lint::SUPERSEDED_BY)
             }) {
                 superseded.push(path.clone());
@@ -126,11 +154,11 @@ impl App {
         }
         for (path, lines, seq) in to_lint {
             let diags = crate::markdown_lint::lint(&lines.join("\n"));
-            let by_server = self.lsp_diagnostics.entry(path.clone()).or_default();
+            let by_server = self.lsp.diagnostics.entry(path.clone()).or_default();
             if diags.is_empty() {
                 changed |= by_server.remove("Markdown Lint").is_some();
                 if by_server.is_empty() {
-                    self.lsp_diagnostics.remove(&path);
+                    self.lsp.diagnostics.remove(&path);
                 }
             } else if by_server.get("Markdown Lint") != Some(&diags) {
                 // Only a different set is a change: storing the same
@@ -150,10 +178,10 @@ impl App {
             .collect();
         for p in closed {
             self.markdown_lint_last_seen.remove(&p);
-            if let Some(by_server) = self.lsp_diagnostics.get_mut(&p) {
+            if let Some(by_server) = self.lsp.diagnostics.get_mut(&p) {
                 changed |= by_server.remove("Markdown Lint").is_some();
                 if by_server.is_empty() {
-                    self.lsp_diagnostics.remove(&p);
+                    self.lsp.diagnostics.remove(&p);
                 }
             }
         }
@@ -173,14 +201,14 @@ impl App {
         if self.markdown_lint_last_seen.remove(path).is_none() {
             return false;
         }
-        let Some(by_server) = self.lsp_diagnostics.get_mut(path) else {
+        let Some(by_server) = self.lsp.diagnostics.get_mut(path) else {
             return false;
         };
         if by_server.remove("Markdown Lint").is_none() {
             return false;
         }
         if by_server.is_empty() {
-            self.lsp_diagnostics.remove(path);
+            self.lsp.diagnostics.remove(path);
         }
         self.show_merged_diagnostics(path);
         true
@@ -201,7 +229,8 @@ impl App {
     /// the editor. Servers are layered, not merged across (each owns its own
     /// findings), so this is a simple concatenation of every server's set.
     pub(super) fn merged_diagnostics(&self, path: &Path) -> Vec<crate::lsp::manager::Diagnostic> {
-        self.lsp_diagnostics
+        self.lsp
+            .diagnostics
             .get(path)
             .map(|by_server| {
                 diagnostics_by_source(by_server)
@@ -248,12 +277,13 @@ impl App {
         let Some(job) = self.project_check.as_ref() else {
             return false;
         };
-        let (cwd, done) = match job.poll() {
+        let done = match job.poll() {
             crate::jobs::Poll::Pending => return false,
             // The check's thread crashed. The crash notice has said so; the
             // check is no longer running, so the next one can start (#2562).
             crate::jobs::Poll::Died => {
                 self.project_check = None;
+                self.project_check_announce = false;
                 return true;
             }
             crate::jobs::Poll::Done(result) => {
@@ -261,39 +291,233 @@ impl App {
                 result
             }
         };
-        match done {
-            Err(e) => {
-                // true, not false: the status changed, so the frame must be
-                // redrawn or the message waits for an unrelated repaint.
-                self.status = format!("Could not run the project checker: {e}");
-                true
-            }
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                self.ingest_project_check(Some(&cwd), &text);
-                self.rebuild_problems();
-                let n = self.project_check_count();
-                if n == 0 && !out.status.success() {
-                    // The first NON-BLANK line, from either stream. Which
-                    // stream carries the reason is not predictable: npx
-                    // reports a missing compiler on STDOUT (with an empty
-                    // stderr and a leading blank line), while tsc's own
-                    // global errors also go to stdout and a missing binary
-                    // goes to stderr. Taking `.next()` showed the blank line
-                    // and reported a failure with no reason at all.
-                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                    let why = Self::first_meaningful_line(&stderr)
-                        .or_else(|| Self::first_meaningful_line(&text))
-                        .unwrap_or_else(|| String::from("no output"));
-                    self.status = format!("The project checker failed: {why}");
-                } else {
-                    self.status = match n {
-                        0 => String::from("Whole-project check: no problems"),
-                        1 => String::from("Whole-project check: 1 problem"),
-                        n => format!("Whole-project check: {n} problems"),
-                    };
+        let announce = std::mem::take(&mut self.project_check_announce);
+        let results = match done.outcome {
+            ProjectCheckOutcome::Ran(results) => results,
+            other => {
+                if let ProjectCheckOutcome::Declined { hinted } = other {
+                    if Self::project_scope_mode(&self.problems_project_scope) == "auto" {
+                        self.project_check_auto_too_large = true;
+                    }
+                    self.project_check_hinted |= hinted;
                 }
-                true
+                if announce && done.automatic {
+                    return self.start_project_check(false);
+                }
+                if announce {
+                    self.project_check_extra.clear();
+                    self.problems.workspace_reported = false;
+                    self.status = String::from(
+                        if matches!(other, ProjectCheckOutcome::EmptyTsconfig) {
+                            "Whole-project check: tsconfig.json includes no files"
+                        } else {
+                            "No whole-project checker found. Expected a TypeScript, ESLint, Python, Cargo or Go project"
+                        },
+                    );
+                }
+                if !announce && self.project_check_rows == self.project_check_extra.len() {
+                    return false;
+                }
+                let changed = self.publish_project_rows(&done.cwd, Vec::new());
+                return announce || changed;
+            }
+        };
+        if announce && done.automatic {
+            // A manual request arrived during a background TypeScript run.
+            // Discover any additional tools and reuse the finished tsc run.
+            return self.spawn_project_check(false, results);
+        }
+        self.apply_project_check_results(&done.cwd, results, announce)
+    }
+
+    /// How long automatic whole-project checks wait after workspace open or a
+    /// qualifying save before spawning `tsc` (#1105).
+    pub(super) const PROJECT_CHECK_AUTO_DEBOUNCE: std::time::Duration =
+        std::time::Duration::from_secs(1);
+
+    /// Whether saving `path` under `root` can affect a TypeScript whole-project
+    /// check (#1105): `.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs`/
+    /// `.json` files inside the workspace root, skipping `node_modules`/`.git`.
+    pub(crate) fn is_project_check_trigger_file(root: &Path, path: &Path) -> bool {
+        let rel = match path.strip_prefix(root) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => {
+                let (Ok(c_root), Ok(c_path)) =
+                    (std::fs::canonicalize(root), std::fs::canonicalize(path))
+                else {
+                    return false;
+                };
+                match c_path.strip_prefix(&c_root) {
+                    Ok(r) => r.to_path_buf(),
+                    Err(_) => return false,
+                }
+            }
+        };
+        if rel
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | ".git")))
+        {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "json"
+        )
+    }
+
+    /// When the workspace's first automatic whole-project check is due:
+    /// a debounce from now unless auto-run is off for `scope` (#1105).
+    ///
+    /// Nothing is read here: whether the workspace has a `tsconfig.json` is
+    /// found out on the check's own thread once it is due, so neither the
+    /// first frame (this runs in [`App::new`]) nor a workspace switch waits
+    /// on the disk.
+    pub(super) fn startup_project_check_due(scope: &str) -> Option<std::time::Instant> {
+        (Self::project_scope_mode(scope) != "off")
+            .then(|| std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE)
+    }
+
+    /// Arm the initial debounced whole-project check for the current workspace
+    /// when auto-run is allowed (#1105).
+    pub(super) fn arm_startup_project_check(&mut self) {
+        self.project_check_auto_due = Self::startup_project_check_due(&self.problems_project_scope);
+    }
+
+    /// Schedule a debounced automatic whole-project check after `path` was
+    /// saved (#1105). Saves while a run is already in flight keep the deadline
+    /// armed so they coalesce into one follow-up run once it settles.
+    pub(super) fn note_saved_file_for_project_check(&mut self, path: &Path) {
+        let mode = Self::project_scope_mode(&self.problems_project_scope);
+        if mode == "off" || (self.project_check_auto_too_large && mode == "auto") {
+            return;
+        }
+        // Whether the workspace has a tsconfig.json is the check's own
+        // thread's question, not the save's.
+        if Self::is_project_check_trigger_file(self.workspace_root(), path) {
+            self.project_check_auto_due =
+                Some(std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE);
+        }
+    }
+
+    /// Fire a due automatic whole-project check (#1105). If a check is still
+    /// running, leaves the deadline armed so the coalesced follow-up starts as
+    /// soon as the in-flight check finishes.
+    pub(super) fn tick_auto_project_check(&mut self) -> bool {
+        self.tick_auto_project_check_at(std::time::Instant::now())
+    }
+
+    pub(super) fn tick_auto_project_check_at(&mut self, now: std::time::Instant) -> bool {
+        let Some(due) = self.project_check_auto_due else {
+            return false;
+        };
+        let mode = Self::project_scope_mode(&self.problems_project_scope);
+        if mode == "off" || (self.project_check_auto_too_large && mode == "auto") {
+            self.project_check_auto_due = None;
+            return false;
+        }
+        if self.project_check.is_some() || now < due {
+            return false;
+        }
+        self.project_check_auto_due = None;
+        self.start_project_check(true)
+    }
+
+    /// Start a whole-project check, either explicitly asked for by the user
+    /// (`auto == false`) or scheduled automatically on startup / save
+    /// (`auto == true`) (#256, #1105). Returns true when UI state changed.
+    pub(super) fn start_project_check(&mut self, auto: bool) -> bool {
+        if self.project_check.is_some() {
+            if !auto {
+                self.project_check_announce = true;
+                self.status = String::from("A whole-project check is already running");
+            }
+            return !auto;
+        }
+        if !auto {
+            self.project_check_auto_due = None;
+        }
+        self.spawn_project_check(auto, Vec::new())
+    }
+
+    /// Plan and run the check off the UI thread. Only explicit requests
+    /// invoke additional project commands, which can execute local code.
+    fn spawn_project_check(
+        &mut self,
+        auto: bool,
+        mut results: Vec<ProjectCheckToolResult>,
+    ) -> bool {
+        // Off the main loop: tsc on a large project takes tens of seconds, and
+        // running it inline froze input and redraw for the duration - the
+        // "Checking..." status below never even painted.
+        let root_for_thread = self.workspace_root().to_path_buf();
+        let mode = self.problems_project_scope.clone();
+        let hint_tx = self.project_hint_tx.clone();
+        // NOT set here: this fires for every explicit check, so a run under
+        // `on`, `off`, or an under-cap `auto` would consume the one-shot and a
+        // later oversized `auto` run would stay silent forever. The flag is
+        // set where the hint is RECEIVED, which is the only point that knows
+        // one was warranted.
+        let hinted = self.project_check_hinted;
+        let limit = self.project_check_auto_limit;
+        // Stoppable: one let go of (a workspace switch, #2903) kills its
+        // checker instead of compiling the old project to the end beside the
+        // new one's.
+        let job = crate::jobs::Job::spawn_stoppable(
+            "check-project",
+            crate::jobs::Start::Now,
+            move |unwanted| {
+                let done = |outcome| ProjectCheckDone {
+                    cwd: root_for_thread.clone(),
+                    automatic: auto,
+                    outcome,
+                };
+                let plan = if auto {
+                    Self::tsc_project_check(&root_for_thread)
+                } else {
+                    Self::project_check_command(&root_for_thread)
+                };
+                let tools = match plan {
+                    Some(ProjectCheck::Run(tools)) => tools,
+                    Some(ProjectCheck::Empty) => return done(ProjectCheckOutcome::EmptyTsconfig),
+                    None => return done(ProjectCheckOutcome::NothingToCheck),
+                };
+                let auto_allowed = Self::project_check_auto_enabled(&root_for_thread, &mode, limit);
+                let hint = !hinted && !auto_allowed && Self::project_scope_mode(&mode) == "auto";
+                if hint {
+                    let _ = hint_tx.send(());
+                }
+                if auto && !auto_allowed {
+                    return done(ProjectCheckOutcome::Declined { hinted: hint });
+                }
+                for tool in tools {
+                    if results.iter().any(|r| r.label == tool.label) {
+                        continue;
+                    }
+                    if unwanted.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    results.push(tool.run(&root_for_thread, unwanted));
+                }
+                done(ProjectCheckOutcome::Ran(results))
+            },
+        );
+        match job {
+            Ok(job) => {
+                self.project_check = Some(job);
+                self.project_check_announce = !auto;
+                if !auto {
+                    self.status = String::from("Checking the whole project...");
+                }
+                !auto
+            }
+            Err(e) => {
+                if !auto {
+                    self.status = format!("Could not start the project check: {e}");
+                }
+                !auto
             }
         }
     }
@@ -318,7 +542,15 @@ impl App {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };
-        self.project_check = Some(crate::jobs::Job::finished((cwd.to_path_buf(), Ok(out))));
+        self.project_check_announce = true;
+        self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
+            cwd: cwd.to_path_buf(),
+            automatic: false,
+            outcome: ProjectCheckOutcome::Ran(vec![ProjectCheckToolResult {
+                label: "tsc",
+                outcome: Ok(out),
+            }]),
+        }));
     }
 
     /// Whether the session's one-shot size hint has been spent (#256).
@@ -360,7 +592,15 @@ impl App {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };
-        self.project_check = Some(crate::jobs::Job::finished((cwd.to_path_buf(), Ok(out))));
+        self.project_check_announce = true;
+        self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
+            cwd: cwd.to_path_buf(),
+            automatic: false,
+            outcome: ProjectCheckOutcome::Ran(vec![ProjectCheckToolResult {
+                label: "tsc",
+                outcome: Ok(out),
+            }]),
+        }));
         self.drain_project_check();
     }
 
@@ -371,6 +611,7 @@ impl App {
     /// handled), the relative-path resolution, and the replace-wholesale
     /// semantics a re-run needs. `cwd` is where the checker ran, which is
     /// what its relative paths are against; `None` means the workspace root.
+    #[cfg(test)]
     pub(crate) fn ingest_project_check(&mut self, cwd: Option<&Path>, output: &str) -> bool {
         let root = self.workspace_root().to_path_buf();
         let cwd = cwd.unwrap_or(&root).to_path_buf();
@@ -387,6 +628,57 @@ impl App {
     /// and starts being the foreground one. The exact number matters less
     /// than having one: the setting overrides it either way.
     pub(super) const PROJECT_CHECK_AUTO_MAX_FILES: usize = 100_000;
+
+    /// The longest a whole-project checker may run: longer than any check
+    /// croft has been asked to wait for, so only a checker that hangs is
+    /// stopped by it, instead of holding the one check slot for good.
+    const PROJECT_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    /// The most of each output stream a whole-project checker may write: a
+    /// checker past it is stopped and the check refused, never read in part.
+    const PROJECT_CHECK_OUTPUT_CAP: usize = 64 << 20;
+
+    /// Run one whole-project checker, in a session of its own so a stop
+    /// takes what it started (npx's node, tsc's workers) with it. `None` once
+    /// `unwanted` is set: the check was let go of, and its checker killed
+    /// (#2903).
+    pub(super) fn run_project_checker(
+        cmd: &mut std::process::Command,
+        unwanted: &std::sync::atomic::AtomicBool,
+    ) -> Option<std::io::Result<std::process::Output>> {
+        use crate::proc::{Apart, Bounded, Keep, RunError};
+        let ran = Bounded {
+            stdout: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            stderr: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            apart: Apart::Session,
+            limit: Self::PROJECT_CHECK_LIMIT,
+            retry_busy: false,
+        }
+        .run_unless(cmd, unwanted)?;
+        Some(match ran {
+            Ok(ran) => Ok(std::process::Output {
+                status: ran.status,
+                stdout: ran.stdout.into_bytes(),
+                stderr: ran.stderr.into_bytes(),
+            }),
+            Err(RunError::Spawn(e) | RunError::Wait(e) | RunError::Pipe(e)) => Err(e),
+            Err(RunError::TimedOut) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "it ran longer than {} minutes and was stopped",
+                    Self::PROJECT_CHECK_LIMIT.as_secs() / 60
+                ),
+            )),
+            Err(RunError::TooLong { cap, .. }) => Err(std::io::Error::other(format!(
+                "its output passed {} MiB",
+                cap >> 20
+            ))),
+        })
+    }
 
     /// Whether `root` holds more than `limit` files worth counting (#256).
     ///
@@ -407,7 +699,7 @@ impl App {
             .filter_entry(|e| {
                 e.depth() == 0
                     || !e.file_type().is_some_and(|t| t.is_dir())
-                    || !crate::widgets::file_finder::is_noise_dir(e.file_name())
+                    || !crate::file_index::is_noise_dir(e.file_name())
             })
             .build()
         {
@@ -424,12 +716,8 @@ impl App {
 
     /// Whether the sweep may run WITHOUT the user asking, for `mode` (#256).
     ///
-    /// `on` and `off` are answers, not hints: a cap that only ever declined
-    /// would make `on` useless on the monorepos that most want it, and a cap
-    /// that could not be turned off would surprise someone who knows their
-    /// tree. `auto` asks the size question. Anything else reads as `auto`
-    /// rather than as `on`, so a typo cannot start a compile on a 100k-file
-    /// root - the failure the cap exists to prevent.
+    /// Only an explicit setting may start a workspace's compiler in
+    /// the background. The file-count cap applies in `auto` mode.
     pub(crate) fn project_check_auto_enabled(root: &Path, mode: &str, limit: usize) -> bool {
         match Self::project_scope_mode(mode) {
             "on" => true,
@@ -440,17 +728,13 @@ impl App {
 
     /// Normalise a `problems_project_scope` value (#256).
     ///
-    /// Mirrors `ProblemScope::from_config`: a hand-edited config saying
-    /// `"Off"` or `" off "` means off, and reading it as `auto` would give
-    /// the user a size-dependent maybe when they asked for never. Anything
-    /// unrecognised still becomes `auto`, so a typo cannot turn the sweep
-    /// ON. Returns a `&'static str` so the cycle and the predicate agree by
-    /// construction rather than by both remembering to normalise.
+    /// The compiler may be supplied by the workspace. Missing or
+    /// unrecognised settings leave automatic execution disabled.
     pub(crate) fn project_scope_mode(raw: &str) -> &'static str {
         match raw.trim().to_ascii_lowercase().as_str() {
             "on" | "always" => "on",
-            "off" | "never" => "off",
-            _ => "auto",
+            "auto" => "auto",
+            _ => "off",
         }
     }
 
@@ -480,7 +764,7 @@ impl App {
     /// never run and never "clean". Because nothing is emitted, a project
     /// importing another referenced project whose declarations were never
     /// built gets tsc's TS6305 error: reported as a problem, not hidden.
-    pub(super) fn project_check_command(root: &Path) -> Option<ProjectCheck> {
+    pub(super) fn tsc_project_check(root: &Path) -> Option<ProjectCheck> {
         let text = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
         let mut runs: Vec<Vec<String>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -491,20 +775,24 @@ impl App {
             return Some(ProjectCheck::Empty);
         }
         let local = root.join("node_modules").join(".bin").join("tsc");
-        let (program, prefix): (std::ffi::OsString, &[&str]) = if local.is_file() {
-            (local.into_os_string(), &[])
-        } else {
-            (std::ffi::OsString::from("npx"), &["--no-install", "tsc"])
-        };
-        Some(ProjectCheck::Run(
-            runs.into_iter()
+        let (program, prefix): (std::ffi::OsString, &[&str]) =
+            if crate::proc::find::runnable(&local) {
+                (local.into_os_string(), &[])
+            } else {
+                (std::ffi::OsString::from("npx"), &["--no-install", "tsc"])
+            };
+        Some(ProjectCheck::Run(vec![ProjectCheckTool {
+            label: "tsc",
+            extra_path: crate::node::dir().into_iter().collect(),
+            commands: runs
+                .into_iter()
                 .map(|args| {
                     let mut all: Vec<String> = prefix.iter().map(|a| a.to_string()).collect();
                     all.extend(args);
                     (program.clone(), all)
                 })
                 .collect(),
-        ))
+        }]))
     }
 
     /// The `tsc` runs that check the tsconfig at `rel` (`None` = the root
@@ -622,56 +910,269 @@ impl App {
         if self.watch_published_panes.remove(&pane) {
             return false;
         }
-        // A task-declared problemMatcher is exclusive for its pane
-        // (VS Code's model); otherwise user matchers claiming the command
-        // run alongside the built-in table.
-        let diags = match self.task_matcher_by_pane.get(&pane) {
-            Some(m) => m.scan_batch(output),
-            None => self.matchers.scan_batch(output, cmd),
-        };
+        // A task-declared problemMatcher is exclusive for its pane (VS Code's
+        // model), and the whole-project checker owns its own synthetic pane;
+        // both replace their pane's batch wholesale.
+        if self.task_matcher_by_pane.contains_key(&pane) || pane == Self::PROJECT_CHECK_ID {
+            let mut batch = match self.task_matcher_by_pane.get(&pane) {
+                Some(m) => m.scan(output),
+                None => crate::problem_matchers::ScannedBatch::resolved(
+                    self.matchers.scan_batch(output, cmd),
+                ),
+            };
+            batch.identify_columns(cmd, self.build_column_unit);
+            let tabstop = crate::build_matchers::tabstop_from_command(cmd);
+            return self.install_scanned_diags(pane, cwd, batch, tabstop);
+        }
+
+        // Interactive terminal pane (#948): scan with user + built-in
+        // matchers, and clear only sources that this command produced fresh
+        // diagnostics for or actually claims (via `applies_to`, built-in tool
+        // family, or rerunning the same producer command). Unrelated commands
+        // (`ls`, `git status`, `cd`) leave existing PROBLEMS intact.
+        let mut diags = self.matchers.scan_batch(output, cmd);
+        crate::build_matchers::identify_columns(diags.iter_mut(), cmd, self.build_column_unit);
         let tabstop = crate::build_matchers::tabstop_from_command(cmd);
-        self.install_build_diags(pane, cwd, diags, tabstop)
+        let cleared_sources = self.build_sources_cleared_by_command(pane, cmd, &diags);
+        self.install_build_diags_scoped(pane, cwd, diags, tabstop, Some((cmd, &cleared_sources)))
+    }
+
+    /// Which diagnostic sources currently owned by `pane` a finished command
+    /// `cmd` is allowed to replace or clear (#948).
+    fn build_sources_cleared_by_command(
+        &self,
+        pane: u64,
+        cmd: &str,
+        new_diags: &[crate::build_matchers::BuildDiag],
+    ) -> std::collections::HashSet<String> {
+        use crate::build_matchers::{builtin_source_claims_command, same_producer_command};
+        let mut cleared = std::collections::HashSet::new();
+        for d in new_diags {
+            cleared.insert(d.source.clone());
+        }
+        let Some(producers) = self.build_diag_producers_by_pane.get(&pane) else {
+            return cleared;
+        };
+        // The user matchers whose `applies_to` glob claims `cmd`: it runs
+        // their tool.
+        let claiming: Vec<_> = self
+            .matchers
+            .matchers
+            .iter()
+            .filter(|m| m.scoped() && m.applies_to_command(cmd))
+            .collect();
+        for (source, producer) in producers {
+            if cleared.contains(source) {
+                continue;
+            }
+            if producer.user_matcher {
+                // A user matcher's rows go when it runs again: a scoped one
+                // when its glob claims `cmd`, one that scans every command
+                // when `cmd` reruns what produced them.
+                let scoped: Vec<_> = self
+                    .matchers
+                    .matchers
+                    .iter()
+                    .filter(|m| m.name == *source && m.scoped())
+                    .collect();
+                let reran = if scoped.is_empty() {
+                    same_producer_command(cmd, &producer.command)
+                } else {
+                    scoped.iter().any(|m| m.applies_to_command(cmd))
+                };
+                if reran {
+                    cleared.insert(source.clone());
+                }
+                continue;
+            }
+            // A built-in source. A command a scoped user matcher claims runs
+            // that matcher's tool, which leaves the built-in rows of another
+            // command alone (`python3 mylint.py` keeps `python3 app.py`'s
+            // traceback) unless it is that command again. Within the glob's
+            // own scope it reruns the producer as usual: under `cargo *`,
+            // `cargo check` clears what `cargo build` reported.
+            if !claiming.is_empty()
+                && !claiming
+                    .iter()
+                    .any(|m| m.applies_to_command(&producer.command))
+            {
+                if crate::build_matchers::same_command_line(cmd, &producer.command) {
+                    cleared.insert(source.clone());
+                }
+                continue;
+            }
+            if builtin_source_claims_command(source, cmd)
+                || same_producer_command(cmd, &producer.command)
+            {
+                cleared.insert(source.clone());
+            }
+        }
+        cleared
+    }
+
+    /// Install a scanned batch as pane `pane`'s PROBLEMS contribution, as
+    /// [`Self::install_build_diags`] does. A batch whose task `fileLocation`
+    /// reads the disk to resolve its paths (a `search`, a probing
+    /// `autoDetect`, a `..` to work out; #1065) resolves on a worker
+    /// instead, never on the UI loop, and is installed by
+    /// [`Self::drain_resolved_problems`] when it comes back, unless the pane
+    /// installed something newer meanwhile.
+    /// Returns whether PROBLEMS changed now.
+    pub(super) fn install_scanned_diags(
+        &mut self,
+        pane: u64,
+        cwd: Option<&Path>,
+        batch: crate::problem_matchers::ScannedBatch,
+        tabstop: usize,
+    ) -> bool {
+        if !batch.reads_disk() {
+            return self.install_build_diags(pane, cwd, batch.resolve(), tabstop);
+        }
+        self.problem_paths_ticket += 1;
+        let job = ProblemPathsJob {
+            pane,
+            ticket: self.problem_paths_ticket,
+            cwd: cwd.map(Path::to_path_buf),
+            batch,
+            tabstop,
+        };
+        let jobs = match &self.problem_paths_jobs {
+            Some(jobs) => jobs.clone(),
+            None => {
+                let (jobs, queue) = std::sync::mpsc::channel();
+                let done = self.problem_paths.0.clone();
+                if let Err(e) = std::thread::Builder::new()
+                    .name(String::from("problem-paths"))
+                    .spawn(move || resolve_problem_paths(&queue, &done))
+                {
+                    self.status = format!("Problem paths not resolved: {e}");
+                    return false;
+                }
+                self.problem_paths_jobs = Some(jobs.clone());
+                jobs
+            }
+        };
+        self.problem_paths_pending.insert(pane, job.ticket);
+        if jobs.send(job).is_err() {
+            self.problem_paths_jobs = None;
+            self.problem_paths_pending.remove(&pane);
+        }
+        false
+    }
+
+    /// Install the batches the problem-paths worker has resolved (#1065),
+    /// each only while it is still its pane's newest. Returns whether
+    /// PROBLEMS changed.
+    pub(super) fn drain_resolved_problems(&mut self) -> bool {
+        let done: Vec<ResolvedProblems> = self.problem_paths.1.try_iter().collect();
+        let mut changed = false;
+        for r in done {
+            if self.problem_paths_pending.get(&r.pane) == Some(&r.ticket) {
+                changed |= self.install_build_diags(r.pane, r.cwd.as_deref(), r.diags, r.tabstop);
+            }
+        }
+        changed
     }
 
     /// Install `diags` as pane `pane`'s PROBLEMS contribution (#119/#252).
-    /// The gcc/clang columns are converted here (`build_column_unit`, with
+    /// Per-tool columns are converted here (`build_column_unit` for compilers, with
     /// `tabstop` for a tab), so a watch task's batches get the same
     /// conversion as a finished command's scan, and each row gets it once.
+    /// A batch for the pane still resolving its paths is stale from here on.
     pub(super) fn install_build_diags(
+        &mut self,
+        pane: u64,
+        cwd: Option<&Path>,
+        diags: Vec<crate::build_matchers::BuildDiag>,
+        tabstop: usize,
+    ) -> bool {
+        self.install_build_diags_scoped(pane, cwd, diags, tabstop, None)
+    }
+
+    /// Core installer for [`Self::install_build_diags`] and
+    /// [`Self::apply_build_scan`]. When `scoped` is `None`, replaces every row
+    /// owned by `pane` (watch batches, exclusive task matchers, whole-project
+    /// checks). When `scoped` is `Some((cmd, cleared_sources))`, clears only
+    /// `pane`'s rows whose `source` is in `cleared_sources` and preserves
+    /// rows from unrelated producers (#948).
+    fn install_build_diags_scoped(
         &mut self,
         pane: u64,
         cwd: Option<&Path>,
         mut diags: Vec<crate::build_matchers::BuildDiag>,
         tabstop: usize,
+        scoped: Option<(&str, &std::collections::HashSet<String>)>,
     ) -> bool {
+        self.problem_paths_pending.remove(&pane);
         crate::build_matchers::convert_columns(
             &mut diags,
             cwd.unwrap_or(self.workspace_root()),
-            self.build_column_unit,
+            self.build_column_unit.unwrap_or_default(),
             tabstop,
         );
         let had_old = self
             .build_diag_files_by_pane
             .get(&pane)
             .is_some_and(|v| !v.is_empty());
-        if diags.is_empty() && !had_old {
+        if let Some((_, cleared)) = scoped {
+            if diags.is_empty() && cleared.is_empty() {
+                return false;
+            }
+        } else if diags.is_empty() && !had_old {
             return false;
         }
+        let mut remaining_files = Vec::new();
+        let mut removed_any = false;
         if let Some(files) = self.build_diag_files_by_pane.remove(&pane) {
             for f in files {
                 // Filter, never remove: another producer may hold rows on
                 // this same file, and dropping the entry took them too
                 // (#532). The entry goes only once nothing is left in it.
+                let mut pane_still_present = false;
                 if let Some(rows) = self.build_diagnostics.get_mut(&f) {
-                    rows.retain(|(owner, _)| *owner != pane);
+                    let before = rows.len();
+                    rows.retain(|(owner, item)| {
+                        if *owner != pane {
+                            return true;
+                        }
+                        let drop_row = match scoped {
+                            None => true,
+                            Some((_, cleared)) => cleared.contains(&item.source),
+                        };
+                        if !drop_row {
+                            pane_still_present = true;
+                        }
+                        !drop_row
+                    });
+                    if rows.len() != before {
+                        removed_any = true;
+                    }
                     if rows.is_empty() {
                         self.build_diagnostics.remove(&f);
+                    }
+                }
+                if pane_still_present {
+                    remaining_files.push(f);
+                }
+            }
+        }
+        match scoped {
+            None => {
+                self.build_diag_producers_by_pane.remove(&pane);
+            }
+            Some((_, cleared)) => {
+                if let Some(producers) = self.build_diag_producers_by_pane.get_mut(&pane) {
+                    producers.retain(|src, _| !cleared.contains(src));
+                    if producers.is_empty() {
+                        self.build_diag_producers_by_pane.remove(&pane);
                     }
                 }
             }
         }
         let base = cwd.unwrap_or(self.workspace_root()).to_path_buf();
-        let mut touched = Vec::new();
+        let producer_cmd = scoped.map(|(cmd, _)| cmd).unwrap_or("");
+        let mut touched = remaining_files;
+        let mut added_any = false;
         for d in diags {
             let path = {
                 let p = Path::new(&d.file);
@@ -684,6 +1185,25 @@ impl App {
             if d.needs_file && !path.is_file() {
                 continue;
             }
+            added_any = true;
+            // Whose rows these are: a user matcher may share a built-in's
+            // name (`go`), and each is rerun by different commands.
+            let user_matcher = scoped.is_some()
+                && self
+                    .matchers
+                    .matchers
+                    .iter()
+                    .any(|m| m.name == d.source && m.scans(producer_cmd));
+            self.build_diag_producers_by_pane
+                .entry(pane)
+                .or_default()
+                .insert(
+                    d.source.clone(),
+                    BuildProducer {
+                        command: producer_cmd.to_string(),
+                        user_matcher,
+                    },
+                );
             let entry = self.build_diagnostics.entry(path.clone()).or_default();
             // Unconditionally: recording only when the entry was empty meant
             // the SECOND producer to reach a file never listed it, so its
@@ -697,9 +1217,9 @@ impl App {
                 crate::widgets::problems::ProblemItem {
                     line: d.line,
                     col: d.col,
-                    // Build tools report characters (rustc counts code
-                    // points), not the UTF-16 units an LSP position carries.
-                    col_utf16: false,
+                    // Skip a second conversion for rows already placed on disk.
+                    // For files past the read budget, translate at open time.
+                    col_utf16: d.column_unit == Some(crate::build_matchers::ColumnUnit::Utf16),
                     severity: d.severity,
                     message: d.message,
                     source: d.source.to_string(),
@@ -708,7 +1228,12 @@ impl App {
                 },
             ));
         }
-        self.build_diag_files_by_pane.insert(pane, touched);
+        if !touched.is_empty() {
+            self.build_diag_files_by_pane.insert(pane, touched);
+        }
+        if !removed_any && !added_any {
+            return false;
+        }
         self.sync_build_diagnostic_overlays(true);
         self.rebuild_problems();
         true
@@ -751,10 +1276,44 @@ impl App {
         };
     }
 
+    /// A workspace switch's part for PROBLEMS' build side. Build
+    /// diagnostics describe the old workspace's files: a re-root that kept
+    /// them showed the previous project's errors forever. A whole-project
+    /// check still running was asked of the old workspace: it is let go,
+    /// which stops its checker, so its rows never land in the new one and a
+    /// check of the new one can start at once without the old compile
+    /// running beside it (#2903). Both stores PROBLEMS is built from are
+    /// empty then (the language servers' rebind emptied theirs), so the
+    /// list and its badge follow at once, as after Restart Language
+    /// Servers, instead of keeping the old workspace's rows until a new
+    /// server reports (#2896).
+    pub(super) fn forget_build_problems(&mut self) {
+        self.problems.workspace_reported = false;
+        self.build_diagnostics.clear();
+        self.build_diag_files_by_pane.clear();
+        self.build_diag_producers_by_pane.clear();
+        self.problem_paths_pending.clear();
+        self.project_check = None;
+        self.project_check_announce = false;
+        self.project_check_auto_due = None;
+        self.project_check_auto_too_large = false;
+        self.project_check_hinted = false;
+        self.project_check_rows = 0;
+        self.project_check_extra.clear();
+        while self.project_hint_rx.try_recv().is_ok() {}
+        self.rebuild_problems();
+        self.refresh_problems_badge();
+    }
+
     pub(super) fn clear_build_diagnostics(&mut self) {
+        self.problems.workspace_reported = false;
+        self.project_check_extra.clear();
+        self.project_check_rows = 0;
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.build_diag_producers_by_pane.clear();
+        self.problem_paths_pending.clear();
         self.sync_build_diagnostic_overlays(true);
         self.rebuild_problems();
         self.status = format!(
@@ -770,7 +1329,8 @@ impl App {
     pub(super) fn rebuild_problems(&mut self) -> bool {
         use crate::widgets::problems::{ProblemGroup, ProblemItem, ProblemRelated};
         let mut paths: Vec<&PathBuf> = self
-            .lsp_diagnostics
+            .lsp
+            .diagnostics
             .keys()
             .chain(self.build_diagnostics.keys())
             .collect();
@@ -791,7 +1351,7 @@ impl App {
                 continue;
             }
             let mut items: Vec<ProblemItem> = Vec::new();
-            if let Some(by_server) = self.lsp_diagnostics.get(path) {
+            if let Some(by_server) = self.lsp.diagnostics.get(path) {
                 // Hints (unused names, unreachable code) stay in the editor
                 // and its hover, out of the list and its count, as in VS
                 // Code (#1522).
@@ -864,13 +1424,18 @@ impl App {
         // Collect first so the immutable borrow of `lsp` ends before the store
         // and the editors are mutated below.
         let mut updates = Vec::new();
-        if let Some(lsp) = self.lsp.as_ref() {
+        let mut report_changed = false;
+        if let Some(lsp) = self.lsp.manager.as_ref() {
+            if let Some(reported) = lsp.take_workspace_report() {
+                report_changed = reported != self.problems.workspace_reported;
+                self.problems.workspace_reported = reported;
+            }
             while let Some(u) = lsp.drain_diagnostics() {
                 updates.push(u);
             }
         }
         let language_changed = self.apply_diagnostics_updates(updates);
-        self.sync_build_diagnostic_overlays(false) || language_changed
+        self.sync_build_diagnostic_overlays(false) || language_changed || report_changed
     }
 
     /// Refresh all open tabs when a build changes the store. Otherwise only
@@ -905,6 +1470,9 @@ impl App {
         let mut touched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut changed = false;
         for u in updates {
+            if self.reported_by_retired_route(&u) {
+                continue;
+            }
             // While a proposal is being checked (#347), what the servers say
             // about its file is about the proposal, not the buffer.
             if let Some(check) = self.approval_check.as_mut()
@@ -917,27 +1485,32 @@ impl App {
                 continue;
             }
             touched.insert(u.path.clone());
-            store_diagnostics_update(&mut self.lsp_diagnostics, u);
+            store_diagnostics_update(&mut self.lsp.diagnostics, u);
         }
         // The active editor re-decodes when its file was touched this tick OR
         // when it now shows a file whose stored diagnostics it hasn't applied
         // yet (a tab switch: diagnostics are pushed, never re-requested).
-        if let Some(path) = self.editor.path.clone() {
-            let stale = self.editor.diagnostics_path() != Some(path.as_path());
-            if stale || touched.contains(&path) {
-                let merged = self.merged_diagnostics(&path);
-                self.editor.apply_diagnostics(path, merged);
-                changed = true;
-            }
+        // Judged in place: a path is copied only for an editor that is due
+        // (#2062), so a pass with nothing new copies none.
+        let due = |path: &Path, shown: Option<&Path>| shown != Some(path) || touched.contains(path);
+        if let Some(path) = self
+            .editor
+            .path
+            .as_deref()
+            .filter(|p| due(p, self.editor.diagnostics_path()))
+            .map(Path::to_path_buf)
+        {
+            let merged = self.merged_diagnostics(&path);
+            self.editor.apply_diagnostics(path, merged);
+            changed = true;
         }
         // Same for every inactive group, computed without overlapping borrows.
         let mut split_targets: Vec<PathBuf> = self
             .editor_layout
-            .inactive_groups_mut()
+            .inactive_groups()
             .filter_map(|s| {
-                let p = s.path.clone()?;
-                let stale = s.diagnostics_path() != Some(p.as_path());
-                (stale || touched.contains(&p)).then_some(p)
+                let p = s.path.as_deref()?;
+                due(p, s.diagnostics_path()).then(|| p.to_path_buf())
             })
             .collect();
         split_targets.dedup();
@@ -1001,18 +1574,12 @@ impl App {
     /// non-zero problem count rides the PROBLEMS label as a badge.
     pub(super) fn paint_panel_tabs(&mut self, frame: &mut ratatui::Frame, strip: Rect) {
         use ratatui::widgets::Block;
-        // Every target on this row is cleared before anything can return: a
-        // row that is not painted must not keep the last frame's, whose cells
-        // now belong to whatever is drawn there (the status bar, in a one-row
-        // window).
-        self.problems_tab_rect = Rect::default();
-        self.output_tab_rect = Rect::default();
-        self.ports_tab_rect = Rect::default();
-        self.captures_tab_rect = Rect::default();
-        self.terminal_tab_rect = Rect::default();
+        // The row's tabs and buttons start the frame with no area (the frame
+        // resets `panel_hits` before drawing the panel), and the badge's cell
+        // is cleared here before anything can return: a row that is not
+        // painted must not keep the last frame's, whose cells now belong to
+        // whatever is drawn there (the status bar, in a one-row window).
         self.problems_badge_cell = None;
-        self.panel_maximize_button = Rect::default();
-        self.terminal_focus_button = Rect::default();
         // The labels go through `set_stringn`, which indexes the buffer
         // directly, so a strip with no row inside the frame paints nothing.
         let strip = strip.intersection(frame.area());
@@ -1022,7 +1589,7 @@ impl App {
         // Croft Loch's title row is a chrome band over the canvas the views
         // paint on, with muted inactive titles.
         let surfaces = self.theme.surfaces();
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let strip_bg = surfaces.map_or(self.theme.editor_bg(), |s| s.chrome());
         frame.render_widget(Block::default().style(Style::default().bg(strip_bg)), strip);
         let brand = self.theme.gradient();
@@ -1073,33 +1640,42 @@ impl App {
         // on the terminal's first text column below it. The tab still starts
         // a column in: the panel's edge column belongs to the splitter.
         let flush_first = tones.is_some();
-        let tabs = BottomPanelTab::ALL.map(|tab| {
-            let pad = if flush_first && tab == BottomPanelTab::ALL[0] {
-                ""
-            } else {
-                " "
-            };
-            (tab, format!("{pad}{} ", crate::i18n::tr(tab.label())))
-        });
-
-        // Lay each tab out left to right, recording its hit rect (which, for
-        // PROBLEMS, spans the label and the pill together).
-        let mut placed: Vec<(BottomPanelTab, String, Rect, u16)> = Vec::with_capacity(tabs.len());
+        let buf = frame.buffer_mut();
         let mut x = strip.x + 1;
-        for (tab, label) in tabs {
+        let mut last_right = strip.x;
+        let mut count_digits = [0u8; 20];
+        let count_str = {
+            let mut i = count_digits.len();
+            let mut v = count;
+            loop {
+                i -= 1;
+                count_digits[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            // SAFETY: count_digits[i..] contains only ASCII '0'..='9'.
+            unsafe { std::str::from_utf8_unchecked(&count_digits[i..]) }
+        };
+        for tab in BottomPanelTab::ALL {
             if x >= right {
                 break;
             }
+            let text = crate::i18n::tr(tab.label());
+            let leading = u16::from(!(flush_first && tab == BottomPanelTab::ALL[0]));
+            let text_w = unicode_width::UnicodeWidthStr::width(text.as_ref()) as u16;
+            let label_w = leading + text_w + 1;
             let badge_w = if tab == BottomPanelTab::Problems && count > 0 {
                 if images {
                     crate::iterm2_inline::count_badge_cells_w(count)
                 } else {
-                    format!("{count}").chars().count() as u16 + 2
+                    count_str.len() as u16 + 2
                 }
             } else {
                 0
             };
-            let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + badge_w;
+            let w = label_w + badge_w;
             let rect = Rect {
                 x,
                 y: strip.y,
@@ -1107,19 +1683,13 @@ impl App {
                 height: 1,
             };
             match tab {
-                BottomPanelTab::Problems => self.problems_tab_rect = rect,
-                BottomPanelTab::Output => self.output_tab_rect = rect,
-                BottomPanelTab::Ports => self.ports_tab_rect = rect,
-                BottomPanelTab::Captures => self.captures_tab_rect = rect,
-                BottomPanelTab::Terminal => self.terminal_tab_rect = rect,
+                BottomPanelTab::Problems => self.panel_hits.problems_tab = rect,
+                BottomPanelTab::Output => self.panel_hits.output_tab = rect,
+                BottomPanelTab::Ports => self.panel_hits.ports_tab = rect,
+                BottomPanelTab::Captures => self.panel_hits.captures_tab = rect,
+                BottomPanelTab::Terminal => self.panel_hits.terminal_tab = rect,
             }
-            placed.push((tab, label, rect, badge_w));
-            x = x.saturating_add(w + 1);
-        }
-
-        let buf = frame.buffer_mut();
-        for (tab, label, rect, badge_w) in &placed {
-            let is_active = *tab == active;
+            let is_active = tab == active;
             // Active tab: brand fg + bold (and underlined below). Hover brightens
             // an inactive tab; the rest stay dim.
             let style = if is_active {
@@ -1127,42 +1697,46 @@ impl App {
                     .fg(active_fg)
                     .bg(strip_bg)
                     .add_modifier(active_mods)
-            } else if crate::widgets::hover::row_hover_bg(*rect, pointer, self.theme).is_some() {
+            } else if crate::widgets::hover::row_hover_bg(rect, pointer, self.theme).is_some() {
                 Style::default().fg(hover_fg).bg(strip_bg)
             } else {
                 Style::default().fg(inactive_fg).bg(strip_bg)
             };
-            if rect.x < right {
-                buf.set_stringn(
-                    rect.x,
-                    rect.y,
-                    label,
-                    right.saturating_sub(rect.x) as usize,
-                    style,
-                );
+            let mut px = rect.x;
+            if leading > 0 && px < right {
+                let (nx, _) = buf.set_stringn(px, rect.y, " ", usize::from(right - px), style);
+                px = nx;
+            }
+            if px < right {
+                let (nx, _) =
+                    buf.set_stringn(px, rect.y, text.as_ref(), usize::from(right - px), style);
+                px = nx;
+            }
+            if px < right {
+                buf.set_stringn(px, rect.y, " ", usize::from(right - px), style);
             }
             // Orange count badge after PROBLEMS. In images mode it's a raster
             // circle (matching the activity-bar badges) emitted post-frame, so
             // the cells stay blank strip_bg and we just record the anchor.
             // Otherwise the powerline-cap pill is drawn as text.
-            if *badge_w > 0 {
-                let bx = rect.x + unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+            if badge_w > 0 {
+                let bx = rect.x + label_w;
                 if let Some((fill, ink)) = badge_tint {
-                    if bx < right {
-                        buf.set_stringn(
-                            bx,
-                            rect.y,
-                            format!(" {count} "),
-                            right.saturating_sub(bx) as usize,
-                            Style::default().fg(ink).bg(fill),
-                        );
+                    let bstyle = Style::default().fg(ink).bg(fill);
+                    let mut cx = bx;
+                    for piece in [" ", count_str, " "] {
+                        if cx >= right {
+                            break;
+                        }
+                        let (nx, _) =
+                            buf.set_stringn(cx, rect.y, piece, usize::from(right - cx), bstyle);
+                        cx = nx;
                     }
                 } else if images {
                     if bx < right {
                         self.problems_badge_cell = Some((bx, rect.y));
                     }
                 } else {
-                    let badge_text = format!("{count}");
                     let cap_style = Style::default().fg(orange).bg(strip_bg);
                     if bx < right {
                         buf.set_string(bx, rect.y, "\u{e0b6}", cap_style);
@@ -1172,7 +1746,7 @@ impl App {
                         buf.set_stringn(
                             inner_start,
                             rect.y,
-                            &badge_text,
+                            count_str,
                             right.saturating_sub(inner_start) as usize,
                             Style::default()
                                 .fg(badge_fg)
@@ -1180,7 +1754,7 @@ impl App {
                                 .add_modifier(Modifier::BOLD),
                         );
                     }
-                    let cap_r = inner_start + badge_text.chars().count() as u16;
+                    let cap_r = inner_start + count_str.len() as u16;
                     if cap_r < right {
                         buf.set_string(cap_r, rect.y, "\u{e0b4}", cap_style);
                     }
@@ -1189,10 +1763,8 @@ impl App {
             // The active-tab underline (VS Code's indicator) hugs the word only,
             // stopping before the padding spaces and the pill.
             if is_active {
-                let leading = label.chars().take_while(|c| *c == ' ').count() as u16;
-                let word_len = unicode_width::UnicodeWidthStr::width(label.trim()) as u16;
                 let start = rect.x + leading;
-                for ux in start..(start + word_len).min(right) {
+                for ux in start..(start + text_w).min(right) {
                     let cell = &mut buf[(ux, rect.y)];
                     cell.modifier.insert(Modifier::UNDERLINED);
                     // VS Code's `panelTitle.activeBorder`: the accent.
@@ -1201,8 +1773,10 @@ impl App {
                     }
                 }
             }
+            last_right = rect.right();
+            x = x.saturating_add(w + 1);
         }
-        self.paint_panel_actions(buf, strip, placed.last().map_or(strip.x, |p| p.2.right()));
+        self.paint_panel_actions(buf, strip, last_right);
     }
 
     /// Croft Loch's top edge for a view sharing the panel (PROBLEMS, OUTPUT,
@@ -1245,7 +1819,7 @@ impl App {
             buf.set_string(bx, strip.y, label, style);
             rect
         };
-        self.panel_maximize_button = place(if self.terminal_maximized {
+        self.panel_hits.maximize_button = place(if self.terminal_maximized {
             PANEL_RESTORE_LABEL
         } else {
             PANEL_MAXIMIZE_LABEL
@@ -1253,9 +1827,9 @@ impl App {
         // With one terminal there is nothing to focus against.
         if self.bottom_panel_tab == BottomPanelTab::Terminal
             && self.terminals.len() > 1
-            && !self.panel_maximize_button.is_empty()
+            && !self.panel_hits.maximize_button.is_empty()
         {
-            self.terminal_focus_button = place(if self.terminal_pane_maximized {
+            self.panel_hits.focus_button = place(if self.terminal_pane_maximized {
                 TERMINAL_RESTORE_LABEL
             } else {
                 TERMINAL_MAX_LABEL
@@ -1271,6 +1845,16 @@ impl App {
             self.show_terminal = true;
         }
         self.focus_pane(Pane::Terminal);
+    }
+
+    /// OUTPUT follows its channel while it is on screen (#2861): a line
+    /// written there, or a Clear, shows on the next frame rather than when
+    /// focus next moves. Says whether what the view shows changed, for the
+    /// redraw; a hidden view is left to catch up when it is drawn.
+    pub(super) fn sync_output_panel(&mut self) -> bool {
+        self.bottom_panel_tab == BottomPanelTab::Output
+            && self.output.last_area.width > 0
+            && self.output.sync()
     }
 
     pub(super) fn handle_bottom_panel_tab_key(&mut self, key: KeyEvent) -> bool {
@@ -1375,7 +1959,7 @@ impl App {
             width,
             height,
         };
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let block = ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::ALL)
             .border_style(Style::default().fg(accent));
@@ -1470,20 +2054,71 @@ impl App {
         }
     }
 
+    pub(super) fn open_problem_hit(&mut self, hit: crate::widgets::problems::ProblemHit) {
+        use crate::widgets::problems::ProblemHit;
+        match hit {
+            ProblemHit::Header(path) => self.problems.toggle_collapse(&path),
+            ProblemHit::Diagnostic {
+                path,
+                line,
+                col,
+                col_utf16,
+            } => {
+                // An LSP diagnostic's column is UTF-16. A build tool's
+                // column has already been converted to characters.
+                let opened = if col_utf16 {
+                    self.open_at_utf16(&path, line, col)
+                } else {
+                    self.open_at(&path, line as usize, col as usize)
+                };
+                if let Err(e) = opened {
+                    self.status = format!("Open failed: {e}");
+                }
+            }
+        }
+    }
+
     /// Keyboard handling for the PROBLEMS view while it owns the panel pane:
-    /// arrow / page keys scroll the list, Escape hands focus back to the editor.
-    /// Keys while the PROBLEMS tab owns the panel pane. Plain typing goes
-    /// to the free-text filter (VS Code's Problems filter box), so Esc
-    /// clears the filter first and only hands the pane back once it is
-    /// already empty, mirroring the Remote panel's filter behaviour.
+    /// arrow and page keys select a row. Enter opens its location and
+    /// keeps the panel focused. Typing edits the filter. Escape clears
+    /// that filter first, then returns focus to the editor.
     pub(super) fn handle_problems_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Up => self.problems.scroll_up(1),
-            KeyCode::Down => self.problems.scroll_down(1),
-            KeyCode::PageUp => self.problems.scroll_up(10),
-            KeyCode::PageDown => self.problems.scroll_down(10),
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                self.problems.move_selection(
+                    matches!(key.code, KeyCode::Down | KeyCode::PageDown),
+                    matches!(key.code, KeyCode::PageUp | KeyCode::PageDown),
+                );
+            }
+            KeyCode::Enter => {
+                if let Some(hit) = self.problems.selected_hit() {
+                    self.open_problem_hit(hit);
+                    // Keep Down, Enter available for the next problem.
+                    self.set_bottom_panel_tab(BottomPanelTab::Problems);
+                }
+            }
+            KeyCode::Left if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                });
+            }
+            KeyCode::Right if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                });
+            }
+            KeyCode::Home if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|_, _| 0);
+            }
+            KeyCode::End if !self.problems.text_filter.is_empty() => {
+                self.problems
+                    .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t));
+            }
+            KeyCode::Delete if !self.problems.text_filter.is_empty() => {
+                self.problems.delete_filter(key_walks_by_word(key));
+            }
             KeyCode::Backspace if !self.problems.text_filter.is_empty() => {
-                self.problems.pop_filter_char();
+                self.problems.backspace_filter(key_walks_by_word(key));
             }
             KeyCode::Char(c)
                 if !key.modifiers.intersects(
@@ -1512,9 +2147,17 @@ impl App {
 
     /// Keys while the PORTS tab owns the panel pane. `⏎` opens (forwarding first
     /// on a remote port), `f` forwards without opening, `c` copies the address,
-    /// `x` stops watching (and tears the tunnel down).
+    /// `x` stops watching (and tears the tunnel down), `r` requests an
+    /// immediate socket scan.
     pub(super) fn handle_ports_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('r')
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                ) =>
+            {
+                self.port_poll_cadence.request();
+            }
             KeyCode::Up => self.ports.move_selection(-1),
             KeyCode::Down => self.ports.move_selection(1),
             KeyCode::Esc => self.focus_pane(Pane::Editor),
@@ -1531,7 +2174,7 @@ impl App {
     /// reachable.
     pub(super) fn port_origin(&self) -> crate::widgets::ports::PortOrigin {
         use crate::widgets::ports::PortOrigin;
-        if self.is_remote {
+        if self.session.is_remote {
             PortOrigin::Remote(remote_host_label())
         } else {
             PortOrigin::Local
@@ -1544,6 +2187,26 @@ impl App {
     /// the PORTS tab silently. Returns whether anything changed (for redraw).
     pub(super) fn drain_ports_and_poll(&mut self) -> bool {
         let mut changed = false;
+        let now = std::time::Instant::now();
+        let output_bytes = self.total_terminals_output_bytes();
+        if output_bytes != self.port_poll_output_bytes {
+            self.port_poll_output_bytes = output_bytes;
+            self.port_poll_cadence.activity();
+        }
+        if !self
+            .terminals
+            .iter()
+            .filter_map(|t| t.pid().map(|p| p as i32))
+            .eq(self.port_poll_pids.iter().copied())
+        {
+            self.port_poll_pids.clear();
+            self.port_poll_pids.extend(
+                self.terminals
+                    .iter()
+                    .filter_map(|t| t.pid().map(|p| p as i32)),
+            );
+            self.port_poll_cadence.activity();
+        }
         if self
             .port_toast
             .as_ref()
@@ -1558,6 +2221,9 @@ impl App {
             .iter()
             .flat_map(|t| t.drain_ports())
             .collect();
+        if !scraped.is_empty() {
+            self.port_poll_cadence.activity();
+        }
         for hit in scraped {
             let port = hit.port;
             let process = hit.process.clone();
@@ -1587,10 +2253,20 @@ impl App {
             }
             Some(crate::jobs::Poll::Died) => {
                 self.port_poll = None;
+                self.port_poll_cadence.completed(false);
                 None
             }
         };
-        if let Some(poll) = polled {
+        if let Some(mut poll) = polled {
+            poll.hits.sort_by_key(|h| h.port);
+            // Failed scans are not evidence of stability. Keep retrying them
+            // at the base interval, and never retire ports on missing evidence.
+            let complete = poll.scoped_complete && poll.listening.is_some();
+            let unchanged = complete && self.port_poll_previous.as_ref() == Some(&poll);
+            self.port_poll_cadence.completed(unchanged);
+            if complete {
+                self.port_poll_previous = Some(poll.clone());
+            }
             for hit in poll.hits {
                 if self
                     .ports
@@ -1609,21 +2285,17 @@ impl App {
                     changed = true;
                 }
                 // A dropped forward's tunnel is no longer needed — cancel it.
-                for (local, remote) in outcome.torn_down {
-                    self.request_remote_unforward(local, remote);
+                for (local, remote, remote_ipv6) in outcome.torn_down {
+                    self.request_remote_unforward(local, remote, remote_ipv6);
                 }
             }
         }
         // On cadence, kick off a fresh poll off-thread — `lsof`/`ps` block for
         // tens of ms and must never run on the event loop. One in flight max.
-        if self.last_port_poll.elapsed() >= PORT_POLL_INTERVAL && self.port_poll.is_none() {
-            self.last_port_poll = std::time::Instant::now();
-            let pids: Vec<i32> = self
-                .terminals
-                .iter()
-                .filter_map(|t| t.pid().map(|p| p as i32))
-                .collect();
-            if !pids.is_empty() {
+        if self.port_poll_cadence.due(now) && self.port_poll.is_none() {
+            self.port_poll_cadence.started(now);
+            if !self.port_poll_pids.is_empty() {
+                let pids = self.port_poll_pids.clone();
                 // A poll that cannot start is tried again on the next
                 // cadence tick.
                 let job =
@@ -1633,17 +2305,28 @@ impl App {
                         // the unscoped one says what is still UP, which the subtree
                         // cannot answer for a port nobody in it owns.
                         let mut hits: Vec<crate::port_detect::PortHit> = Vec::new();
+                        let mut scoped_complete = true;
                         for pid in pids {
-                            for hit in crate::port_detect::poll_listeners(pid) {
+                            let (scoped_hits, complete) = crate::port_detect::poll_listeners(pid);
+                            scoped_complete &= complete;
+                            for hit in scoped_hits {
                                 if !hits.iter().any(|h| h.port == hit.port) {
                                     hits.push(hit);
                                 }
                             }
                         }
                         let listening = crate::port_detect::poll_all_listening();
-                        PortPoll { hits, listening }
+                        PortPoll {
+                            scoped_complete,
+                            hits,
+                            listening,
+                        }
                     });
-                self.port_poll = job.ok();
+                if let Ok(job) = job {
+                    self.port_poll = Some(job);
+                } else {
+                    self.port_poll_cadence.completed(false);
+                }
             }
         }
         changed
@@ -1653,7 +2336,7 @@ impl App {
         self.port_toast = Some(PortToast {
             port,
             process,
-            origin_remote: self.is_remote,
+            origin_remote: self.session.is_remote,
             shown_at: std::time::Instant::now(),
             buttons: Vec::new(),
         });
@@ -1666,8 +2349,11 @@ impl App {
         let Some(entry) = self.ports.selected() else {
             return;
         };
+        let remote_ipv6 = entry.remote_ipv6;
         match plan_port_open(entry, self.drop_relay_active()) {
-            PortOpenAction::Forward(port) => self.request_remote_forward(port, true),
+            PortOpenAction::Forward(port) => {
+                self.request_remote_forward_target(port, remote_ipv6, true);
+            }
             PortOpenAction::OpenViaRelay(url) => {
                 self.request_remote_url_open(url.clone());
                 self.status = format!("Opening {url} in your local browser");
@@ -1690,16 +2376,21 @@ impl App {
             return;
         }
         let port = entry.port;
-        self.request_remote_forward(port, false);
+        let remote_ipv6 = entry.remote_ipv6;
+        self.request_remote_forward_target(port, remote_ipv6, false);
     }
 
     pub(super) fn ports_copy_selected(&mut self) {
         let Some(entry) = self.ports.selected() else {
             return;
         };
-        let addr = entry
-            .open_url()
-            .unwrap_or_else(|| format!("localhost:{}", entry.port));
+        let addr = entry.open_url().unwrap_or_else(|| {
+            if entry.remote_ipv6 {
+                format!("[::1]:{}", entry.port)
+            } else {
+                format!("localhost:{}", entry.port)
+            }
+        });
         let landing = self.copy_where_pasted(&addr);
         self.status = format!("Copied {addr}{}", landing.note());
     }
@@ -1710,6 +2401,7 @@ impl App {
             return;
         };
         let port = entry.port;
+        let remote_ipv6 = entry.remote_ipv6;
         let forwarded = matches!(
             (&entry.origin, entry.forwarded, entry.local_port),
             (PortOrigin::Remote(_), true, Some(_))
@@ -1718,13 +2410,61 @@ impl App {
         // server running and the row in place, so the port must stay
         // detectable; dismissing the row is the one that suppresses it.
         if forwarded {
-            if let Some((local, remote)) = self.ports.stop_forwarding(port) {
-                self.request_remote_unforward(local, remote);
+            if let Some((local, remote)) = self.ports.stop_forwarding_target(port, remote_ipv6) {
+                self.request_remote_unforward(local, remote, remote_ipv6);
             }
             self.status = format!("Stopped forwarding port {port} (the server keeps running)");
         } else {
-            self.ports.remove(port);
+            self.ports.remove_target(port, remote_ipv6);
             self.status = format!("Dismissed port {port} from the list (the server keeps running)");
+        }
+    }
+}
+
+/// A scanned batch for the problem-paths worker to resolve (#1065).
+pub(super) struct ProblemPathsJob {
+    pane: u64,
+    ticket: u64,
+    cwd: Option<PathBuf>,
+    batch: crate::problem_matchers::ScannedBatch,
+    tabstop: usize,
+}
+
+/// A batch the problem-paths worker resolved, for
+/// [`App::drain_resolved_problems`].
+pub(super) struct ResolvedProblems {
+    pane: u64,
+    ticket: u64,
+    cwd: Option<PathBuf>,
+    diags: Vec<crate::build_matchers::BuildDiag>,
+    tabstop: usize,
+}
+
+/// The problem-paths worker: resolves each batch's `fileLocation` paths,
+/// which may walk folders or wait on a slow mount, away from the UI loop and
+/// the panes' readers (#1065). Of the batches queued meanwhile it resolves
+/// only each pane's newest; the app would discard an older one anyway.
+fn resolve_problem_paths(
+    jobs: &std::sync::mpsc::Receiver<ProblemPathsJob>,
+    done: &std::sync::mpsc::Sender<ResolvedProblems>,
+) {
+    while let Ok(first) = jobs.recv() {
+        let mut newest: Vec<ProblemPathsJob> = Vec::new();
+        for job in std::iter::once(first).chain(jobs.try_iter()) {
+            newest.retain(|j| j.pane != job.pane);
+            newest.push(job);
+        }
+        for job in newest {
+            let resolved = ResolvedProblems {
+                pane: job.pane,
+                ticket: job.ticket,
+                cwd: job.cwd,
+                diags: job.batch.resolve(),
+                tabstop: job.tabstop,
+            };
+            if done.send(resolved).is_err() {
+                return;
+            }
         }
     }
 }

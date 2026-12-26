@@ -26,11 +26,28 @@ impl App {
         let file_str = file.to_string_lossy().into_owned();
         let file_dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         if matches!(ext.as_str(), "py" | "pyi" | "pyw") {
+            // An explicit workspace interpreter choice overrides in-tree venvs (#1373).
+            if let Some(py) = crate::python_env::explicit_interpreter(workspace_root) {
+                return Some(RunSpec {
+                    program: py.to_string_lossy().into_owned(),
+                    args: vec![file_str],
+                    cwd: workspace_root.to_path_buf(),
+                });
+            }
             if let Some((py, venv_dir)) = find_python_venv(&file_dir, workspace_root) {
                 return Some(RunSpec {
                     program: py.to_string_lossy().into_owned(),
                     args: vec![file_str],
                     cwd: venv_dir,
+                });
+            }
+            if let Some(py) = crate::python_env::discovered_interpreter(workspace_root)
+                .or_else(crate::python_env::user_default_interpreter)
+            {
+                return Some(RunSpec {
+                    program: py.to_string_lossy().into_owned(),
+                    args: vec![file_str],
+                    cwd: workspace_root.to_path_buf(),
                 });
             }
             return Some(RunSpec {
@@ -55,7 +72,7 @@ impl App {
             _ => {
                 // No known script runner. If the file is itself an executable
                 // (a compiled binary, usually extensionless), run it directly.
-                if is_executable_file(file) {
+                if crate::proc::find::runnable(file) {
                     return Some(RunSpec {
                         program: file_str,
                         args: vec![],
@@ -80,12 +97,12 @@ impl App {
     pub(in crate::app) fn start_debug_session(&mut self) {
         use crate::dap::session::AdapterKind;
         // Same as every other launch path: a parked older launch must not
-        // fire later and replace this one (#567).
-        self.pending_debug_launch = None;
-        self.pending_python_debug.clear();
-        self.debug_build = None;
+        // fire later and replace this one (#567), nor one waiting for its
+        // debugger to be set up (#2803).
+        self.supersede_waiting_launches();
+        self.debug.build = None;
         // Zero-config "Debug active file" declares no postDebugTask.
-        self.debug_post_tasks.clear();
+        self.debug.post_tasks.clear();
         let Some(path) = self.editor.path.clone() else {
             self.debug_error(String::from("Open a file to debug"));
             return;
@@ -96,23 +113,14 @@ impl App {
             .unwrap_or("")
             .to_ascii_lowercase();
         match crate::dap::registry::adapter_for_extension(&ext) {
-            Some(AdapterKind::Debugpy) => {}
-            Some(AdapterKind::LldbDap) => {
-                self.start_lldb_debug_session(&path);
-                return;
-            }
-            Some(AdapterKind::JsDebug) => {
-                self.start_js_debug_session(&path);
-                return;
-            }
-            Some(AdapterKind::Delve) => {
-                self.start_delve_debug_session(&path);
-                return;
-            }
+            Some(AdapterKind::Debugpy) => self.start_python_debug_session(&path),
+            Some(AdapterKind::LldbDap) => self.start_lldb_debug_session(&path),
+            Some(AdapterKind::JsDebug) => self.start_js_debug_session(&path),
+            Some(AdapterKind::Delve) => self.start_delve_debug_session(&path),
             None => {
                 // An executable binary (e.g. a compiled `target/debug/app`) can
                 // be debugged directly by lldb-dap with no build step.
-                if is_executable_file(&path) {
+                if crate::proc::find::runnable(&path) {
                     self.launch_lldb(&path, &path);
                 } else if let Some(ext_id) = crate::dap::registry::disabled_extension_for(&ext) {
                     // A debugger exists for this file type but its extension is
@@ -125,12 +133,17 @@ impl App {
                         "No debugger for .{ext} files (Python, JS/TS, Rust, C/C++ are supported)"
                     ));
                 }
-                return;
             }
         }
+    }
+
+    /// Debug the Python file at `path` under debugpy: the adapter runs from
+    /// croft's debug venv, built on a job the first time (#2803), and the
+    /// program under the interpreter Run would use.
+    pub(in crate::app) fn start_python_debug_session(&mut self, path: &Path) {
         let debug_root = self
             .roots
-            .owning_root(&path)
+            .owning_root(path)
             .unwrap_or_else(|| self.roots.primary())
             .to_path_buf();
         // The debug venv hosts only the adapter; the program runs under
@@ -148,32 +161,19 @@ impl App {
                 return;
             }
         };
-        let breakpoints = self.collect_editor_breakpoints();
-        self.prepare_python_debug(move |app, py| {
-            app.launch_python_file(py, program_py, debug_root, path, breakpoints, note);
-        });
-    }
-
-    fn launch_python_file(
-        &mut self,
-        py: PathBuf,
-        program_py: Option<PathBuf>,
-        debug_root: PathBuf,
-        path: PathBuf,
-        breakpoints: std::collections::BTreeMap<
-            PathBuf,
-            Vec<crate::dap::session::SourceBreakpoint>,
-        >,
-        note: Option<String>,
-    ) {
+        let Some(py) = self.debug_python_or_park(|| ParkedLaunch::PythonFile(path.to_path_buf()))
+        else {
+            return;
+        };
         let program_py = program_py.unwrap_or_else(|| py.clone());
+        let breakpoints = self.collect_editor_breakpoints();
         let adapter_args = vec![String::from("-m"), String::from("debugpy.adapter")];
         let py_str = py.to_string_lossy().into_owned();
         match crate::dap::session::DapSession::launch(
             &py_str,
             &adapter_args,
             &debug_root,
-            &path,
+            path,
             &program_py,
             breakpoints,
             false,
@@ -241,23 +241,15 @@ impl App {
     }
 
     /// Launch a vscode-js-debug session for a `.js`/`.ts` file run under Node.
-    /// Provisions the js-debug server on first use, then drives the shared DAP
+    /// Provisions node and the js-debug server on a job on first use (#2803),
+    /// then drives the shared DAP
     /// session machinery (which transparently spawns the parent + child
     /// connections js-debug requires). TypeScript binds via source maps.
     pub(in crate::app) fn start_js_debug_session(&mut self, path: &Path) {
-        let node = match crate::dap::install::node_program() {
-            Ok(n) => n,
-            Err(e) => {
-                self.debug_error(format!("{e}"));
-                return;
-            }
-        };
-        let server = match crate::dap::install::ensure_js_debug() {
-            Ok(s) => s,
-            Err(e) => {
-                self.debug_error(format!("Debugger setup failed: {e}"));
-                return;
-            }
+        let Some((node, server)) =
+            self.debug_js_or_park(|| ParkedLaunch::JsFile(path.to_path_buf()))
+        else {
+            return;
         };
         let breakpoints = self.collect_editor_breakpoints();
         let debug_root = self
@@ -305,22 +297,9 @@ impl App {
             self.debug_setup_error(lldb_dap_missing_message());
             return;
         }
-        let is_rust = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
-        if !is_rust {
-            self.begin_debug_build(path);
-            return;
-        }
-        // Compiled source: build a debuggable binary first, then debug it.
-        let binary = match self.build_debuggable_binary(path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.debug_error(format!("Build for debug failed: {e}"));
-                return;
-            }
-        };
-        self.launch_lldb(&binary, path);
+        // Compiled source: build a debuggable binary off the UI thread
+        // (#1359, #997); `poll_debug_build` debugs it once it is built.
+        self.begin_debug_build(path);
     }
 
     /// Spawn a fresh PTY at the resolved working directory, seed it with the

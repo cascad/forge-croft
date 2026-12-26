@@ -81,12 +81,12 @@ impl App {
     /// set as they are now (#1842): one added, removed or toggled serves its
     /// files, or stops serving them, without a relaunch.
     pub(super) fn reload_lsp_extensions(&mut self) {
-        if self.lsp.is_none() {
+        if self.lsp.manager.is_none() {
             return;
         }
         let sources = crate::lsp::manifest::read_extension_sources(&self.extensions_dir());
         let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-        let gone = match self.lsp.as_mut() {
+        let gone = match self.lsp.manager.as_mut() {
             Some(lsp) => lsp.reload_extensions(&sources, &self.disabled_extensions),
             None => return,
         };
@@ -96,11 +96,12 @@ impl App {
         // The worker withdraws what a server it stops reported only on the
         // documents it held open; what it reported on files never opened
         // would stay in PROBLEMS with nothing left to clear it.
-        for by_source in self.lsp_diagnostics.values_mut() {
+        for by_source in self.lsp.diagnostics.values_mut() {
             by_source
                 .retain(|key, _| !gone.contains(&crate::lsp::manager::diagnostics_source(key)));
         }
-        self.lsp_diagnostics
+        self.lsp
+            .diagnostics
             .retain(|_, by_source| !by_source.is_empty());
         self.rebuild_problems();
     }
@@ -152,8 +153,18 @@ impl App {
             // Backspace, which edits the filter). Reaches the app on both iTerm2
             // and Ghostty as a plain key, so no chord forwarder is needed.
             KeyCode::Delete => self.uninstall_selected_extension(),
+            KeyCode::Left => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Right => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Home => self.extensions.move_filter_caret(|_, _| 0),
+            KeyCode::End => self
+                .extensions
+                .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t)),
             KeyCode::Backspace if !self.extensions.filter_is_empty() => {
-                self.extensions.pop_filter_char()
+                self.extensions.backspace_filter(key_walks_by_word(key))
             }
             KeyCode::Char(c) if !has_mod => self.extensions.push_filter_char(c),
             // Esc clears an active filter first; a second Esc leaves the view.
@@ -292,8 +303,18 @@ impl App {
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
     pub(super) fn persist_extension_consent(&mut self, ext_id: &str) {
-        if let Err(e) = crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
-            self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
+            // Noted as the file's value, so taking it out of the file again
+            // revokes it on the reload (#2920): the settings watch may skip
+            // croft's own write, and the reload compares with this snapshot.
+            Ok(()) => {
+                self.applied_settings
+                    .mcp_consented
+                    .insert(ext_id.to_string());
+            }
+            Err(e) => {
+                self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+            }
         }
     }
 
@@ -301,7 +322,9 @@ impl App {
     /// returning whether prefs took it.
     pub(super) fn forget_extension_consent(&mut self, id: &str) -> anyhow::Result<()> {
         self.consented_extensions.remove(id);
-        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)
+        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)?;
+        self.applied_settings.mcp_consented.remove(id);
+        Ok(())
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -318,7 +341,9 @@ impl App {
     /// Developer: Show Memory Usage (#694): what each subsystem holds, as a
     /// tab. Running it again refreshes the same tab.
     pub(super) fn show_memory_usage(&mut self) {
-        use memory_report::{BufferMem, ChannelMem, MemoryReport, ServerMem, TerminalMem};
+        use memory_report::{
+            BufferMem, ChannelMem, MemoryReport, RunningServerMem, ServerMem, TerminalMem,
+        };
         let live = self.terminals.iter().map(|t| (t, false));
         let closed = self.closed_terminals.iter().map(|c| (&c.term, true));
         let terminals = live
@@ -355,7 +380,7 @@ impl App {
             .map(|(name, lines, bytes)| ChannelMem { name, lines, bytes })
             .collect();
         let mut servers: std::collections::BTreeMap<&str, ServerMem> = Default::default();
-        for by_server in self.lsp_diagnostics.values() {
+        for by_server in self.lsp.diagnostics.values() {
             // A server's pushed and pulled entries are one file (#1102).
             let mut counted = std::collections::HashSet::new();
             for (key, diags) in by_server {
@@ -371,6 +396,19 @@ impl App {
                 entry.diagnostics += diags.len();
             }
         }
+        let running_servers = self
+            .lsp
+            .manager
+            .as_ref()
+            .map(|m| m.running_servers())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, pid)| RunningServerMem {
+                name,
+                pid,
+                rss_kb: pid.and_then(crate::proc::info::process_rss_kb),
+            })
+            .collect();
         let report = MemoryReport {
             rss_kb: perf_hud::read_rss_kb(),
             rewind_budget: crate::rewind::budget().total(),
@@ -378,6 +416,7 @@ impl App {
             terminals,
             buffers,
             channels,
+            running_servers,
             servers: servers.into_values().collect(),
         }
         .format();
@@ -452,6 +491,7 @@ impl App {
     /// the static command registry, so there is nothing to index — it opens
     /// instantly regardless of workspace size.
     pub(super) fn open_command_palette(&mut self) {
+        self.dismiss_context_menu();
         if self.command_palette.is_some() {
             return;
         }
@@ -483,6 +523,16 @@ impl App {
         } else {
             crate::widgets::command_palette::Command::UnpinEditor
         }];
+        if self.editor.path.is_none()
+            || !self.editor_is_text()
+            || !self
+                .debug
+                .sessions
+                .focused()
+                .is_some_and(|s| s.can_jump_to_cursor())
+        {
+            hidden.push(crate::widgets::command_palette::Command::DebugJumpToCursor);
+        }
         // rust-analyzer's commands (#1626) only where it serves the file.
         if !self.rust_analyzer_serves_active_file() {
             use crate::widgets::command_palette::Command as C;
@@ -503,7 +553,16 @@ impl App {
                     .filter(|c| c.is_codeql()),
             );
         }
+        if self.workspace_undo_stack.is_empty() {
+            hidden.push(crate::widgets::command_palette::Command::UndoLastRefactoring);
+        }
+        // One-shot Undo Replace All (#983) only while a Replace All batch can
+        // be taken back.
+        if self.search.last_replace_all.is_none() {
+            hidden.push(crate::widgets::command_palette::Command::SearchUndoReplaceAll);
+        }
         palette.set_hidden(hidden);
+        palette.set_pinned(crate::user_menu::UserMenu::load().pinned());
         // The chords as keybindings.json leaves them (#1482): a user's own
         // chord, and no built-in chord a user binding gave to another command.
         palette.hint_overrides = crate::widgets::command_palette::ALL_COMMANDS
@@ -906,11 +965,32 @@ impl App {
         true
     }
 
+    /// Run one Cursor Align command and say in the status bar what it did. A
+    /// command that quietly does nothing reads as a broken shortcut, and the
+    /// two commonest answers are worth naming: it needs more than one caret,
+    /// or every caret is already in its column.
+    fn report_align(
+        &mut self,
+        name: &str,
+        align: impl FnOnce(&mut crate::widgets::editor::Editor) -> bool,
+    ) {
+        if !self.editor.has_multi_cursor() {
+            self.status = format!("{name} needs more than one caret");
+            return;
+        }
+        if align(&mut self.editor) {
+            self.status = String::from("Aligned every caret");
+        } else {
+            self.status = format!("{name}: nothing to align");
+        }
+    }
+
     /// Execute a Command Palette entry. Editor text commands act on the active
     /// editor buffer; view / navigation commands defer to the same methods
     /// their dedicated chords use, so the palette can never drift from the
     /// keyboard surface.
     pub(crate) fn run_command(&mut self, cmd: crate::widgets::command_palette::Command) {
+        let _turn = crate::proc::UiTurn::enter();
         use crate::widgets::command_palette::Command as Cmd;
         use crate::widgets::editor::CaseTransform;
         // The tab a tab command acts on (#1427): the clicked tab when a
@@ -998,6 +1078,41 @@ impl App {
                     String::from("Word wrap: off")
                 };
             }
+            Cmd::ToggleMultiCursorPersist => self.toggle_multi_cursor_persist(),
+            // Cursor Align pads the carets' selections into columns. The tab
+            // variant reads the buffer's own indent width: a tab stop is not
+            // always four columns, and the padding has to land on the same
+            // stops the buffer's own tabs do.
+            // A preview's placeholder lines are not the file: aligning them
+            // would edit text no save can write, exactly as the line commands
+            // above refuse to. The chord path checks this too; the palette
+            // runs the command directly.
+            Cmd::AlignCursors
+            | Cmd::AlignCursorsPadFront
+            | Cmd::AlignCursorsUsingTabs
+            | Cmd::AlignLineLastCursors
+            | Cmd::AlignCursorsUsingAuto
+                if !self.editor_is_text() =>
+            {
+                self.status = format!("{} needs a text file", cmd.title());
+            }
+            // Both say what happened: a command that quietly did nothing
+            // reads as a broken shortcut, and the commonest real answer is
+            // "one caret" or "already in one column".
+            Cmd::AlignCursors => self.report_align(cmd.title(), |e| e.align_cursors()),
+            Cmd::AlignCursorsPadFront => {
+                self.report_align(cmd.title(), |e| e.align_cursors_pad_front())
+            }
+            Cmd::AlignCursorsUsingTabs => {
+                let width = self.editor.indent_style().width as usize;
+                self.report_align(cmd.title(), |e| e.align_cursors_using_tabs(width))
+            }
+            Cmd::AlignLineLastCursors => {
+                self.report_align(cmd.title(), |e| e.align_line_last_cursors())
+            }
+            Cmd::AlignCursorsUsingAuto => {
+                self.report_align(cmd.title(), |e| e.align_cursors_using_auto())
+            }
             Cmd::AddCursorAbove => self.editor.add_cursor_above(),
             Cmd::AddCursorBelow => self.editor.add_cursor_below(),
             Cmd::ColumnSelectUp => self.editor.column_select(-1, 0),
@@ -1072,6 +1187,8 @@ impl App {
             Cmd::SearchFromTerminal => self.search_from_last_terminal_command(),
             Cmd::RestoreSnapshot => self.restore_history_snapshot(),
             Cmd::QuickFix => self.start_code_action(),
+            Cmd::SourceAction => self.start_source_action(ActionMenu::Source),
+            Cmd::OrganizeImports => self.start_source_action(ActionMenu::OrganizeImports),
             Cmd::ReplaceInFile => self.open_editor_replace(),
             Cmd::ToggleFindInSelection => self.toggle_editor_find_in_selection(),
             // The accept/navigate commands serve both merge flows: the
@@ -1134,8 +1251,11 @@ impl App {
                 }
             }
             Cmd::GoToNextChange => self.jump_editor_change(true),
-            Cmd::GoToNextProblem => self.go_to_problem(true),
-            Cmd::GoToPrevProblem => self.go_to_problem(false),
+            Cmd::GoToNextProblem => self.go_to_problem(true, false),
+            Cmd::GoToPrevProblem => self.go_to_problem(false, false),
+            Cmd::GoToNextProblemInFile => self.go_to_problem(true, true),
+            Cmd::GoToPrevProblemInFile => self.go_to_problem(false, true),
+            Cmd::TogglePerfHud => self.perf.toggle(),
             Cmd::GoToPrevChange => self.jump_editor_change(false),
             Cmd::MergePrevConflict => {
                 if self.editor.merge.is_some() {
@@ -1305,6 +1425,8 @@ impl App {
                 let n = self.watch_exprs.len();
                 self.watch_exprs.clear();
                 self.watch_vals.clear();
+                self.watch_refs.clear();
+                self.watch_expanded.clear();
                 self.watch_prev.clear();
                 self.status = format!(
                     "Removed {n} watch expression{}",
@@ -1391,7 +1513,8 @@ impl App {
             Cmd::NextBookmark => self.goto_bookmark(true),
             Cmd::PreviousBookmark => self.goto_bookmark(false),
             Cmd::ClearBookmarks => self.clear_bookmarks(),
-            Cmd::ViewBookmarks => self.open_bookmark_picker(),
+            Cmd::ViewBookmarks => self.open_bookmark_picker(false),
+            Cmd::ViewAllBookmarks => self.open_bookmark_picker(true),
             Cmd::SaveFile => self.save(),
             Cmd::SaveAs => self.open_save_as_prompt(),
             Cmd::SaveWithSudo => self.save_with_sudo(),
@@ -1406,22 +1529,47 @@ impl App {
                 let target = self.palette_create_target_dir();
                 self.open_create_prompt(CreateKind::Folder, target);
             }
-            Cmd::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
+            Cmd::Undo | Cmd::Redo if self.is_notebook_view() => {
+                self.notebook_history(matches!(cmd, Cmd::Redo));
             }
-            Cmd::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
+            Cmd::SelectAll
+                if self
+                    .editor
+                    .markdown_preview
+                    .as_ref()
+                    .is_some_and(|m| m.notebook_editing.is_some()) =>
+            {
+                self.focus_pane(Pane::Editor);
+                if let Some(ed) = self
+                    .editor
+                    .markdown_preview
+                    .as_mut()
+                    .and_then(|m| m.notebook_editing.as_mut())
+                {
+                    ed.select_all();
+                    self.editor.refresh_notebook_edit();
+                }
             }
-            // The keyboard route on Linux, where Ctrl+A is line start and a
-            // terminal without Super forwarding never delivers Cmd+A (#852).
+            Cmd::Undo => self.undo_active_editor(),
+            Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
+            Cmd::Redo => self.redo_active_editor(),
+            Cmd::EditorCopy => self.copy_editor_selection(),
+            Cmd::EditorCut | Cmd::EditorPaste => {
+                if self.editor_blocked_by_history() {
+                    // Status already explains how to return to the working tree.
+                } else if self.editor_is_text() {
+                    if !self.editor_blocked_by_collab() {
+                        if cmd == Cmd::EditorCut {
+                            self.cut_editor_selection();
+                        } else {
+                            let text = self.clipboard_text();
+                            self.paste_clipboard_into_editor(text.as_deref());
+                        }
+                    }
+                } else {
+                    self.status = String::from("Open a text editor to cut or paste");
+                }
+            }
             Cmd::SelectAll => {
                 self.focus_pane(Pane::Editor);
                 self.editor.select_all();
@@ -1540,6 +1688,7 @@ impl App {
                 self.set_sidebar_view(SidebarView::Search);
                 self.search.toggle_details();
             }
+            Cmd::SearchUndoReplaceAll => self.undo_last_replace_all(),
             Cmd::ShowSourceControl => self.set_sidebar_view(SidebarView::SourceControl),
             Cmd::AddWorkspaceFolder => self.open_add_folder_picker(),
             Cmd::SaveWorkspaceAs => {
@@ -1590,13 +1739,14 @@ impl App {
                 None => self.status = String::from("No file in the active tab"),
             },
             Cmd::NotebookRunAll => {
-                let text = self.editor.lines.join("\n");
                 if self
                     .editor
                     .markdown_preview
                     .as_ref()
                     .is_some_and(|m| m.notebook)
                 {
+                    self.editor.commit_notebook_edit();
+                    let text = self.editor.lines.join("\n");
                     self.run_notebook_cells(crate::notebook_kernel::code_cells(&text));
                 } else {
                     self.status = String::from("Run All works on a notebook's rendered view");
@@ -1609,6 +1759,30 @@ impl App {
                 self.notebook_kernel_request(crate::notebook_kernel::Request::Restart)
             }
             Cmd::NotebookSelectKernel => self.select_notebook_kernel(),
+            Cmd::NotebookEditCell => self.notebook_start_edit(None),
+            Cmd::NotebookInsertCodeAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertCodeBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertMarkdownAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookInsertMarkdownBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookDeleteCell => self.notebook_delete_cell(),
+            Cmd::NotebookMoveCellUp => self.notebook_move_cell(-1),
+            Cmd::NotebookMoveCellDown => self.notebook_move_cell(1),
+            Cmd::NotebookChangeCellToCode => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookChangeCellToMarkdown => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookClearCellOutputs => self.notebook_clear_cell_outputs(),
+            Cmd::NotebookClearAllOutputs => self.notebook_clear_all_outputs(),
             Cmd::RestartLanguageServers => self.restart_language_servers(),
             Cmd::RestartLanguageServersForFile => self.restart_language_servers_for_file(),
             Cmd::TestingRunWithCoverage => self.run_all_tests_with_coverage(),
@@ -1695,7 +1869,7 @@ impl App {
                     // A remote session has no display to hand the file
                     // to (#202 review): the opener would run on the
                     // headless host and claim success.
-                    if is_remote_session() {
+                    if self.session.is_remote {
                         self.status = format!(
                             "Running remotely: copy {} to your machine to play it",
                             p.display()
@@ -2015,6 +2189,12 @@ impl App {
                     _ => "auto",
                 };
                 self.problems_project_scope = String::from(next);
+                self.project_check_auto_too_large = false;
+                if next == "off" {
+                    self.project_check_auto_due = None;
+                } else {
+                    self.arm_startup_project_check();
+                }
                 // `on` and `off` are answers on their own. `auto` is the
                 // only mode whose effect depends on a count, and counting is
                 // a whole-workspace walk - which this repo runs on a
@@ -2030,125 +2210,34 @@ impl App {
                     _ => " (runs on its own unless the workspace is very large)",
                 };
                 self.status = format!("Whole-project check: {next}{effect}");
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_project_scope(next));
-                }
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_project_scope(next)
+                };
+                self.note_saved_setting(saved, |s| s.problems_project_scope = String::from(next));
             }
             Cmd::ProblemsCheckProject => {
                 // An explicit ask always runs: the cap governs UNASKED runs
                 // (#256 criterion 5), and refusing what the user just
                 // requested would be answering a question nobody asked.
-                let root = self.workspace_root().to_path_buf();
-                match Self::project_check_command(&root) {
-                    None => {
-                        self.status = String::from(
-                            "No whole-project checker for this workspace (expected tsconfig.json)",
-                        );
-                    }
-                    Some(ProjectCheck::Empty) => {
-                        self.status =
-                            String::from("Whole-project check: tsconfig.json includes no files");
-                    }
-                    Some(_) if self.project_check.is_some() => {
-                        self.status = String::from("A whole-project check is already running");
-                    }
-                    Some(ProjectCheck::Run(runs)) => {
-                        // Off the main loop: tsc on a large project takes tens
-                        // of seconds, and running it inline froze input and
-                        // redraw for the duration - the "Checking..." status
-                        // below never even painted. Same shape as
-                        // `record_history_snapshot_of`: spawn, send, drain on
-                        // the tick.
-                        let root_for_thread = root.clone();
-                        let mode = self.problems_project_scope.clone();
-                        let hint_tx = self.project_hint_tx.clone();
-                        // NOT set here: this fires for every explicit check,
-                        // so a run under `on`, `off`, or an under-cap `auto`
-                        // would consume the one-shot and a later oversized
-                        // `auto` run would stay silent forever. The flag is
-                        // set where the hint is RECEIVED, which is the only
-                        // point that knows one was warranted.
-                        let hinted = self.project_check_hinted;
-                        let job = crate::jobs::Job::spawn(
-                            "check-project",
-                            crate::jobs::Start::Now,
-                            move || {
-                                // The cap's one-time hint (#256 criterion 5).
-                                // Computed HERE, on the thread already spawned
-                                // for the compile, because it is a whole-
-                                // workspace walk - never on the UI thread. The
-                                // explicit run still proceeds either way; the
-                                // cap governs UNASKED runs, and this tells the
-                                // user once that automatic ones will not start.
-                                if !hinted
-                                    && !Self::project_check_auto_enabled(
-                                        &root_for_thread,
-                                        &mode,
-                                        Self::PROJECT_CHECK_AUTO_MAX_FILES,
-                                    )
-                                    && Self::project_scope_mode(&mode) == "auto"
-                                {
-                                    let _ = hint_tx.send(());
-                                }
-                                // .output(), never .status(): the checker must not
-                                // inherit croft's TTY, or its diagnostics spray
-                                // over the UI. One run per referenced project,
-                                // merged: both streams concatenated, and the
-                                // last failing status kept, so one failing
-                                // project fails the sweep.
-                                let mut done: Option<std::io::Result<std::process::Output>> = None;
-                                for (program, args) in runs {
-                                    let out = std::process::Command::new(&program)
-                                        .args(&args)
-                                        .current_dir(&root_for_thread)
-                                        .output();
-                                    done = Some(match (done, out) {
-                                        (Some(Ok(mut acc)), Ok(o)) => {
-                                            acc.stdout.extend(o.stdout);
-                                            acc.stderr.extend(o.stderr);
-                                            if !o.status.success() {
-                                                acc.status = o.status;
-                                            }
-                                            Ok(acc)
-                                        }
-                                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-                                        (None, Ok(o)) => Ok(o),
-                                    });
-                                    if matches!(done, Some(Err(_))) {
-                                        break;
-                                    }
-                                }
-                                // `runs` is never empty, so `done` is always set.
-                                let done = done.unwrap_or_else(|| {
-                                    Err(std::io::Error::other("no checker to run"))
-                                });
-                                (root_for_thread, done)
-                            },
-                        );
-                        match job {
-                            Ok(job) => {
-                                self.project_check = Some(job);
-                                self.status = String::from("Checking the whole project...");
-                            }
-                            Err(e) => {
-                                self.status = format!("Could not start the project check: {e}");
-                            }
-                        }
-                    }
-                }
+                self.start_project_check(false);
             }
             Cmd::ProblemsToggleScope => {
                 self.problems.scope = self.problems.scope.next();
+                self.configure_language_servers();
                 // Rebuild rather than filter in the panel: the badge counts
                 // the same list, so both follow the scope from one place.
                 self.rebuild_problems();
                 self.refresh_problems_badge();
                 self.status = format!("Problems: {}", self.problems.scope.label());
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_scope(
-                        self.problems.scope.to_config(),
-                    ));
-                }
+                let scope = self.problems.scope.to_config();
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_scope(scope)
+                };
+                self.note_saved_setting(saved, |s| s.problems_scope = String::from(scope));
             }
             Cmd::DiffToggleIgnoreWhitespace => self.diff_cycle_whitespace_mode(),
             Cmd::RunSelectedText => self.run_selected_text_in_terminal(),
@@ -2184,6 +2273,7 @@ impl App {
                     self.status = format!("Split terminal failed: {e}");
                 }
             },
+            Cmd::SelectPythonInterpreter => self.open_python_interpreter_picker(),
             Cmd::StartDebugging => self.debug_start_or_continue(),
             Cmd::SelectDebugConfig => self.open_debug_config_picker(),
             Cmd::AddDebugConfig => self.open_add_debug_config(),
@@ -2236,6 +2326,7 @@ impl App {
             Cmd::DebugAddFunctionBreakpoint => self.debug_add_function_breakpoint(),
             Cmd::DebugRemoveFunctionBreakpoints => self.debug_clear_function_breakpoints(),
             Cmd::DebugRunToCursor => self.debug_run_to_cursor(),
+            Cmd::DebugJumpToCursor => self.debug_jump_to_cursor(),
             Cmd::DebugBreakOnValueChange => self.debug_break_on_value_change(),
             Cmd::DebugRemoveDataBreakpoints => self.debug_clear_data_breakpoints(),
             Cmd::RunCodeLens => self.run_code_lens_at_cursor(),
@@ -2279,18 +2370,22 @@ impl App {
             Cmd::NoteAdd => self.open_sticky_note_prompt(),
             Cmd::NoteDelete => self.delete_sticky_note_here(),
             Cmd::ReviewDiscardPending => {
-                let n = self.review_pending.len();
-                self.review_pending.clear();
-                self.review_pending_pr = None;
+                let n = self.review.pending.len();
+                self.review.pending.clear();
+                self.review.pending_pr = None;
                 self.status = format!("Discarded {n} pending comment(s)");
             }
             Cmd::ToggleSessionRecording => self.toggle_session_recording(),
             Cmd::FleetRun => {
-                self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
-                    crate::widgets::input_prompt::InputPurpose::FleetCommand,
-                    String::from("Fleet run"),
-                    String::from("hosts: command   (or  *: command  for every host)"),
-                ))
+                if !self.reopen_running_fleet() {
+                    self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
+                        crate::widgets::input_prompt::InputPurpose::FleetCommand,
+                        String::from("Fleet run"),
+                        String::from(
+                            "hosts [60s]: command   (* for all SSH hosts, [0] for no limit)",
+                        ),
+                    ));
+                }
             }
             Cmd::NewWorktreeLane => self.open_new_lane_prompt(),
             Cmd::ReviewPullRequest => {
@@ -2404,6 +2499,7 @@ impl App {
             Cmd::SendHttpRequest => self.send_http_request_under_caret(),
             Cmd::CopyHttpRequestAsCurl => self.copy_http_request_as_curl(),
             Cmd::SwitchHttpEnvironment => self.open_http_environment_picker(),
+            Cmd::CancelHttpRequest => self.cancel_http_request(),
             Cmd::AskNavigator => {
                 let (range, selection) = match self.editor.selection_rows() {
                     Some(rows) => (rows, self.editor.selection_text()),
@@ -2416,10 +2512,20 @@ impl App {
             }
             Cmd::YieldToNavigator => self.yield_to_navigator(),
             Cmd::ToggleNavigator => self.toggle_navigator(),
+            Cmd::ChooseNavigatorModel => self.choose_navigator_model(),
             Cmd::ClearNavigatorNotes => self.clear_navigator_notes(),
+            Cmd::NewNavigatorConversation => self.new_navigator_conversation(),
+            Cmd::ShowNavigatorThinking => self.show_navigator_thinking(),
             Cmd::ToggleProactiveNavigator => self.toggle_proactive_navigator(),
             Cmd::NextComment => self.cycle_comment_box(),
             Cmd::IgnoreComment => self.ignore_focused_comment(),
+            Cmd::CompareActiveFileWithSaved => self.compare_active_file_with_saved(),
+            Cmd::CompareActiveFileWithClipboard => self.compare_active_file_with_clipboard(),
+            Cmd::ReopenWithEncoding => self.open_palette_encoding_menu(false),
+            Cmd::SaveWithEncoding => self.open_palette_encoding_menu(true),
+            Cmd::ChangeLanguageMode => self.open_language_mode_picker(),
+            Cmd::ExplorerUndo => self.undo_explorer_op(),
+            Cmd::ExplorerRedo => self.redo_explorer_op(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),
@@ -2444,6 +2550,11 @@ impl App {
             Cmd::OpenTriggersJson => self.open_config_file_in_editor(
                 crate::triggers::triggers_path(),
                 ConfigFileSeed::Triggers,
+            ),
+            Cmd::OpenUserMenu => self.open_user_menu(),
+            Cmd::OpenUserMenuJson => self.open_config_file_in_editor(
+                crate::user_menu::menu_path(),
+                ConfigFileSeed::UserMenu,
             ),
             Cmd::OpenMatchersJson => self.open_config_file_in_editor(
                 crate::problem_matchers::matchers_path(),

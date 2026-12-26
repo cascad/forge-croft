@@ -14,7 +14,7 @@ impl App {
             self.status = String::from("No file open");
             return;
         };
-        if self.lsp.is_none() {
+        if self.lsp.manager.is_none() {
             self.status = String::from("No language server for this file");
             return;
         }
@@ -27,7 +27,7 @@ impl App {
         // capability).
         let (row, col) = (self.editor.cursor_row, self.editor.cursor_col);
         let (line, character) = self.editor.pos_to_utf16(row, col);
-        let Some(lsp) = self.lsp.as_mut() else {
+        let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
         };
         let id = lsp.request_prepare_rename(path.clone(), line, character);
@@ -68,6 +68,7 @@ impl App {
             label: format!("Rename Symbol '{word}'"),
             buffer: word,
             caret: usize::MAX,
+            anchor: Some(0),
             kind: PromptKind::RenameSymbol { path, row, col },
             target_dir: PathBuf::new(),
             error: None,
@@ -80,7 +81,7 @@ impl App {
     pub fn drain_lsp_prepare_rename(&mut self) -> bool {
         let mut results = Vec::new();
         {
-            let Some(lsp) = self.lsp.as_ref() else {
+            let Some(lsp) = self.lsp.manager.as_ref() else {
                 return false;
             };
             while let Some(r) = lsp.drain_prepare_rename() {
@@ -173,6 +174,7 @@ impl App {
             label: format!("Rename Symbol '{word}'"),
             buffer: word,
             caret: usize::MAX,
+            anchor: Some(0),
             kind: PromptKind::RenameSymbol { path, row, col },
             target_dir: PathBuf::new(),
             error: None,
@@ -181,7 +183,7 @@ impl App {
     }
 
     pub fn drain_lsp_rename(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let Some(reply) = take_reply(
@@ -191,7 +193,17 @@ impl App {
         ) else {
             return false;
         };
-        self.land_rename(reply.edits);
+        if let Some(ops) = reply.ops {
+            let baseline = std::mem::take(&mut self.rename_baseline);
+            self.submit_server_edit(
+                reply.server,
+                Some(String::from("Rename")),
+                ops,
+                server_edits::EditOrigin::Rename { baseline },
+            );
+        } else {
+            self.land_rename(reply.edits);
+        }
         true
     }
 

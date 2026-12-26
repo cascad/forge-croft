@@ -122,8 +122,15 @@ for file in config.json keybindings.json; do
     fi
 done
 
+# Forge is updated by merging upstream and rebuilding this fork.
+export CROFT_NO_UPDATE_CHECK=1
+
 # The WezTerm profile forwards Croft shortcuts while this pane runs the app.
 if [[ -t 1 && ${TERM_PROGRAM:-} == WezTerm ]]; then
+    if [[ -n ${WSL_DISTRO_NAME:-} ]]; then
+        # The optimized ANSI renderer can corrupt frames through ConPTY with REP.
+        export CROFT_NO_ANSI_REP=${CROFT_NO_ANSI_REP:-1}
+    fi
     # macOS has a native pasteboard. Under WSL the host terminal owns it.
     if [[ $(uname -s) != Darwin ]]; then
         export CROFT_CLIPBOARD=${CROFT_CLIPBOARD:-osc52}

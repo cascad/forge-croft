@@ -29,7 +29,7 @@ impl App {
     /// the session down when the debuggee exits.
     pub fn poll_dap(&mut self) -> bool {
         use crate::dap::session::{DapEvent, SessionPhase};
-        if self.debug_sessions.is_empty() {
+        if self.debug.sessions.is_empty() {
             return false;
         }
         let mut changed_background = false;
@@ -48,17 +48,17 @@ impl App {
         // is focused (#567): dropping its `stopped` left a breakpoint hit that
         // nothing showed, so the member looked hung.
         const BACKLOG_CAP: usize = 256;
-        let focused = self.debug_sessions.focused_index();
+        let focused = self.debug.sessions.focused_index();
         // A session focused since the last poll first replays what it did
         // while in the background.
-        let mut events = self.debug_sessions.take_focused_backlog();
+        let mut events = self.debug.sessions.take_focused_backlog();
         let mut background_ended: Vec<usize> = Vec::new();
         // (session index, category, text) of each background output event.
         let mut background_output: Vec<(usize, String, String)> = Vec::new();
         // By index, not name: a compound can list one configuration twice,
         // so two members can share a name.
         let mut background_stopped: Option<usize> = None;
-        for (index, named) in self.debug_sessions.iter_named_mut_indexed() {
+        for (index, named) in self.debug.sessions.iter_named_mut_indexed() {
             let drained = named.session.poll();
             if index == focused {
                 events.extend(drained);
@@ -104,11 +104,11 @@ impl App {
         let background_stopped =
             background_stopped.and_then(|i| index_after_removals(i, &background_ended));
         for index in background_ended.into_iter().rev() {
-            if let Some(mut gone) = self.debug_sessions.remove(index) {
+            if let Some(mut gone) = self.debug.sessions.remove(index) {
                 mirror_open_console_lines(
                     &mut gone.console,
-                    &self.debug_console,
-                    self.debug_console_dropped,
+                    &self.debug.console,
+                    self.debug.console_dropped,
                 );
                 gone.session.disconnect();
                 ended_names.push(gone.name);
@@ -116,7 +116,7 @@ impl App {
         }
         // `stopAll: true` (#567): a background member ending takes the set
         // down with it, the same as the focused one ending does below.
-        if self.debug_stop_all && !ended_names.is_empty() && !self.debug_sessions.is_empty() {
+        if self.debug.stop_all && !ended_names.is_empty() && !self.debug.sessions.is_empty() {
             self.debug_stop();
             self.status = format!(
                 "{} ended — stopAll stopped the rest of the compound",
@@ -125,7 +125,7 @@ impl App {
             self.run_post_debug_tasks();
             return true;
         }
-        if !ended_names.is_empty() && !self.debug_sessions.is_empty() {
+        if !ended_names.is_empty() && !self.debug.sessions.is_empty() {
             self.report_member_ended(&ended_names.join(", "));
         }
         // A background member stopped (a breakpoint, an exception, a pause).
@@ -133,10 +133,11 @@ impl App {
         // one, as VS Code does; otherwise say so rather than steal the view
         // from a stop the user is already inspecting.
         if let Some(index) = background_stopped
-            && let Some(name) = self.debug_sessions.names().get(index).cloned()
+            && let Some(name) = self.debug.sessions.names().get(index).cloned()
         {
             let focused_is_stopped = self
-                .debug_sessions
+                .debug
+                .sessions
                 .focused()
                 .is_some_and(|s| s.phase == SessionPhase::Stopped)
                 || events.iter().any(|e| matches!(e, DapEvent::Stopped { .. }));
@@ -144,7 +145,8 @@ impl App {
             // the teardown reads the FOCUSED member: moving the view first
             // would carry the ending into its backlog and leave it running.
             let focused_ended = self
-                .debug_sessions
+                .debug
+                .sessions
                 .focused()
                 .is_some_and(|s| s.phase == SessionPhase::Terminated)
                 || events.iter().any(|e| matches!(e, DapEvent::Terminated));
@@ -165,31 +167,112 @@ impl App {
                 DapEvent::Output { category, text }
                     if crate::dap::session::output_is_user_visible(&category) =>
                 {
-                    let focused = self.debug_sessions.focused_index();
+                    let focused = self.debug.sessions.focused_index();
                     self.debug_console_push_output(focused, &category, &text, false);
                 }
-                // REPL submissions echo "❯ expr" then the result; watch/hover
-                // results are consumed elsewhere.
+                // REPL submissions echo "❯ expr" then the result; structured
+                // results (`variablesReference > 0`) are also recorded so they
+                // can be expanded like variables in the debug panel (#1405).
                 DapEvent::Evaluated {
                     context,
                     expression,
                     result,
-                    ..
+                    success,
+                    variables_ref,
                 } if context == "repl" => {
-                    self.debug_console_push(format!("❯ {expression}"));
+                    for (i, line) in expression.lines().enumerate() {
+                        let prefix = if i == 0 { "❯ " } else { "  " };
+                        self.debug_console_push(format!("{prefix}{}", line.replace('\t', "    ")));
+                    }
                     // A console line each (#932): a traceback is many lines,
                     // and as one entry only its first was ever visible.
                     for line in result.lines() {
                         self.debug_console_push(line.to_string());
                     }
+                    if success && variables_ref > 0 {
+                        // Keep the latest object for each expression. Expanding
+                        // a result must never run the console command again.
+                        const REPL_RESULTS_CAP: usize = 32;
+                        self.debug
+                            .repl_results
+                            .retain(|r| r.expression != expression);
+                        self.debug.repl_results.insert(
+                            0,
+                            ReplResult {
+                                expression,
+                                value: result,
+                                variables_ref,
+                                expanded: false,
+                            },
+                        );
+                        self.debug.repl_results.truncate(REPL_RESULTS_CAP);
+                    }
+                    // #976: a REPL evaluation may mutate program state
+                    // (`total = 100`, `items.append(x)`). Re-fetch paused
+                    // variables, watches, and inline values so UI stays live.
+                    self.refresh_paused_inspection();
+                }
+                DapEvent::Completions { request_seq, items } => {
+                    let empty = items.is_empty();
+                    if self.run_debug.receive_repl_completions(request_seq, items) && empty {
+                        self.status = "No Debug Console completions".into();
+                    }
+                }
+                DapEvent::VariableSet { name, value, error } => {
+                    match error {
+                        None => {
+                            self.status = format!("Set {name} = {value}");
+                            self.refresh_paused_inspection();
+                        }
+                        Some(err) => {
+                            self.status = format!("Could not set {name}: {err}");
+                        }
+                    }
+                    changed = true;
                 }
                 DapEvent::Evaluated {
                     context,
                     expression,
                     result,
                     success,
+                    variables_ref,
                 } if context == "watch" => {
-                    self.watch_vals.insert(expression, (result, success));
+                    // A removed expression may still have a reply in flight.
+                    if !self.watch_exprs.contains(&expression) {
+                        continue;
+                    }
+                    // A keyboard preview can outlive its selection when the
+                    // user returns to the prompt. Follow the value, leaving
+                    // any newer status (e.g. an adapter error) alone.
+                    if let Some(shown) = self
+                        .status
+                        .strip_prefix(&expression)
+                        .and_then(|s| s.strip_prefix(" = "))
+                        && (self
+                            .watch_vals
+                            .get(&expression)
+                            .is_some_and(|(v, ok)| *ok && v == shown)
+                            || self.watch_prev.get(&expression).is_some_and(|v| v == shown))
+                    {
+                        let value = if success {
+                            result.as_str()
+                        } else {
+                            "<not available>"
+                        };
+                        self.status = format!("{expression} = {value}");
+                    }
+                    self.watch_vals
+                        .insert(expression.clone(), (result, success));
+                    if success && variables_ref > 0 {
+                        self.watch_refs.insert(expression.clone(), variables_ref);
+                        if self.watch_expanded.contains(&expression)
+                            && let Some(session) = self.debug.sessions.focused_mut()
+                        {
+                            session.expand_variable(variables_ref);
+                        }
+                    } else {
+                        self.watch_refs.remove(&expression);
+                    }
                 }
                 // Copy Value's whole value (#1546), or, when the adapter
                 // could not give it, the value the row showed.
@@ -198,12 +281,14 @@ impl App {
                     expression,
                     result,
                     success,
+                    ..
                 } if context == "clipboard" => {
                     if self
-                        .debug_copy_pending
+                        .debug
+                        .copy_pending
                         .as_ref()
                         .is_some_and(|(expr, _)| *expr == expression)
-                        && let Some((_, fallback)) = self.debug_copy_pending.take()
+                        && let Some((_, fallback)) = self.debug.copy_pending.take()
                     {
                         let text = if success { result } else { fallback };
                         self.status = self.copy_where_pasted(&text).status("value");
@@ -213,7 +298,14 @@ impl App {
                 // moment each watch expression re-evaluates against the new
                 // top frame (#112).
                 DapEvent::InspectionUpdated => {
-                    self.refresh_watches();
+                    if self
+                        .debug
+                        .sessions
+                        .focused_mut()
+                        .is_some_and(|s| s.take_watch_refresh())
+                    {
+                        self.refresh_watches();
+                    }
                     self.refresh_inline_values();
                     changed = true;
                 }
@@ -221,14 +313,42 @@ impl App {
                     self.run_debug.feedback = Some(format!("Paused ({reason})"));
                     self.run_debug.feedback_is_error = false;
                     self.watch_baseline_pending = true;
-                    self.debug_pause_reason = Some(reason);
+                    self.clear_debug_handles();
+                    if self.list_picker.as_ref().is_some_and(|p| {
+                        matches!(
+                            p.purpose,
+                            crate::widgets::list_picker::ListPurpose::StepInTarget { .. }
+                        )
+                    }) {
+                        self.list_picker = None;
+                    }
+                    self.debug.pause_reason = Some(reason);
+                    self.debug.revealed_stop = None;
+                    self.clear_all_stop_lines();
+                }
+                DapEvent::Continued => {
+                    self.clear_debug_handles();
+                    if self.list_picker.as_ref().is_some_and(|p| {
+                        matches!(
+                            p.purpose,
+                            crate::widgets::list_picker::ListPurpose::StepInTarget { .. }
+                        )
+                    }) {
+                        self.list_picker = None;
+                    }
                 }
                 // What the exception stop threw (#864): the panel's pill and
                 // the status line, which has the width the pill lacks.
                 // Step Into Target (#1543): one call steps straight in, several
                 // are offered by label, and a line with none steps in plainly.
-                DapEvent::StepInTargets { targets } => {
-                    self.offer_step_in_targets(targets);
+                DapEvent::StepInTargets {
+                    targets,
+                    inspection,
+                } => {
+                    self.offer_step_in_targets(targets, inspection);
+                }
+                DapEvent::GotoRejected { line } => {
+                    self.status = format!("Can't jump to line {line}");
                 }
                 DapEvent::ExceptionInfo { summary } => {
                     self.run_debug.feedback = Some(format!("Paused (exception): {summary}"));
@@ -243,7 +363,8 @@ impl App {
                         PathBuf,
                         std::collections::BTreeSet<usize>,
                     > = self
-                        .debug_sessions
+                        .debug
+                        .sessions
                         .focused()
                         .map(|s| s.unverified_breakpoints.clone().into_iter().collect())
                         .unwrap_or_default();
@@ -258,12 +379,13 @@ impl App {
                 _ => {}
             }
         }
-        let phase = self.debug_sessions.focused().map(|s| s.phase);
+        let phase = self.debug.sessions.focused().map(|s| s.phase);
         match phase {
             Some(SessionPhase::Stopped) => {
-                self.debug_ever_stopped = true;
+                self.debug.ever_stopped = true;
                 let loc = self
-                    .debug_sessions
+                    .debug
+                    .sessions
                     .focused()
                     .and_then(|s| s.current_location.clone());
                 // Said once this stop's stack trace has placed it, so the
@@ -273,22 +395,31 @@ impl App {
                 // and so does a top frame without a source: that stop is
                 // read without a file and line rather than with stale ones.
                 let top = self
-                    .debug_sessions
+                    .debug
+                    .sessions
                     .focused()
                     .and_then(|s| s.stack_frames.first())
                     .map(|f| (f.name.clone(), f.path.is_some()));
+                let has_source = top.as_ref().is_some_and(|(_, s)| *s);
                 if let Some((frame, has_source)) = top
-                    && let Some(reason) = self.debug_pause_reason.take()
+                    && let Some(reason) = self.debug.pause_reason.take()
                 {
                     let at = if has_source { loc.as_ref() } else { None };
+                    if reason == "goto"
+                        && let Some((_, line)) = at
+                    {
+                        self.status = format!("Jumped to line {line}");
+                    }
                     let said = self.debug_pause_announcement(&reason, at, &frame);
                     self.announce_event(said);
                     changed = true;
                 }
-                if let Some(loc) = loc
-                    && self.editor.stop_line.as_ref() != Some(&loc)
+                if has_source
+                    && let Some(loc) = loc
+                    && self.debug.revealed_stop.as_ref() != Some(&loc)
                 {
-                    self.editor.stop_line = Some(loc);
+                    self.debug.revealed_stop = Some(loc.clone());
+                    self.reveal_debug_location(&loc.0, loc.1);
                     // A re-stop at the same location can re-arm the arrow
                     // without a fresh InspectionUpdated on this tick; rebuild
                     // the trailers here too so arrow and values never split
@@ -298,8 +429,9 @@ impl App {
                 }
             }
             Some(SessionPhase::Terminated) => {
-                self.debug_pause_reason = None;
-                self.editor.stop_line = None;
+                self.debug.pause_reason = None;
+                self.debug.revealed_stop = None;
+                self.clear_all_stop_lines();
                 self.editor.unverified_breakpoints.clear();
                 // A session that ends on its own must take croft's own
                 // breakpoint with it, exactly as Shift+F5 does (#373):
@@ -319,38 +451,51 @@ impl App {
                 // avoid - and would make every compound behave as
                 // `stopAll: true`, which is neither VS Code's default nor what
                 // the file asked for.
-                let ended = self.debug_sessions.focused_index();
+                let ended = self.debug.sessions.focused_index();
                 let ended_name = self
-                    .debug_sessions
+                    .debug
+                    .sessions
                     .focused_name()
                     .unwrap_or("the session")
                     .to_string();
                 // The adapter refused to start the program (#264): its reason
                 // is the message, not "Debug session ended".
                 let launch_error = self
-                    .debug_sessions
+                    .debug
+                    .sessions
                     .focused()
                     .and_then(|s| s.launch_error.clone());
-                if let Some(mut gone) = self.debug_sessions.remove(ended) {
+                if let Some(mut gone) = self.debug.sessions.remove(ended) {
                     mirror_open_console_lines(
                         &mut gone.console,
-                        &self.debug_console,
-                        self.debug_console_dropped,
+                        &self.debug.console,
+                        self.debug.console_dropped,
                     );
                     gone.session.disconnect();
                 }
-                // `stopAll: true` (#567): the siblings go too, and the rest
-                // of this arm reports the ended run as for a lone session.
-                let stopped_all = self.debug_stop_all && !self.debug_sessions.is_empty();
+                // `stopAll: true` (#567): the siblings go too, those still
+                // waiting for their debugger among them (#2803), and the
+                // rest of this arm reports the ended run as for a lone
+                // session.
+                let waiting = self.members_waiting_for_setup();
+                let stopped_all =
+                    self.debug.stop_all && (!self.debug.sessions.is_empty() || waiting > 0);
                 if stopped_all {
                     self.debug_stop();
                     self.status =
                         format!("{ended_name} ended — stopAll stopped the rest of the compound");
                 }
-                if !self.debug_sessions.is_empty() {
+                if !self.debug.sessions.is_empty() {
                     // Siblings are still running, so the debugger is not torn
                     // down: the view moves to one of them.
                     self.report_member_ended(&ended_name);
+                    return true;
+                }
+                if !stopped_all && waiting > 0 {
+                    // Siblings still wait for their debugger (#2803): the set
+                    // has not ended, so its `postDebugTask`s wait for them.
+                    self.defer_set_end_to_setup();
+                    self.report_member_ended_before_the_rest(&ended_name);
                     return true;
                 }
                 // The watchdog reparents to init the moment the server dies;
@@ -369,7 +514,7 @@ impl App {
                     }
                     None => {
                         let msg =
-                            debug_end_message(had_breakpoints, self.debug_ever_stopped).to_string();
+                            debug_end_message(had_breakpoints, self.debug.ever_stopped).to_string();
                         // The status bar still read "Debugging x — F5
                         // continue · F10 step over" after the end (#867).
                         // stopAll's own explanation above is left standing,
@@ -381,14 +526,15 @@ impl App {
                         self.run_debug.feedback_is_error = false;
                     }
                 }
-                // Keep `debug_console` so its output stays visible after the run;
+                // Keep `debug.console` so its output stays visible after the run;
                 // the panel renders it until the next session starts.
                 self.run_debug.session_ended = true;
                 self.run_post_debug_tasks();
                 changed = true;
             }
             _ => {
-                if self.editor.stop_line.take().is_some() {
+                self.debug.revealed_stop = None;
+                if self.clear_all_stop_lines() {
                     // The trailers clear wherever the stop arrow clears
                     // (#136 review): this arm catches every phase change the
                     // four explicit resume sites don't, guarded the same way

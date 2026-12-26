@@ -89,16 +89,13 @@ impl DropPump {
         if inbox_dir.is_empty() || requests_log.is_empty() {
             anyhow::bail!("remote relay setup returned blank paths");
         }
-        let mut tail = crate::proc::command("ssh")
-            .arg("-S")
-            .arg(&ssh.socket_path)
-            .arg("-o")
-            .arg("ControlMaster=no")
+        let mut tail = Ssh::bare_client(&ssh.socket_path)
             .arg(&ssh.host)
             .arg(format!(
                 "exec tail -F -n 0 {} 2>/dev/null",
                 shell_quote(&requests_log)
             ))
+            .into_command()
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .stdin(Stdio::null())
@@ -197,11 +194,20 @@ pub(super) fn run_pump(
             Some(RelayRequest::Open { id, url }) => {
                 handle_open_request(&host, &socket, &inbox_dir, &id, &url);
             }
-            Some(RelayRequest::Forward { id, port, open }) => {
-                handle_forward_request(&host, &socket, &inbox_dir, &id, &port, open);
+            Some(RelayRequest::Forward {
+                id,
+                port,
+                open,
+                remote_ipv6,
+            }) => {
+                handle_forward_request(&host, &socket, &inbox_dir, &id, &port, open, remote_ipv6);
             }
-            Some(RelayRequest::Unforward { local, remote }) => {
-                handle_unforward_request(&host, &socket, &local, &remote);
+            Some(RelayRequest::Unforward {
+                local,
+                remote,
+                remote_ipv6,
+            }) => {
+                handle_unforward_request(&host, &socket, &local, &remote, remote_ipv6);
             }
             None => {}
         }
@@ -237,6 +243,7 @@ pub(super) enum RelayRequest {
         id: String,
         port: String,
         open: bool,
+        remote_ipv6: bool,
     },
     /// Tear down a forward previously added by [`RelayRequest::Forward`]. Fire
     /// and forget — no inbox sentinels, since croft just drops the entry (the
@@ -244,6 +251,7 @@ pub(super) enum RelayRequest {
     Unforward {
         local: String,
         remote: String,
+        remote_ipv6: bool,
     },
 }
 
@@ -293,7 +301,13 @@ pub(super) fn parse_relay_request(line: &str) -> Option<RelayRequest> {
                 return None;
             }
             let open = parts.next() == Some("1");
-            Some(RelayRequest::Forward { id, port, open })
+            let remote_ipv6 = parse_forward_target_ipv6(parts.next())?;
+            Some(RelayRequest::Forward {
+                id,
+                port,
+                open,
+                remote_ipv6,
+            })
         }
         "unforward" => {
             let _ = id;
@@ -302,9 +316,25 @@ pub(super) fn parse_relay_request(line: &str) -> Option<RelayRequest> {
             if local.is_empty() || remote.is_empty() {
                 return None;
             }
-            Some(RelayRequest::Unforward { local, remote })
+            let remote_ipv6 = parse_forward_target_ipv6(parts.next())?;
+            Some(RelayRequest::Unforward {
+                local,
+                remote,
+                remote_ipv6,
+            })
         }
         _ => None,
+    }
+}
+
+/// Parse the optional 5th tab field of a `forward`/`unforward` request naming
+/// the remote loopback host. Only `127.0.0.1` (default when omitted) and
+/// `[::1]`/`::1` are accepted so arbitrary hostnames can never reach `ssh -L`.
+fn parse_forward_target_ipv6(field: Option<&str>) -> Option<bool> {
+    match field {
+        None | Some("") | Some("127.0.0.1") => Some(false),
+        Some("[::1]") | Some("::1") => Some(true),
+        Some(_) => None,
     }
 }
 
@@ -319,6 +349,10 @@ pub(super) fn claim_command(inbox_dir: &str, id: &str) -> String {
     )
 }
 
+/// Answer request `request_id` with `message` in its `.err`. The message
+/// goes on ssh's stdin, not its command line: a reason as long as a noisy
+/// tar's warnings is past what one argument may hold, and refused there it
+/// left no `.err`, so the remote waited out its whole timeout (#2795).
 pub(super) fn write_relay_err(
     host: &str,
     socket: &Path,
@@ -329,22 +363,26 @@ pub(super) fn write_relay_err(
     let dest_dir = format!("{inbox_dir}/{request_id}");
     let err_path = format!("{dest_dir}/.err");
     let cmd = format!(
-        "mkdir -p {dir} && printf %s {msg} > {err}",
+        "mkdir -p {dir} && cat > {err}",
         dir = shell_quote(&dest_dir),
-        msg = shell_quote(message),
         err = shell_quote(&err_path),
     );
-    let _ = crate::proc::command("ssh")
-        .arg("-S")
-        .arg(socket)
-        .arg("-o")
-        .arg("ControlMaster=no")
+    let Ok(mut ssh) = Ssh::bare_client(socket)
         .arg(host)
         .arg(&cmd)
-        .stdin(Stdio::null())
+        .into_command()
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = ssh.stdin.take() {
+        // A remote that stops reading only ends this write early.
+        let _ = std::io::Write::write_all(&mut stdin, message.as_bytes());
+    }
+    let _ = ssh.wait();
 }
 
 /// Stable id for the drop-relay directory, keyed on the launch arg — the exact

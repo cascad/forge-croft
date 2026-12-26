@@ -24,6 +24,8 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::Cut(_) => Some("⌘X"),
         MenuAction::Copy(_) => Some("⌘C"),
         MenuAction::Paste(_) => Some("⌘V"),
+        MenuAction::ExplorerUndo => Some("⌘Z"),
+        MenuAction::ExplorerRedo => Some("⌘⇧Z"),
         MenuAction::Rename(_) => Some("⌘R"),
         MenuAction::MakeRoot(_) => Some("⌘/"),
         MenuAction::AddWorkspaceFolder => None,
@@ -31,6 +33,13 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::RevealInFinder(_) => Some("⌥⌘R"),
         MenuAction::CopyTabPath(_) => Some("⌥⌘C"),
         MenuAction::CopyTabRelativePath(_) => Some("⌥⇧⌘C"),
+        MenuAction::CopyExplorerPaths {
+            relative: false, ..
+        } => Some("⌥⌘C"),
+        MenuAction::CopyExplorerPaths { relative: true, .. } => Some("⌥⇧⌘C"),
+        MenuAction::FindInFolder(_) => Some("⇧⌥F"),
+        MenuAction::OpenToSide(_) => Some("⌃Enter"),
+        MenuAction::OpenInTerminal(_) => None,
         MenuAction::RevealInExplorer(_) => Some("⌘K E"),
         MenuAction::Delete { .. } => Some("⌫"),
         MenuAction::CloseTab(_) => Some("⌘W"),
@@ -63,6 +72,8 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::GoToTypeDefinitionAt { .. } => Some("⌃F12"),
         MenuAction::GoToImplementationAt { .. } => Some("⌘F12"),
         MenuAction::ToggleBreakpointAt { .. } => Some("F9"),
+        MenuAction::DebugCursorAt { jump: false, .. } => Some("⌃F10"),
+        MenuAction::DebugCursorAt { jump: true, .. } => Some("⌃⇧F10"),
         MenuAction::EditBreakpointConditionAt { .. } => Some("⇧F9"),
         MenuAction::EditLogpointAt { .. } => Some("⇧⌥F9"),
         MenuAction::ToggleBookmarkAt { .. } => Some("⌃⌥⇧K"),
@@ -71,7 +82,10 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::AskNavigatorAt { .. } => Some("⌘K Q"),
         MenuAction::AskNavigatorSelection { .. } => Some("⌘K Q"),
         MenuAction::AskNavigatorAboutCapture => Some("n"),
-        MenuAction::FixProblemWithNavigator { .. } => None,
+        MenuAction::CopyProblem { .. }
+        | MenuAction::CopyProblemMessage(_)
+        | MenuAction::FixProblemWithNavigator { .. } => None,
+        MenuAction::SetDebugVariable { .. } => Some("F2"),
         MenuAction::CopyDebugValue { .. }
         | MenuAction::CopyDebugExpression(_)
         | MenuAction::AddDebugWatch(_)
@@ -125,6 +139,9 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         // Convert Indentation to Spaces / Tabs carry.
         MenuAction::ConvertIndentation(true) => Some("⌥⇧⌘S"),
         MenuAction::ConvertIndentation(false) => Some("⌥⇧⌘T"),
+        // A user-menu row runs a command whose own chord is looked up
+        // through `menu_action_command`, not named here.
+        MenuAction::RunCommand(_) => None,
         // Each row below runs on the value it was picked with (a viewer, a
         // breadcrumb entry, a resolved location, a theme, a code lens, a
         // shell profile, a commit, an Explorer view, a minimap edge, or a
@@ -134,15 +151,14 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         | MenuAction::OpenCrumbFile(_)
         | MenuAction::BrowseCrumbFolder { .. }
         | MenuAction::GoToLocation { .. }
-        | MenuAction::SetTheme(_)
         | MenuAction::RunCodeLens(_)
         | MenuAction::NewTerminalWithProfile(_)
         | MenuAction::CommitAction { .. }
         | MenuAction::ToggleExplorerView(_)
         | MenuAction::SetMinimapSide(_)
-        | MenuAction::SetLanguage(_)
         | MenuAction::SetLineEnding(_)
         | MenuAction::SetEncoding(_)
+        | MenuAction::SaveWithEncoding(_)
         | MenuAction::SetIndentStyle(_) => None,
         // Copy Permalink and Open on Remote (#1610): their palette commands
         // carry no chord either.
@@ -169,6 +185,8 @@ pub(super) fn menu_action_command(
     use crate::widgets::command_palette::Command as Cmd;
     Some(match action {
         MenuAction::ClearTerminal(_) => Cmd::TerminalClear,
+        MenuAction::ExplorerUndo => Cmd::ExplorerUndo,
+        MenuAction::ExplorerRedo => Cmd::ExplorerRedo,
         MenuAction::RenameTerminal(_) => Cmd::TerminalRename,
         MenuAction::TerminalQuickSelect => Cmd::TerminalQuickSelect,
         MenuAction::TerminalCopyMode => Cmd::TerminalCopyMode,
@@ -188,6 +206,10 @@ pub(super) fn menu_action_command(
         MenuAction::MoveIntoNewWindow(_) => Cmd::MoveEditorToNewWindow,
         MenuAction::CopyIntoNewWindow(_) => Cmd::CopyEditorToNewWindow,
         MenuAction::RevealInExplorer(_) => Cmd::RevealActiveFileInExplorer,
+        MenuAction::RunCommand(cmd) => *cmd,
+        MenuAction::EditorCopy => Cmd::EditorCopy,
+        MenuAction::EditorCut => Cmd::EditorCut,
+        MenuAction::EditorPaste => Cmd::EditorPaste,
         _ => return None,
     })
 }
@@ -223,6 +245,11 @@ pub(super) fn menu_hint(action: &MenuAction, keymap: &crate::keymap::Keymap) -> 
     menu_action_command(action)
         .and_then(|cmd| keymap.chord_for(cmd))
         .or_else(|| {
+            if let MenuAction::RunCommand(cmd) = action {
+                let hint = cmd.keybinding_hint();
+                return (!hint.is_empty())
+                    .then(|| crate::widgets::command_palette::platform_hint(hint).into_owned());
+            }
             platform_shortcut_for(action, cfg!(target_os = "macos")).map(|s| s.into_owned())
         })
 }
@@ -681,7 +708,7 @@ impl App {
         let grad = self.popup_gradient();
         // The top-level panel; the open submenu's parent row stays highlighted.
         let top = menu.scroll_for(clipped.height.saturating_sub(2) as usize);
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         if let Some(t) = tones {
             // The keyboard is in the submenu while one is open, so its
             // parent row keeps an unfocused band without the accent bar.
@@ -748,7 +775,7 @@ impl App {
         selected: usize,
         top: usize,
         focused: bool,
-        t: crate::widgets::surface::Tones,
+        t: crate::theme::Tones,
     ) {
         use crate::widgets::surface;
         let rect = rect.intersection(frame.area());
@@ -1164,7 +1191,7 @@ impl App {
                     .as_mut()
                     .is_some_and(|menu| menu.close_submenu());
                 if !closed {
-                    self.context_menu = None;
+                    self.dismiss_context_menu();
                 }
             }
             KeyCode::Up => {
@@ -1236,9 +1263,13 @@ impl App {
                     && let Some(action) = menu.cursor_action()
                 {
                     let dir = menu.target_dir.clone();
-                    self.context_menu = None;
+                    self.dismiss_context_menu();
                     self.dispatch_menu_action(action, dir);
                 }
+            }
+            KeyCode::Char(_) => {
+                self.status =
+                    String::from("Menu open: \u{2191}/\u{2193} Enter \u{00b7} Esc to close");
             }
             _ => {}
         }
@@ -1276,6 +1307,8 @@ impl App {
                 };
             }
             MenuAction::Paste(dest) => self.paste_into(dest),
+            MenuAction::ExplorerUndo => self.undo_explorer_op(),
+            MenuAction::ExplorerRedo => self.redo_explorer_op(),
             MenuAction::SelectForCompare(path) => {
                 let label = path
                     .file_name()
@@ -1304,6 +1337,12 @@ impl App {
             }
             MenuAction::CopyTabPath(path) => self.copy_path_to_clipboard(path),
             MenuAction::CopyTabRelativePath(path) => self.copy_relative_path_to_clipboard(path),
+            MenuAction::CopyExplorerPaths { paths, relative } => {
+                self.copy_paths_to_clipboard(paths, relative)
+            }
+            MenuAction::FindInFolder(folder) => self.find_in_folder(folder),
+            MenuAction::OpenInTerminal(dir) => self.open_in_integrated_terminal(dir),
+            MenuAction::OpenToSide(file) => self.open_file_to_side(file),
             MenuAction::RevealInExplorer(path) => self.reveal_in_explorer(path),
             MenuAction::CloseTab(idx) => self.request_close_tab(idx),
             MenuAction::CloseOtherTabs(keep_idx) => self.close_other_tabs(keep_idx),
@@ -1418,6 +1457,30 @@ impl App {
                 self.focus_pane(Pane::Editor);
                 self.debug_toggle_breakpoint_line(line);
             }
+            MenuAction::DebugCursorAt {
+                path,
+                line,
+                inspection,
+                jump,
+            } => {
+                if self.editor.path.as_ref() != Some(&path)
+                    || self
+                        .debug
+                        .sessions
+                        .focused()
+                        .and_then(|s| s.paused_inspection())
+                        != Some(inspection)
+                {
+                    self.status = "The file or paused frame changed. Reopen the menu.".into();
+                    return;
+                }
+                self.focus_pane(Pane::Editor);
+                if jump {
+                    self.debug_jump_to_cursor_at(line as u32);
+                } else {
+                    self.debug_run_to_cursor_at(line as u32);
+                }
+            }
             MenuAction::EditBreakpointConditionAt { line } => {
                 self.focus_pane(Pane::Editor);
                 self.debug_edit_condition_line(line);
@@ -1462,11 +1525,22 @@ impl App {
                 self.add_watch_expression(expr);
                 self.refresh_debug_panel();
             }
+            MenuAction::SetDebugVariable { target, value } => {
+                self.open_set_debug_variable_prompt(target, value);
+            }
             MenuAction::RemoveDebugWatch(index) => {
                 self.remove_watch_expression(index);
                 self.refresh_debug_panel();
             }
             MenuAction::CopyCallStack => self.copy_call_stack(),
+            MenuAction::CopyProblem { path, item } => {
+                let rel = self.status_path(&path);
+                let text = crate::widgets::problems::format_problem_copy(&rel, &item);
+                self.status = self.copy_where_pasted(&text).status("problem");
+            }
+            MenuAction::CopyProblemMessage(msg) => {
+                self.status = self.copy_where_pasted(&msg).status("message");
+            }
             MenuAction::FixProblemWithNavigator { path, item } => {
                 self.fix_problem_with_navigator(path, item, Vec::new());
             }
@@ -1493,7 +1567,6 @@ impl App {
                 self.request_call_hierarchy_at_cursor(incoming);
             }
             MenuAction::OpenThemePicker => self.open_theme_picker(),
-            MenuAction::SetTheme(theme) => self.apply_theme(theme),
             MenuAction::ToggleExplorerView(view) => self.toggle_explorer_view(view),
             MenuAction::OpenCustomizeLayout => self.open_customize_layout_menu(),
             MenuAction::ToggleActivityBar => {
@@ -1557,6 +1630,7 @@ impl App {
             MenuAction::ToggleBroadcastInput => self.toggle_broadcast_input(),
             MenuAction::ToggleBroadcastExclusion => self.toggle_broadcast_exclusion(),
             MenuAction::UndoCloseTerminal => self.undo_close_terminal(),
+            MenuAction::RunCommand(cmd) => self.run_command(cmd),
             MenuAction::SplitTerminal => self.split_terminal_reporting(),
             MenuAction::KillTerminal(idx) => self.close_terminal_reporting(idx),
             MenuAction::CopyCommandOutput(idx, d) => self.copy_command_output(idx, d),
@@ -1582,17 +1656,8 @@ impl App {
             }
             MenuAction::ToggleMinimap => self.toggle_minimap(),
             MenuAction::SetMinimapSide(side) => self.set_minimap_side(side),
-            MenuAction::SetLanguage(lang) => {
-                self.editor.pick_language(lang);
-                self.status = format!("Language Mode: {}", self.editor.language_label());
-            }
             MenuAction::SetLineEnding(eol) => {
-                if self.editor.eol != eol {
-                    self.editor.eol = eol;
-                    // The content is unchanged but the on-disk bytes will differ:
-                    // mark dirty so the user saves to apply the new EOL.
-                    self.editor.mark_dirty();
-                }
+                self.editor.set_line_ending(eol);
                 self.status = format!("End of Line: {}", eol.label());
             }
             MenuAction::SetEncoding(enc) => {
@@ -1606,10 +1671,10 @@ impl App {
                     // Deliberately NOT "save first": the buffer may be showing
                     // mojibake precisely because it was decoded wrongly, and
                     // saving writes those replacement characters over the
-                    // original bytes. Undoing is the one route that loses
-                    // nothing on either side.
+                    // original bytes. Save with Encoding or Undo are the safe
+                    // routes.
                     self.status = String::from(
-                        "Reopen with Encoding replaces the buffer from disk. Undo your unsaved changes first (Cmd+Z), or copy them elsewhere.",
+                        "Reopen with Encoding replaces the buffer from disk. Use Save with Encoding to keep your edits, or undo them first (Cmd+Z).",
                     );
                 } else {
                     match self.editor.reopen_with_encoding(enc) {
@@ -1617,6 +1682,9 @@ impl App {
                         Err(e) => self.status = format!("Reopen failed: {e}"),
                     }
                 }
+            }
+            MenuAction::SaveWithEncoding(enc) => {
+                self.save_with_encoding(enc);
             }
             MenuAction::SetIndentStyle(style) => {
                 self.editor.set_indent_style(style);
@@ -1639,6 +1707,54 @@ impl App {
         }
     }
 
+    /// Open the user's menu (`menu.json`) as a drop-down over the editor: one
+    /// row per command, submenus for groups, a short note when the file is
+    /// empty or does not parse.
+    pub(super) fn open_user_menu(&mut self) {
+        self.open_user_menu_with(crate::user_menu::UserMenu::load());
+    }
+
+    pub(super) fn open_user_menu_with(&mut self, menu: crate::user_menu::UserMenu) {
+        use crate::user_menu::UserMenuItem;
+        fn entries(items: &[UserMenuItem]) -> Vec<MenuEntry> {
+            items
+                .iter()
+                .map(|item| match item {
+                    UserMenuItem::Command { label, command, .. } => MenuEntry::item(
+                        label.clone().unwrap_or_else(|| command.title().to_string()),
+                        MenuAction::RunCommand(*command),
+                    ),
+                    UserMenuItem::Group { label, items } => MenuEntry::Submenu {
+                        label: label.clone(),
+                        items: entries(items),
+                    },
+                    UserMenuItem::Separator => MenuEntry::Separator,
+                })
+                .collect()
+        }
+        if let Some(problem) = &menu.problem {
+            self.status = format!("User menu: {problem}");
+            return;
+        }
+        if menu.is_empty() {
+            self.status = String::from(
+                "User menu is empty: Preferences: Open User Menu (JSON) to add commands",
+            );
+            return;
+        }
+        let body = self.editor.last_body;
+        self.open_status_menu(
+            body.x.saturating_add(4),
+            body.y.saturating_add(2),
+            entries(&menu.items),
+        );
+        self.status = if menu.skipped > 0 {
+            format!("User menu: {} row(s) in menu.json skipped", menu.skipped)
+        } else {
+            String::from("User menu — Enter runs, Esc closes")
+        };
+    }
+
     /// Build a status-bar popup menu at `(col, row)`. `menu_rect` clamps it up
     /// to fit, so opening at the bottom status row renders above the bar.
     pub(super) fn open_status_menu(&mut self, col: u16, row: u16, items: Vec<MenuEntry>) {
@@ -1657,27 +1773,121 @@ impl App {
         });
     }
 
-    /// Status-bar "Change Language Mode" picker. Editor-level only: it re-runs
-    /// tree-sitter highlighting / indentation / comment rules under the chosen
-    /// grammar. The LSP stays routed by file extension.
-    pub(super) fn open_status_language_menu(&mut self, col: u16, row: u16) {
+    /// Apply a manual Language Mode override (#1066): re-highlight under the
+    /// chosen grammar, clear stale LSP decorations, and re-sync the document
+    /// on the new language's server (or close it on the old one for Plain Text).
+    /// The mode is the file's, as in VS Code: every split showing it follows,
+    /// since the file is open on one server at a time.
+    pub(super) fn set_editor_language(&mut self, id: &str) {
+        // The server holds a proposal's text for this file while an approval
+        // check reads it (#347). Closing it there would end the check's hold
+        // with the proposal still on the server.
+        if let Some(check) = self.approval_check.as_ref()
+            && self.editor.path.as_ref() == Some(&check.path)
+        {
+            self.status =
+                String::from("Language Mode waits: an approval check is reading this file");
+            return;
+        }
+        let old_mode = self.editor.language();
+        let was_manual = self.editor.language_picked_by_hand();
+        let prev_lsp = tab_lsp_language(&self.editor);
+        match id {
+            "auto" => {
+                let lang = self.editor.path.as_deref().and_then(|path| {
+                    crate::highlight::lang_for_path_and_first_line(
+                        path,
+                        self.editor.lines.first().map(String::as_str),
+                    )
+                });
+                self.editor.set_language(lang);
+            }
+            "plaintext" => self.editor.pick_language(None),
+            _ => {
+                let Some(lang) = crate::highlight::lang_for_language_id(id) else {
+                    return;
+                };
+                self.editor.pick_language(Some(lang));
+            }
+        }
+        let (mode, by_hand) = (
+            self.editor.language(),
+            self.editor.language_picked_by_hand(),
+        );
+        if let Some(path) = self.editor.path.clone() {
+            for tab in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|group| group.editors.iter_mut())
+                .filter(|tab| tab.path.as_ref() == Some(&path) && !tab.has_non_text_view())
+                .filter(|tab| (tab.language(), tab.language_picked_by_hand()) != (mode, by_hand))
+            {
+                if by_hand {
+                    tab.pick_language(mode);
+                } else {
+                    tab.set_language(mode);
+                }
+            }
+        }
+        self.status = format!("Language Mode: {}", self.editor.language_label());
+        let next_lsp = tab_lsp_language(&self.editor);
+        if old_mode != self.editor.language() || prev_lsp != next_lsp {
+            // The outline key normally changes on an edit. A switch of
+            // language can leave both the path and edit sequence unchanged.
+            self.outline_synced = None;
+            self.outline_parsed_for = None;
+            self.outline_parse = None;
+            self.outline.clear();
+        }
+        if prev_lsp == next_lsp {
+            // Pinning the detected language (or releasing it) still affects
+            // the next extension reload. Re-send the mode without a close.
+            if was_manual != self.editor.language_picked_by_hand()
+                && let Some(path) = self.editor.path.as_ref()
+            {
+                self.lsp.last_seen.remove(path);
+                self.sync_lsp();
+            }
+        } else if let Some(path) = self.editor.path.clone() {
+            self.retire_language_route(&path);
+            self.sync_lsp();
+        }
+    }
+
+    /// Filterable "Change Language Mode" picker (#1066), opened from either
+    /// the status-bar language segment or the `Change Language Mode` palette
+    /// command.
+    pub(super) fn open_language_mode_picker(&mut self) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let check = |on: bool| if on { "\u{2713} " } else { "  " };
         let current = self.editor.language();
-        let mut items = vec![MenuEntry::Item {
+        let mut rows = vec![ListRow {
+            id: String::from("plaintext"),
             label: format!("{}Plain Text", check(current.is_none())),
-            action: MenuAction::SetLanguage(None),
         }];
+        let mut selected = 0usize;
         for &lang in crate::widgets::editor::SELECTABLE_LANGUAGES {
-            items.push(MenuEntry::Item {
+            if current == Some(lang) {
+                selected = rows.len();
+            }
+            rows.push(ListRow {
+                id: crate::widgets::editor::language_scope_id(Some(lang)).to_string(),
                 label: format!(
                     "{}{}",
                     check(current == Some(lang)),
                     crate::highlight::language_label(Some(lang))
                 ),
-                action: MenuAction::SetLanguage(Some(lang)),
             });
         }
-        self.open_status_menu(col, row, items);
+        if self.editor.language_picked_by_hand() {
+            rows.push(ListRow {
+                id: String::from("auto"),
+                label: String::from("  Auto Detect"),
+            });
+        }
+        let mut picker = ListPicker::new(ListPurpose::LanguageMode, "Change Language Mode", rows);
+        picker.selected = selected;
+        self.open_list_picker(picker, "No languages available");
     }
 
     /// Status-bar EOL picker (LF / CRLF). Converts on the next save.
@@ -1698,9 +1908,9 @@ impl App {
         self.open_status_menu(col, row, items);
     }
 
-    /// Status-bar "Reopen with Encoding" picker over a common set; selecting one
-    /// re-decodes the file (and re-encodes it on the next save).
-    pub(super) fn open_status_encoding_menu(&mut self, col: u16, row: u16) {
+    /// Encoding entries for either "Reopen with Encoding" or "Save with
+    /// Encoding" over the common encoding set (#1088).
+    fn encoding_menu_entries(&self, save: bool) -> Vec<MenuEntry> {
         use encoding_rs::{
             BIG5, EUC_JP, EUC_KR, GBK, KOI8_R, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1251,
             WINDOWS_1252,
@@ -1720,14 +1930,46 @@ impl App {
             EUC_KR,
             KOI8_R,
         ];
-        let items = encs
-            .iter()
+        encs.iter()
             .map(|&enc| MenuEntry::Item {
                 label: format!("{}{}", check(std::ptr::eq(enc, cur)), enc.name()),
-                action: MenuAction::SetEncoding(enc),
+                action: if save {
+                    MenuAction::SaveWithEncoding(enc)
+                } else {
+                    MenuAction::SetEncoding(enc)
+                },
             })
-            .collect();
+            .collect()
+    }
+
+    /// Status-bar "Change File Encoding" picker (VS Code's two-step action
+    /// menu): offers both "Reopen with Encoding" and "Save with Encoding"
+    /// (#1088).
+    pub(super) fn open_status_encoding_menu(&mut self, col: u16, row: u16) {
+        let items = vec![
+            MenuEntry::Submenu {
+                label: String::from("Reopen with Encoding"),
+                items: self.encoding_menu_entries(false),
+            },
+            MenuEntry::Submenu {
+                label: String::from("Save with Encoding"),
+                items: self.encoding_menu_entries(true),
+            },
+        ];
         self.open_status_menu(col, row, items);
+    }
+
+    /// Open either "Reopen with Encoding" (`save == false`) or "Save with
+    /// Encoding" (`save == true`) from the Command Palette over the editor
+    /// (#1088).
+    pub(super) fn open_palette_encoding_menu(&mut self, save: bool) {
+        if self.editor.has_non_text_view() {
+            self.status = String::from("Change File Encoding works on text tabs");
+            return;
+        }
+        let items = self.encoding_menu_entries(save);
+        let body = self.editor.last_body;
+        self.open_status_menu(body.x.saturating_add(4), body.y.saturating_add(2), items);
     }
 
     /// Go to Line, opened by clicking the status bar's `Ln X, Col Y` readout.
@@ -1736,9 +1978,10 @@ impl App {
     pub(super) fn open_go_to_line_prompt(&mut self) {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
         let line = self.editor.cursor_row + 1;
+        let col = self.editor.cursor_visual_col();
         self.open_input_prompt(
-            InputPrompt::new(InputPurpose::GoToLine, "Go to Line", "line number")
-                .with_value(line.to_string()),
+            InputPrompt::new(InputPurpose::GoToLine, "Go to Line", "line or line:column")
+                .with_value(format!("{line}:{col}")),
         );
     }
 

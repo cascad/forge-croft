@@ -162,17 +162,17 @@ def check_grid(cli, pane: str, document: Path) -> int:
         step("j", row, 1)
     step("k", 6, 1)
     step("j", 7, 1)
-    step("$", 7, 17)
+    step("$", 7, 16)
     step("0", 7, 1)
     step("^", 7, 5)
     step("vlll", 7, 8, mode="VISUAL")
     step("y", 7, 5, saved=True)
-    step("$", 7, 17)
+    step("$", 7, 16)
     expected[6] += "some"
-    step("p", 7, 21)
-    step(":w\r", 7, 21, saved=True)
+    step("p", 7, 20)
+    step(":w\r", 7, 20, saved=True)
     expected[6] = DEMO.splitlines()[6]
-    step("u", 7, 17)
+    step("u", 7, 16)
     step("0lli", 7, 3, mode="INSERT")
     expected[6] = "  ao  some_call();"
     step("ao", 7, 5, mode="INSERT")
@@ -276,7 +276,7 @@ def run(binary: Path, fake_tools) -> int:
                  "TERM_PROGRAM=WezTerm", "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=en_US.UTF-8",
                  "CROFT_CLIPBOARD=osc52", "CROFT_NO_UPDATE_CHECK=1", f"XDG_CONFIG_HOME={config.parent}"]
         if DISTRO:
-            guest.extend([f"WSL_DISTRO_NAME={DISTRO}", "LC_ALL=C.UTF-8"])
+            guest.extend([f"WSL_DISTRO_NAME={DISTRO}", "LC_ALL=C.UTF-8", "CROFT_NO_ANSI_REP=1"])
         with private_mux(project, [*guest, str(binary), ".", "--open-file", "src/main.rs"]) as (cli, pane):
             steps = check_grid(cli, pane, document)
         document = project / "src/completion.rs"

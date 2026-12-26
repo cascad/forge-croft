@@ -66,7 +66,7 @@ impl App {
         // Minimap strip right-click: the VS Code-style options menu
         // (Minimap toggle + Side submenu). Checked first so the strip
         // wins over the editor pane it sits beside.
-        if rect_contains(self.minimap_img_rect, col, row) {
+        if rect_contains(self.minimap.img_rect, col, row) {
             return Some(MenuTarget::Minimap);
         }
         // A COMMITS graph row (#1627): the commit's actions.
@@ -89,6 +89,7 @@ impl App {
         // expression, watch it, or copy the call stack (#1546).
         if in_tree
             && self.sidebar_view == SidebarView::RunDebug
+            && !rect_contains(self.run_debug.last_scrollbar, col, row)
             && let Some(idx) = self.run_debug.debug_row_at(row)
         {
             return Some(MenuTarget::DebugRow(idx));
@@ -130,7 +131,8 @@ impl App {
         // Fall back to the strips so a folded pane has a second
         // gesture rather than left-click alone.
         let terminal_hit = terminal_hit.or_else(|| {
-            self.terminal_strip_rects
+            self.panel_hits
+                .collapsed_strips
                 .iter()
                 .position(|r| rect_contains(*r, col, row))
         });
@@ -183,6 +185,7 @@ impl App {
     /// the pane it is in and picking the item where a right-click picks it
     /// (an Explorer row, a capture, a terminal pane).
     pub(super) fn open_context_menu(&mut self, target: MenuTarget, at: (u16, u16)) {
+        self.context_menu_editor_owner = None;
         match target {
             MenuTarget::Minimap => self.open_minimap_menu(at.0, at.1),
             MenuTarget::Commit(commit) => {
@@ -196,10 +199,23 @@ impl App {
             MenuTarget::Problem { path, item } => {
                 self.context_menu = Some(ContextMenu::flat(
                     at,
-                    vec![(
-                        String::from("Fix with Navigator"),
-                        MenuAction::FixProblemWithNavigator { path, item },
-                    )],
+                    vec![
+                        (
+                            String::from("Copy"),
+                            MenuAction::CopyProblem {
+                                path: path.clone(),
+                                item: item.clone(),
+                            },
+                        ),
+                        (
+                            String::from("Copy Message"),
+                            MenuAction::CopyProblemMessage(item.message.clone()),
+                        ),
+                        (
+                            String::from("Fix with Navigator"),
+                            MenuAction::FixProblemWithNavigator { path, item },
+                        ),
+                    ],
                     self.tree.root.clone(),
                 ));
             }
@@ -263,7 +279,7 @@ impl App {
                     self.editor.tab_count(),
                     self.editor_layout.is_split(),
                     tab_path.as_deref(),
-                    !self.is_remote && cfg!(target_os = "macos"),
+                    !self.session.is_remote && cfg!(target_os = "macos"),
                     self.editor.is_preview(tab_idx),
                     self.editor.is_pinned(tab_idx),
                 );
@@ -592,10 +608,12 @@ impl App {
         let selection = self.tree.action_paths();
         let mut items = self.tree_context_menu_items(node, &selection, &target_dir);
         let clicked = node.map(|n| n.path.clone());
-        maybe_add_reveal_in_finder(
+        maybe_add_reveal_in_file_manager(
             &mut items,
             clicked.as_deref(),
-            !self.is_remote && cfg!(target_os = "macos"),
+            !self.session.is_remote,
+            cfg!(target_os = "macos"),
+            cfg!(target_os = "linux"),
         );
         self.context_menu = Some(ContextMenu::flat(at, items, target_dir));
     }
@@ -662,7 +680,7 @@ impl App {
         ];
         // The resident navigator's line-scoped ask, only while
         // one is seated (`line` here is 1-based, the box 0-based).
-        if self.pair_host.is_some() {
+        if self.pair.host.is_some() {
             items.push((
                 String::from("Ask Navigator"),
                 MenuAction::AskNavigatorAt {
@@ -671,10 +689,11 @@ impl App {
             ));
         }
         self.context_menu = Some(ContextMenu::flat(at, items, self.tree.root.clone()));
+        self.bind_context_menu_to_active_editor();
     }
 
     /// The text's menu at buffer position `(row, col)`.
-    fn open_text_menu(&mut self, row: usize, col: usize, at: (u16, u16)) {
+    pub(super) fn open_text_menu(&mut self, row: usize, col: usize, at: (u16, u16)) {
         self.focus_pane(Pane::Editor);
         let mut items = vec![(
             String::from("Go to Definition"),
@@ -764,7 +783,7 @@ impl App {
         }
         // The navigator's selection-scoped ask (GitHub-review
         // style), only while one is seated and lines are selected.
-        if self.pair_host.is_some()
+        if self.pair.host.is_some()
             && let Some((start, end)) = self.editor.selection_rows()
         {
             items.push((
@@ -773,6 +792,25 @@ impl App {
             ));
         }
         let mut menu = ContextMenu::flat(at, items, self.tree.root.clone());
+        if let Some(session) = self.debug.sessions.focused()
+            && let Some(inspection) = session.paused_inspection()
+            && let Some(path) = self.editor.path.as_ref()
+            && self.editor_is_text()
+        {
+            let action = |jump| MenuAction::DebugCursorAt {
+                path: path.clone(),
+                line: row + 1,
+                inspection,
+                jump,
+            };
+            menu.items.push(MenuEntry::Separator);
+            menu.items
+                .push(MenuEntry::item("Run to Cursor", action(false)));
+            if session.can_jump_to_cursor() {
+                menu.items
+                    .push(MenuEntry::item("Jump to Cursor", action(true)));
+            }
+        }
         // Then the clipboard and the palette, as VS Code's editor
         // menu ends (#1117): the way to copy where the keys are
         // awkward (Linux terminals, the `croft web` canvas).
@@ -790,6 +828,10 @@ impl App {
         }
         if editable {
             clipboard.push(MenuEntry::item("Paste", MenuAction::EditorPaste));
+            clipboard.push(MenuEntry::item(
+                "Select All",
+                MenuAction::RunCommand(crate::command_registry::Command::SelectAll),
+            ));
         }
         if !clipboard.is_empty() {
             menu.items.push(MenuEntry::Separator);
@@ -801,6 +843,7 @@ impl App {
             MenuAction::ShowCommandPalette,
         ));
         self.context_menu = Some(menu);
+        self.bind_context_menu_to_active_editor();
     }
 }
 

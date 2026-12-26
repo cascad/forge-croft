@@ -20,7 +20,8 @@ impl App {
                 .collect();
         }
         if let Some(session) = self
-            .debug_sessions
+            .debug
+            .sessions
             .focused_mut()
             .filter(|s| s.phase == crate::dap::session::SessionPhase::Stopped)
         {
@@ -44,7 +45,8 @@ impl App {
         }
         self.watch_exprs.push(expr.clone());
         if let Some(session) = self
-            .debug_sessions
+            .debug
+            .sessions
             .focused_mut()
             .filter(|s| s.phase == crate::dap::session::SessionPhase::Stopped)
         {
@@ -57,6 +59,8 @@ impl App {
         if idx < self.watch_exprs.len() {
             let expr = self.watch_exprs.remove(idx);
             self.watch_vals.remove(&expr);
+            self.watch_refs.remove(&expr);
+            self.watch_expanded.remove(&expr);
             self.watch_prev.remove(&expr);
             self.status = format!("Stopped watching {expr}");
         }
@@ -81,7 +85,18 @@ impl App {
     /// watch flash "changed" on a fresh session's first stop.
     pub(in crate::app) fn reset_watch_runtime(&mut self) {
         self.watch_vals.clear();
+        self.watch_expanded.clear();
         self.watch_prev.clear();
         self.watch_baseline_pending = false;
+        self.clear_debug_handles();
+    }
+
+    /// Object references belong only to the currently inspected frame.
+    /// Remember which watches to reopen by expression, never by object id.
+    pub(in crate::app) fn clear_debug_handles(&mut self) {
+        self.run_debug.dismiss_repl_completions();
+        self.watch_refs.clear();
+        self.debug.expanded.clear();
+        self.debug.repl_results.clear();
     }
 }

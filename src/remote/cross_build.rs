@@ -190,30 +190,7 @@ pub(super) fn cross_tool_path_from(path: Option<&OsStr>, home: Option<&OsStr>) -
 }
 
 pub(super) fn cross_tool_program(tool: &str) -> Option<PathBuf> {
-    find_executable_in_dirs(tool, &cross_tool_search_dirs())
-}
-
-pub(super) fn find_executable_in_dirs(tool: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter()
-        .map(|dir| dir.join(tool))
-        .find(|candidate| is_executable_file(candidate))
-}
-
-pub(super) fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    crate::proc::find::first_in(tool, cross_tool_search_dirs())
 }
 
 /// A `Command` for a cross-build tool, resolved to its absolute path and run
@@ -300,7 +277,7 @@ pub(super) fn cargo_zigbuild_command(source: &Path, triple: &str, jobs: &str) ->
 /// build, preserving the old fall-back behaviour rather than blocking install.
 pub(super) fn sync_workspace_lock(source: &Path, log: impl Fn(String)) {
     match cross_tool_command("cargo")
-        .args(["update", "-p", "croft-software", "--offline"])
+        .args(["update", "--workspace", "--offline"])
         .current_dir(source)
         .output()
     {
@@ -395,10 +372,7 @@ pub(super) fn try_local_cross_install(
         anyhow::bail!("remote mkdir exited with {mkdir}");
     }
 
-    let ssh_e = format!(
-        "ssh -S {} -o ControlMaster=no",
-        shell_quote_for_e_arg(&ssh.socket_path),
-    );
+    let ssh_e = rsync_transport(&ssh.socket_path);
     let dest = format!("{}:.cargo/bin/croft.new", ssh.host);
     let rsync_status = crate::proc::command("rsync")
         .args(["-az", "--checksum", "-e"])

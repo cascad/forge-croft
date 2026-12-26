@@ -10,7 +10,7 @@ impl App {
     /// edit seq is dropped: its anchors were computed against older text, and
     /// the request fired for the current seq is still in flight.
     pub fn drain_lsp_inlay_hints(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let mut updates = Vec::new();
@@ -20,7 +20,7 @@ impl App {
         let mut changed = false;
         for u in updates {
             changed |= self.fan_out_batch(&u.path, u.seq, |e| {
-                e.apply_inlay_hints(u.path.clone(), u.hints.clone())
+                e.apply_inlay_hints_range(u.path.clone(), u.range, u.hints.clone())
             });
         }
         changed
@@ -38,7 +38,7 @@ impl App {
         seq: u64,
         mut apply: impl FnMut(&mut EditorTabs),
     ) -> bool {
-        if self.lsp_last_seen.get(path) != Some(&seq) {
+        if self.lsp.last_seen.get(path) != Some(&seq) {
             return false;
         }
         let mut applied = false;
@@ -56,7 +56,7 @@ impl App {
     /// reload or when cross-file analysis changes the hints without an edit).
     /// Mirrors [`refresh_semantic_tokens_if_requested`].
     pub fn refresh_inlay_hints_if_requested(&mut self) {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
         if !lsp.take_inlay_refresh() {
@@ -69,14 +69,41 @@ impl App {
     /// current edit seq. Shared by the server-driven refresh and the palette
     /// toggle's re-enable path.
     pub(in crate::app) fn request_inlay_hints_for_open_editors(&mut self) {
-        let Some(lsp) = self.lsp.as_ref() else {
+        #[cfg(not(test))]
+        self.lsp.inlay_viewport.clear();
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
+        #[cfg(not(test))]
+        {
+            let requests: Vec<(PathBuf, u32, lsp_types::Position, bool, u64)> = self
+                .editor_layout
+                .all_groups(&self.editor)
+                .filter_map(|g| {
+                    let p = g.path.clone()?;
+                    if !self.inlay_hints_enabled_for(path_scope_id(&p)) {
+                        return None;
+                    }
+                    let &seq = self.lsp.last_seen.get(&p)?;
+                    let (lo, end, partial) = inlay_hint_range_for_editor(g);
+                    Some((p, lo, end, partial, seq))
+                })
+                .collect();
+            for (p, lo, end, partial, seq) in requests {
+                if partial {
+                    self.lsp
+                        .inlay_viewport
+                        .insert(p.clone(), (seq, lo, end.line));
+                }
+                lsp.request_inlay_hints_range(p, lo, end, seq, partial);
+            }
+        }
+        #[cfg(test)]
         for (p, end) in self.inlay_hint_targets() {
             if !self.inlay_hints_enabled_for(path_scope_id(&p)) {
                 continue;
             }
-            if let Some(&seq) = self.lsp_last_seen.get(&p) {
+            if let Some(&seq) = self.lsp.last_seen.get(&p) {
                 lsp.request_inlay_hints(p, end, seq);
             }
         }
@@ -84,6 +111,7 @@ impl App {
 
     /// Every visible editor's file with where its buffer ends: the range an
     /// inlay-hint request covers (#1490).
+    #[cfg(test)]
     pub(in crate::app) fn inlay_hint_targets(&self) -> Vec<(PathBuf, lsp_types::Position)> {
         self.editor_layout
             .all_groups(&self.editor)
@@ -100,6 +128,8 @@ impl App {
             self.request_inlay_hints_for_open_editors();
             self.status = String::from("Inlay Hints: on");
         } else {
+            #[cfg(not(test))]
+            self.lsp.inlay_viewport.clear();
             for group in self.editor_layout.all_groups_mut(&mut self.editor) {
                 group.clear_inlay_hints();
             }
