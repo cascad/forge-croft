@@ -13,6 +13,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+PROFILE = ROOT / "forge/wezterm/wezterm.lua"
 DISTRO = os.environ.get("WSL_DISTRO_NAME")
 SUFFIX = ".exe" if DISTRO else ""
 CLI = "wezterm" + SUFFIX
@@ -43,7 +44,7 @@ def check_optional_profile() -> None:
     with tempfile.TemporaryDirectory(prefix="wezterm-profile-") as tmp:
         home = Path(tmp)
         config = home / "check.lua"
-        profile = json.dumps(host_path(ROOT / "forge/wezterm.lua"), ensure_ascii=False)
+        profile = json.dumps(host_path(PROFILE), ensure_ascii=False)
         test = json.dumps(host_path(ROOT / "forge/wezterm-check.lua"), ensure_ascii=False)
         test_home = json.dumps(host_path(home), ensure_ascii=False)
         config.write_text(
@@ -71,7 +72,7 @@ def private_mux(project: Path, guest: list[str]):
     with tempfile.TemporaryDirectory(prefix="mux-") as tmp:
         socket = host_path(Path(tmp) / "sock")
         config = Path(tmp) / "test.lua"
-        profile = host_path(ROOT / "forge/wezterm.lua")
+        profile = host_path(PROFILE)
         config.write_text(
             f"local c = dofile({json.dumps(profile, ensure_ascii=False)})\n"
             'c.initial_cols=140\nc.initial_rows=36\nc.exit_behavior="Close"\n'

@@ -1076,7 +1076,7 @@ def check_macos_install(parent: Path, binary: Path) -> None:
     if subprocess.check_output([shell_command, "--version"], env=env, text=True).strip() != "zoxide (installation test)":
         raise RuntimeError("setup did not expose the bundled zoxide to the shell")
     assets = prefix / "releases" / (prefix / "current").read_text().strip() / "forge"
-    if (assets / "wezterm.lua").exists() or personal.read_text() != "-- user configuration\n":
+    if any((assets / name).exists() for name in ("wezterm", "wezterm.lua")) or personal.read_text() != "-- user configuration\n":
         raise RuntimeError("macOS setup installed or changed a terminal profile")
     fake = home / "Applications/WezTerm.app/Contents/MacOS/wezterm"
     fake.parent.mkdir(parents=True)
@@ -1233,7 +1233,7 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         doctor(0, "[OK]   Core installation is ready.")
         current = prefix / "current"
         assets = prefix / "releases" / current.read_text().strip() / "forge"
-        if (assets / "wezterm.lua").exists() or (assets / "fonts").exists():
+        if any((assets / name).exists() for name in ("wezterm", "wezterm.lua", "fonts")):
             raise RuntimeError("the Croft installation must leave terminal configuration to the user")
         release = current.read_text()
         config_file = prefix / "config/croft/config.json"
@@ -1293,7 +1293,8 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
             contents = set(package.getnames())
             if "croft" not in contents or contents.intersection(("src", "Cargo.toml")):
                 raise RuntimeError("release package must contain a prebuilt executable and runtime assets")
-            if contents.intersection(("forge/wezterm.lua", "forge/wezterm-check.lua", "forge/fonts")):
+            terminal_assets = {"forge/wezterm", "forge/wezterm.lua", "forge/wezterm-check.lua", "forge/fonts"}
+            if contents & terminal_assets or any(name.startswith("forge/wezterm/") for name in contents):
                 raise RuntimeError("the optional terminal profile belongs to the checkout")
         mock_bin = parent / "download-tools"
         mock_bin.mkdir()
