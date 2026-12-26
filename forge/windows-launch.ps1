@@ -14,7 +14,7 @@ if ($doctor -and $remaining.Count -gt 2) {
 $settingsPath = Join-Path $PSScriptRoot 'forge-croft.json'
 try {
     $settings = Get-Content -LiteralPath $settingsPath -Encoding UTF8 -Raw | ConvertFrom-Json
-    foreach ($field in @('distribution', 'launcher', 'wezterm')) {
+    foreach ($field in @('distribution', 'launcher')) {
         if ($settings.$field -isnot [string] -or -not $settings.$field.Trim()) {
             throw "Missing or invalid $field in $settingsPath"
         }
@@ -26,12 +26,6 @@ try {
 }
 
 function Find-WezTerm {
-    $portable = Join-Path $settings.installPath 'wezterm'
-    if (Test-Path -LiteralPath (Join-Path $portable 'forge-archive.sha256') -PathType Leaf) {
-        $binary = Join-Path $portable 'wezterm.exe'
-        if (Test-Path -LiteralPath $binary -PathType Leaf) { $binary }
-        return
-    }
     $binary = (Get-Command wezterm.exe -ErrorAction SilentlyContinue).Source
     if (-not $binary) { $binary = Join-Path $env:ProgramFiles 'WezTerm\wezterm.exe' }
     if (Test-Path -LiteralPath $binary -PathType Leaf) { $binary }
@@ -44,8 +38,7 @@ if ($remaining.Count -gt 0 -and $remaining[0] -eq 'uninstall') {
     if (-not $settings.installPath -or -not $settings.guestPrefix) { throw 'Update this installation with Setup first.' }
     $root = [IO.Path]::GetFullPath($settings.installPath)
     $terminal = Join-Path $root 'terminal'
-    if ($settings.release -notmatch '^forge\.[A-Za-z0-9]+$' -or
-        $settings.wezterm -ne (Join-Path $terminal "$($settings.release)\wezterm.lua")) { throw 'Invalid installed WezTerm location.' }
+    if ($settings.release -notmatch '^forge\.[A-Za-z0-9]+$') { throw 'Invalid installed release.' }
     $commands = @('forge-croft.cmd', 'forge-croft.ps1') | ForEach-Object { Join-Path $PSScriptRoot $_ }
     foreach ($file in $commands) {
         if ((Test-Path -LiteralPath $file) -and -not (Select-String -LiteralPath $file -Quiet -SimpleMatch 'Forge Croft installed launcher')) {
@@ -54,6 +47,7 @@ if ($remaining.Count -gt 0 -and $remaining[0] -eq 'uninstall') {
     }
     $files = @($commands) + @($settingsPath)
     $directories = @()
+    # Remove only terminal assets managed by a previous version of Forge Setup.
     $portable = Join-Path $root 'wezterm'
     $mesa = Join-Path $portable 'mesa'
     foreach ($base in @($root, $terminal, $PSScriptRoot, $portable, $mesa)) {
@@ -116,44 +110,6 @@ if ($doctor) {
     Write-Output 'Forge Croft Doctor (Windows + WSL)'
     Write-Output "[OK]   Windows launcher settings $settingsPath"
     $failed = $false
-    $hostFont = Join-Path (Split-Path -Parent $settings.wezterm) 'fonts\codicon.ttf'
-    if (-not (Test-Path -LiteralPath $settings.wezterm -PathType Leaf) -or
-        -not (Test-Path -LiteralPath $hostFont -PathType Leaf)) {
-        Write-Output "[FAIL] Windows WezTerm profile or font missing at $($settings.wezterm). Rerun Windows Setup."
-        $failed = $true
-    } else {
-        $wezterm = Find-WezTerm
-        if ($wezterm) {
-            $directory = Split-Path -Parent $wezterm
-            $badHost = $false
-            foreach ($name in 'OpenConsole.exe','conpty.dll') {
-                $component = Get-Item -LiteralPath (Join-Path $directory $name) -ErrorAction SilentlyContinue
-                if (-not $component -or $component.VersionInfo.ProductVersion -notmatch '^(\d+\.\d+\.\d+)' -or
-                    [version]$Matches[1] -lt [version]'1.22.250204002') { $badHost = $true }
-            }
-            if ($badHost -and (Test-Path -LiteralPath (Join-Path $directory 'forge-archive.sha256'))) {
-                Write-Output '[FAIL] Portable WezTerm needs a working ConPTY pair. Rerun Windows Setup.'
-                $failed = $true
-            } elseif ($badHost) {
-                Write-Output "[WARN] Legacy ConPTY can shift editor rows. Rerun Windows Setup: $wezterm"
-            } else {
-                Write-Output "[OK]   WezTerm $wezterm (ConPTY $($component.VersionInfo.ProductVersion))"
-            }
-            if (-not $failed) {
-                & $wezterm --config-file $settings.wezterm show-keys --lua | Out-Null
-                if ($LASTEXITCODE -eq 0) { Write-Output '[OK]   WezTerm accepted the Windows profile.' }
-                else {
-                    Write-Output '[FAIL] WezTerm could not load the Windows profile.'
-                    $failed = $true
-                }
-            }
-        } elseif (Test-Path -LiteralPath (Join-Path $settings.installPath 'wezterm\forge-archive.sha256')) {
-            Write-Output '[FAIL] Portable WezTerm missing. Rerun Windows Setup.'
-            $failed = $true
-        } else {
-            Write-Output '[WARN] WezTerm was not found. The current terminal can run Croft.'
-        }
-    }
     if (-not (Get-Command forge-croft.cmd -ErrorAction SilentlyContinue)) {
         Write-Output '[WARN] forge-croft.cmd is outside Windows PATH. The full launcher path still works.'
     }
@@ -200,7 +156,7 @@ $wslArgs = @('--distribution', $settings.distribution, '--cd', $project)
 if ($openShell) {
     $wezterm = Find-WezTerm
     if (-not $wezterm) { throw 'Install WezTerm to start a Forge shell.' }
-    & $wezterm --config-file $settings.wezterm start --always-new-process -- wsl.exe @wslArgs
+    & $wezterm start --always-new-process -- wsl.exe @wslArgs
     exit $LASTEXITCODE
 }
 $wslArgs += @('--exec', 'env')
@@ -212,7 +168,7 @@ if ($openWezTerm) {
     }
     $wslArgs += @('TERM_PROGRAM=WezTerm', 'TERM=xterm-256color', 'COLORTERM=truecolor',
                   'bash', $settings.launcher)
-    & $wezterm --config-file $settings.wezterm start --always-new-process -- wsl.exe @wslArgs @guestArgs
+    & $wezterm start --always-new-process -- wsl.exe @wslArgs @guestArgs
 } else {
     $wslArgs += @('bash', $settings.launcher)
     & wsl.exe @wslArgs @guestArgs

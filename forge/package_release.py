@@ -10,8 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILES = (
     "LICENSE", "install.sh", "rust-toolchain.toml",
     "forge/croft.sh", "forge/installed-launcher.sh", "forge/installer-doctor.sh",
-    "forge/windows-launch.ps1", "forge/wezterm.lua", "forge/wezterm-check.lua",
-    "forge/fonts", "forge/profile", "forge/demo/Cargo.toml", "forge/demo/Cargo.lock",
+    "forge/windows-launch.ps1", "forge/profile", "forge/demo/Cargo.toml", "forge/demo/Cargo.lock",
     "forge/demo/src/main.rs", "forge/demo/.vscode",
 )
 

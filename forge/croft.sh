@@ -5,12 +5,6 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 binary="${FORGE_CROFT_BINARY:-$root/.forge/bin/croft}"
 export PATH="$root/.forge/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
-if [[ ${1:-} == --update-wezterm ]]; then
-    [[ -n ${WSL_DISTRO_NAME:-} && $# == 1 ]] || { echo 'Run --update-wezterm from WSL.' >&2; exit 2; }
-    exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$root/install.ps1")" \
-        -WezTermOnly -InstallPath "$(wslpath -w "$root/.forge")"
-fi
-
 dev=0
 open_wezterm=0
 open_shell=0
@@ -78,27 +72,6 @@ if [[ ${1:-} == --doctor || ${1:-} == doctor ]]; then
     echo "Forge Croft checkout | binary $binary | data $data"
     failed=0
     "$binary" --check-forge-profile "$data/config/croft" "${2:-${FORGE_CROFT_DEMO_DIR:-$root/forge/demo}}" || failed=1
-    if [[ $(uname -s) == Darwin ]]; then
-        source "$root/forge/installer-doctor.sh"
-        if wezterm=$(find_wezterm); then check_mac_shadow "$wezterm" "$root/forge" || failed=1
-        else echo '[WARN] WezTerm missing. macOS window shadow could not be checked.'; fi
-    elif [[ -n ${WSL_DISTRO_NAME:-} ]]; then
-        source "$root/forge/installer-doctor.sh"
-        if [[ ${TERM_PROGRAM:-} == WezTerm && -n ${TERM_PROGRAM_VERSION:-} ]]; then
-            printf '       Current terminal: WezTerm %s\n' "$TERM_PROGRAM_VERSION"
-        fi
-        if wezterm=$(find_windows_wezterm "$root"); then
-            printf '       WezTerm for new Forge windows: %s\n' "$wezterm"
-            if "$wezterm" --version && "$wezterm" --config-file "$(wslpath -w "$root/forge/wezterm.lua")" show-keys --lua >/dev/null; then
-                echo '[OK]   WezTerm accepted the Forge profile.'
-            else
-                echo '[FAIL] Could not load the Forge profile in WezTerm.'
-                failed=1
-            fi
-        else
-            echo '[WARN] Windows WezTerm missing. Run bash forge/croft.sh --update-wezterm.'
-        fi
-    fi
     exit "$failed"
 fi
 

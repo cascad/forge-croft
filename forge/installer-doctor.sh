@@ -13,46 +13,29 @@ find_wezterm() {
     return 1
 }
 
-find_windows_wezterm() {
-    local app=$1 path
-    local portable="${FORGE_CROFT_DATA_DIR:-$app/.forge}/wezterm"
-    if [[ -f "$app/forge/windows-wezterm.path" ]]; then
-        IFS= read -r path < "$app/forge/windows-wezterm.path"
-        [[ -x $path ]] || return 1
-        printf '%s\n' "$path"
-    elif [[ -f "$portable/forge-archive.sha256" ]]; then
-        [[ -x "$portable/wezterm.exe" ]] || return 1
-        printf '%s\n' "$portable/wezterm.exe"
-    else
-        command -v wezterm.exe
-    fi
-}
-
-# Used by both the checkout and the installed launcher.
 launch_wezterm() {
-    local app=$1 wezterm profile="$1/forge/wezterm.lua"
+    local app=$1 wezterm
     shift
     local -a host=()
-    if [[ -n ${WSL_DISTRO_NAME:-} && $(uname -s) == Linux ]] && wezterm=$(find_windows_wezterm "$app"); then
-        profile=$(wslpath -w "$profile")
+    if [[ -n ${WSL_DISTRO_NAME:-} && $(uname -s) == Linux ]] && wezterm=$(command -v wezterm.exe); then
         host=(wsl.exe --distribution "$WSL_DISTRO_NAME")
     elif ! wezterm=$(find_wezterm); then
         echo 'Install WezTerm or launch without --wezterm.' >&2
         return 1
     fi
-    local -a start=("$wezterm" --config-file "$profile" start --always-new-process)
+    local -a start=("$wezterm" start --always-new-process)
     if [[ ${1:-} == --shell ]]; then
         # Start the user's normal shell. Croft can then come and go in the
         # same pane without changing the host process or its configuration.
         [[ $# -le 2 && ${2:-} != --* ]] || { echo 'Usage: --shell [DIRECTORY]' >&2; return 2; }
         local directory
         directory=$(cd -- "${2:-$PWD}" && pwd -P) || return
-        if ((${#host[@]})); then
+        if [[ -n ${host[0]:-} ]]; then
             exec "${start[@]}" -- "${host[@]}" --cd "$directory"
         fi
         exec "${start[@]}" --cwd "$directory"
     fi
-    if ((${#host[@]})); then host+=(--exec); fi
+    if [[ -n ${host[0]:-} ]]; then host+=(--exec); fi
     exec "${start[@]}" -- \
         "${host[@]+"${host[@]}"}" env TERM_PROGRAM=WezTerm TERM=xterm-256color COLORTERM=truecolor \
         FORGE_CROFT_DATA_DIR="${FORGE_CROFT_DATA_DIR:-$app/.forge}" \
@@ -61,21 +44,8 @@ launch_wezterm() {
         bash "$app/forge/croft.sh" "$@"
 }
 
-check_mac_shadow() {
-    local output
-    # Some WezTerm versions fall back to defaults after a Lua error and still
-    # exit successfully. Require the marker from the evaluated configuration.
-    if output=$("$1" --config-file "$2/wezterm-check.lua" show-keys --lua 2>&1 >/dev/null) &&
-        [[ $output == *FORGE_MACOS_SHADOW_DISABLED* ]]; then
-        printf '[OK]   macOS WezTerm window shadow disabled (TITLE|RESIZE|MACOS_FORCE_DISABLE_SHADOW)\n'
-    else
-        printf '[FAIL] macOS WezTerm shadow check failed for %s/wezterm.lua. Rerun Setup to restore the Forge profile.\n' "$2" >&2
-        return 1
-    fi
-}
-
 forge_doctor() {
-    local active="" release app binary version wezterm file tool failed=0
+    local active="" release app binary version file tool failed=0
     local PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
     printf 'Forge Croft Doctor (%s %s)\n' "$(uname -s)" "$(uname -m)"
     printf '       Installation %s\n' "$prefix"
@@ -112,7 +82,7 @@ forge_doctor() {
         failed=1
     fi
 
-    for file in "$app/forge/croft.sh" "$app/forge/wezterm.lua" "$app/forge/wezterm-check.lua" "$app/forge/fonts/codicon.ttf" "$app/forge/profile/config.json" "$app/forge/profile/keybindings.json"; do
+    for file in "$app/forge/croft.sh" "$app/forge/profile/config.json" "$app/forge/profile/keybindings.json"; do
         if [[ ! -f $file || ! -r $file ]]; then
             printf '[FAIL] Missing or unreadable %s. Rerun Setup.\n' "$file"
             failed=1
@@ -142,29 +112,6 @@ forge_doctor() {
     if [[ ${FORGE_CROFT_WINDOWS_HOST:-0} != 1 ]]; then
         if ! command -v forge-croft >/dev/null; then
             printf '[WARN] forge-croft is outside shell PATH. The full launcher path still works.\n'
-        fi
-        if wezterm=$(find_wezterm); then
-            if "$wezterm" --config-file "$app/forge/wezterm.lua" show-keys --lua >/dev/null; then
-                printf '[OK]   WezTerm accepted the installed profile.\n'
-                if [[ $(uname -s) == Darwin ]]; then
-                    check_mac_shadow "$wezterm" "$app/forge" || failed=1
-                fi
-            else
-                printf '[FAIL] WezTerm could not load the installed profile.\n'
-                failed=1
-            fi
-        elif [[ $(uname -s) == Darwin ]]; then
-            printf '[WARN] WezTerm missing. macOS window shadow could not be checked.\n'
-        elif [[ -n ${WSL_DISTRO_NAME:-} || -n ${WSL_INTEROP:-} || $(uname -r) == *[Mm]icrosoft* ]]; then
-            if wezterm=$(find_windows_wezterm "$app"); then
-                printf '[OK]   Windows WezTerm executable visible from WSL: %s\n' "$wezterm"
-            elif [[ -f "$app/forge/windows-wezterm.path" ]]; then
-                printf '[FAIL] Windows WezTerm is missing. Rerun Windows Setup.\n'
-                failed=1
-            fi
-            printf '[INFO] After Windows Setup, run forge-croft.cmd doctor . in PowerShell to check the Windows WezTerm profile.\n'
-        else
-            printf '[WARN] WezTerm was not found. The current terminal can run Croft.\n'
         fi
     fi
     if ((failed == 0)); then printf '[OK]   Core installation is ready.\n'; fi

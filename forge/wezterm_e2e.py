@@ -17,10 +17,6 @@ DISTRO = os.environ.get("WSL_DISTRO_NAME")
 SUFFIX = ".exe" if DISTRO else ""
 CLI = "wezterm" + SUFFIX
 SERVER = "wezterm-mux-server" + SUFFIX
-PORTABLE = ROOT / ".forge/wezterm"
-if DISTRO and (PORTABLE / "forge-archive.sha256").is_file():
-    CLI = str(PORTABLE / CLI)
-    SERVER = str(PORTABLE / SERVER)
 DEMO = """fn main() {
     let count = 1;
     let label = "demo";
@@ -41,6 +37,30 @@ def host_path(path: Path) -> str:
     if DISTRO:
         return subprocess.check_output(["wslpath", "-w", path], text=True).strip()
     return str(path)
+
+
+def check_optional_profile() -> None:
+    with tempfile.TemporaryDirectory(prefix="wezterm-profile-") as tmp:
+        home = Path(tmp)
+        config = home / "check.lua"
+        profile = json.dumps(host_path(ROOT / "forge/wezterm.lua"), ensure_ascii=False)
+        test = json.dumps(host_path(ROOT / "forge/wezterm-check.lua"), ensure_ascii=False)
+        test_home = json.dumps(host_path(home), ensure_ascii=False)
+        config.write_text(
+            'local wezterm = require("wezterm")\n'
+            f"local ok, err = pcall(function() dofile({test})({profile}, {test_home}) end)\n"
+            'package.loaded.wezterm = wezterm\n'
+            f"local config = dofile({profile})\n"
+            'local marker = ok and "FORGE_WEZTERM_PROFILE_OK" or ("FORGE_WEZTERM_PROFILE_ERROR " .. tostring(err))\n'
+            'table.insert(config.keys, {key = "F24", action = wezterm.action.SendString(marker)})\n'
+            "return config\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run([CLI, "--config-file", host_path(config), "show-keys", "--lua"],
+                                capture_output=True, timeout=10)
+        if result.returncode or b"FORGE_WEZTERM_PROFILE_OK" not in result.stdout:
+            details = [line for line in result.stdout.decode().splitlines() if "FORGE_WEZTERM_PROFILE_ERROR" in line]
+            raise RuntimeError(f"optional WezTerm profile check failed: {details or result.stderr.decode()[:1000]}")
 
 
 @contextmanager
@@ -258,6 +278,7 @@ def check_completion(cli, pane: str, home: Path, document: Path) -> int:
 
 
 def run(binary: Path, fake_tools) -> int:
+    check_optional_profile()
     with tempfile.TemporaryDirectory(prefix="grid-") as tmp:
         home = Path(tmp)
         project = home / home.name

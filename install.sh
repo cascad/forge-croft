@@ -9,7 +9,6 @@ binary=""
 source_dir=""
 yes=0
 check=0
-skip_wezterm=0
 uninstall=0
 
 usage() {
@@ -19,7 +18,6 @@ Usage: bash install.sh [OPTIONS]
   --check             Report requirements without installing
   --uninstall         Remove this installation, including settings, demo and state
   --yes               Run the install plan without prompting
-  --no-wezterm        Skip installing WezTerm on macOS
   --ref TAG           Install a specific forge-v* release (default: latest)
   --prefix DIR        Installation data (default: XDG_DATA_HOME/forge-croft)
   --command-dir DIR   Place the launcher here (default: ~/.local/bin)
@@ -37,7 +35,7 @@ while (($#)); do
         --check) check=1; shift ;;
         --uninstall) uninstall=1; shift ;;
         --install-deps) shift ;; # Compatibility with older setup commands.
-        --no-wezterm) skip_wezterm=1; shift ;;
+        --no-wezterm) shift ;; # Older setup commands remain valid.
         --ref|--prefix|--command-dir|--binary)
             [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1"
             case "$1" in
@@ -128,12 +126,6 @@ if ((uninstall)); then
     exit 0
 fi
 
-mac_wezterm_available() {
-    command -v wezterm >/dev/null 2>&1 ||
-        [[ -x /Applications/WezTerm.app/Contents/MacOS/wezterm ||
-           -x $HOME/Applications/WezTerm.app/Contents/MacOS/wezterm ]]
-}
-
 case "$(uname -m)" in
     x86_64|amd64) arch=x86_64 ;;
     aarch64|arm64) arch=aarch64 ;;
@@ -164,29 +156,12 @@ report() {
     printf '  Platform     %s %s\n  Binary       %s\n  Install      %s\n  Command      %s\n' \
         "$platform" "$(uname -m)" "$source_label" "$prefix" "$launcher"
     printf '  zoxide       Install with Forge Croft for project navigation\n'
-    if [[ $platform == Darwin ]]; then
-        if mac_wezterm_available; then
-            printf '  WezTerm      Reuse the installed application\n'
-        elif ((skip_wezterm)); then
-            printf '  WezTerm      Installation skipped\n'
-        else
-            printf '  WezTerm      Install with Homebrew\n'
-            if ! command -v brew >/dev/null 2>&1; then
-                printf '  Missing      Homebrew for WezTerm (or use --no-wezterm)\n'
-            fi
-        fi
-    elif ! command -v wezterm >/dev/null 2>&1; then
-        printf '  WezTerm      Optional, needed for --wezterm\n'
-    fi
 }
 
 if [[ -t 1 ]]; then printf '\n\033[1;36m  FORGE CROFT\033[0m  /  Setup\n\n'
 else printf '\n  FORGE CROFT  /  Setup\n\n'; fi
 report
 if ((check)); then
-    if [[ $platform == Darwin ]] && ((!skip_wezterm)) && ! mac_wezterm_available; then
-        command -v brew >/dev/null 2>&1 || exit 1
-    fi
     exit 0
 fi
 if ((!yes)); then
@@ -200,11 +175,6 @@ if ((!yes)); then
         *) die "Unknown selection: $answer" ;;
     esac
 fi
-if [[ $platform == Darwin ]] && ((!skip_wezterm)) && ! mac_wezterm_available; then
-    command -v brew >/dev/null 2>&1 ||
-        die "Install Homebrew to install WezTerm, or rerun with --no-wezterm."
-fi
-
 mkdir -p "$prefix" "$command_dir"
 prefix=$(cd "$prefix" && pwd -P)
 command_dir=$(cd "$command_dir" && pwd -P)
@@ -276,12 +246,6 @@ if [[ -z $tools_dir ]]; then
     bash "$source_dir/forge/fetch-zoxide.sh" "$target" "$tools_dir"
 fi
 
-if [[ $platform == Darwin ]] && ((!skip_wezterm)) && ! mac_wezterm_available; then
-    step "Installing WezTerm with Homebrew"
-    brew install --cask wezterm || die "WezTerm installation failed."
-    mac_wezterm_available || die "WezTerm was installed but its executable could not be found."
-fi
-
 step "Installing $version"
 app="$staging/app"
 mkdir -p "$app/.forge/bin" "$app/forge" "$app/demo/src"
@@ -289,19 +253,14 @@ install -m 755 "$binary" "$app/.forge/bin/croft"
 install -m 755 "$tools_dir/zoxide" "$app/.forge/bin/zoxide"
 install -m 644 "$tools_dir/LICENSE-zoxide" "$app/.forge/LICENSE-zoxide"
 "$app/.forge/bin/zoxide" --version || die "Cannot run the bundled zoxide for $target."
-cp "$source_dir/forge/croft.sh" "$source_dir/forge/wezterm.lua" "$source_dir/forge/wezterm-check.lua" "$source_dir/forge/windows-launch.ps1" "$app/forge/"
-cp -R "$source_dir/forge/fonts" "$source_dir/forge/profile" "$app/forge/"
+cp "$source_dir/forge/croft.sh" "$source_dir/forge/windows-launch.ps1" "$app/forge/"
+cp -R "$source_dir/forge/profile" "$app/forge/"
 cp "$source_dir/forge/demo/Cargo.toml" "$source_dir/forge/demo/Cargo.lock" "$source_dir/rust-toolchain.toml" "$app/demo/"
 cp "$source_dir/forge/demo/src/main.rs" "$app/demo/src/"
 cp -R "$source_dir/forge/demo/.vscode" "$app/demo/"
 profile_check=$("$binary" --check-forge-profile "$app/forge/profile" "$staging") ||
     die "The binary could not validate the bundled Forge profile."
 [[ $profile_check == *'[OK]   vim_mode = true'* ]] || die "Rebuild Croft from the same checkout: this binary does not verify Vim mode."
-if [[ $platform == Darwin ]] && mac_wezterm_available; then
-    source "$source_dir/forge/installer-doctor.sh"
-    check_mac_shadow "$(find_wezterm)" "$app/forge"
-fi
-
 release="forge.${staging##*.}"
 if [[ -f $prefix/current ]]; then
     IFS= read -r previous < "$prefix/current"
@@ -340,9 +299,6 @@ mv -f "$staging/current" "$prefix/current"
 step "Ready | $version"
 printf '  Demo         %q --demo\n  Current dir  %q .\n  Doctor       %q doctor\n' "$launcher" "$launcher" "$launcher"
 printf '  Uninstall    %q uninstall\n' "$launcher"
-if [[ $platform == Darwin ]] && mac_wezterm_available; then
-    printf '  WezTerm      %q --wezterm --demo\n' "$launcher"
-fi
 case ":$PATH:" in
     *":$command_dir:"*) ;;
     *) printf '  Shell PATH   export PATH=%q:"$PATH"\n' "$command_dir" ;;

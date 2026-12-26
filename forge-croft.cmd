@@ -10,7 +10,7 @@ for %%F in (--dev --shell --wezterm) do if /i "%~1"=="%%F" (
   )
   goto done
 )
-for %%F in (--build --smoke --doctor --update-wezterm) do if /i "%~1"=="%%F" (
+for %%F in (--build --smoke --doctor) do if /i "%~1"=="%%F" (
   wsl.exe --distribution Ubuntu --cd "%~dp0." --exec bash forge/croft.sh %%F
   goto done
 )
@@ -28,42 +28,35 @@ exit /b %errorlevel%
 
 :menu
 echo.
-echo    FORGE CROFT    /    Ubuntu + WezTerm
+echo    FORGE CROFT    /    Ubuntu / WSL
 echo.
 echo    1   Open WSL shell in this checkout
 echo    2   Open Croft demo
 echo    3   Open this repository in Croft
 echo.
 echo    4   Rebuild Croft
-echo    5   Update portable WezTerm
-echo    6   Run doctor
-echo    7   Run smoke tests
+echo    5   Run doctor
+echo    6   Run smoke tests
 echo    0   Exit
 echo.
-choice /c 12345670 /n /m "   Select [1-7, 0] "
+choice /c 1234560 /n /m "   Select [1-6, 0] "
 set "item=%errorlevel%"
-if %item% geq 8 exit /b 0
+if %item% geq 7 exit /b 0
 if %item% leq 0 exit /b 0
 if %item% leq 3 (
-  if not exist "%~dp0.forge\wezterm\forge-archive.sha256" (
-    echo Installing portable WezTerm in .forge ...
-    call :run --update-wezterm
-    if errorlevel 1 goto failed
-  )
   if not "%item%"=="1" if not exist "%~dp0.forge\bin\croft" (
     call :run --build
     if errorlevel 1 goto failed
   )
-  if "%item%"=="1" call :run --shell
-  if "%item%"=="2" call :run --wezterm
-  if "%item%"=="3" call :run --wezterm .
+  if "%item%"=="1" wsl.exe --distribution Ubuntu --cd "%~dp0."
+  if "%item%"=="2" call :run
+  if "%item%"=="3" call :run .
   if errorlevel 1 goto failed
   exit /b 0
 )
 if "%item%"=="4" call :run --build
-if "%item%"=="5" call :run --update-wezterm
-if "%item%"=="6" call :run --doctor
-if "%item%"=="7" call :run --smoke
+if "%item%"=="5" call :run --doctor
+if "%item%"=="6" call :run --smoke
 goto menu
 
 :run

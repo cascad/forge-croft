@@ -1042,9 +1042,9 @@ while header := stdin.readline():
     return bin_dir
 
 
-def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
-    # Simulate Darwin on WSL/Linux. The package manager creates only a stub
-    # executable in this test's home, and the launcher records its arguments.
+def check_macos_install(parent: Path, binary: Path) -> None:
+    # Simulate Darwin with no terminal in PATH. An optional terminal only
+    # becomes visible after both checkout installation and doctor passed.
     tools = parent / "mac-tools"
     tools.mkdir()
     home = parent / "Mac Home"
@@ -1056,56 +1056,42 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
             raise RuntimeError(f"installation test needs {name}")
         (tools / name).symlink_to(command)
     (tools / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin;; *) echo arm64;; esac\n')
-    (tools / "brew").write_text(
-        '#!/bin/sh\n'
-        'test "$*" = "install --cask wezterm" || exit 2\n'
-        'printf "%s\\n" "$*" >> "$HOME/brew.log"\n'
-        'dir="$HOME/Applications/WezTerm.app/Contents/MacOS"\n'
-        'mkdir -p "$dir" && install -m 755 "$FORGE_FAKE_WEZTERM" "$dir/wezterm"\n'
-    )
-    fake = parent / "wezterm-stub"
-    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/wezterm.log"\n'
-                    'case "$2" in */wezterm-check.lua) test -f "$HOME/bad-shadow" || echo FORGE_MACOS_SHADOW_DISABLED >&2;; esac\n')
-    for name in ("uname", "brew"):
-        (tools / name).chmod(0o755)
+    (tools / "uname").chmod(0o755)
     prefix = parent / "Mac Data"
     command_dir = parent / "Mac Bin"
+    personal = home / ".wezterm.lua"
+    personal.write_text("-- user configuration\n")
     env = {**os.environ, "HOME": str(home), "CARGO_HOME": str(home / ".cargo"),
-           "PATH": str(tools), "FORGE_FAKE_WEZTERM": str(fake)}
+           "PATH": str(tools), "WEZTERM_CONFIG_FILE": str(personal)}
+    env.pop("WSL_DISTRO_NAME", None)
     setup = [shutil.which("bash"), str(ROOT / "install.sh"), "--binary", str(binary),
              "--prefix", str(prefix), "--command-dir", str(command_dir)]
-    brew_log = home / "brew.log"
     subprocess.run([*setup, "--check"], env=env, check=True, capture_output=True)
-    if brew_log.exists() or prefix.exists():
+    if prefix.exists():
         raise RuntimeError("macOS check performed an installation")
-    subprocess.run([*setup, "--yes", "--no-wezterm"], env=env, check=True, capture_output=True)
-    if brew_log.exists():
-        raise RuntimeError("--no-wezterm invoked Homebrew")
-    for _ in range(2):
-        subprocess.run([*setup, "--yes"], env=env, check=True, capture_output=True)
-    if brew_log.read_text().splitlines() != ["install --cask wezterm"]:
-        raise RuntimeError("macOS setup should install WezTerm once and reuse it on reinstall")
+    subprocess.run([*setup, "--yes"], env=env, check=True, capture_output=True)
+    launcher = command_dir / "forge-croft"
+    subprocess.run([launcher, "doctor", str(home)], env=env, check=True, capture_output=True)
     shell_command = command_dir / "zoxide"
     if subprocess.check_output([shell_command, "--version"], env=env, text=True).strip() != "zoxide (installation test)":
         raise RuntimeError("setup did not expose the bundled zoxide to the shell")
-    profile = prefix / "releases" / (prefix / "current").read_text().strip() / "forge/wezterm.lua"
-    subprocess.run([command_dir / "forge-croft", "--wezterm", "--demo"],
-                   env=env, check=True, capture_output=True)
+    assets = prefix / "releases" / (prefix / "current").read_text().strip() / "forge"
+    if (assets / "wezterm.lua").exists() or personal.read_text() != "-- user configuration\n":
+        raise RuntimeError("macOS setup installed or changed a terminal profile")
+    fake = home / "Applications/WezTerm.app/Contents/MacOS/wezterm"
+    fake.parent.mkdir(parents=True)
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$WEZTERM_CONFIG_FILE" "$@" > "$HOME/wezterm.log"\n')
+    fake.chmod(0o755)
+    subprocess.run([launcher, "--wezterm", "--demo"], env=env, check=True, capture_output=True)
     args = (home / "wezterm.log").read_text().splitlines()
-    if args[:2] != ["--config-file", str(profile)] or "MACOS_FORCE_DISABLE_SHADOW" not in profile.read_text():
-        raise RuntimeError("macOS launch must use the installed profile with the shadow flag")
-    subprocess.run([command_dir / "forge-croft", "--shell", str(home)],
-                   env=env, check=True, capture_output=True)
+    if args[:4] != [str(personal), "start", "--always-new-process", "--"] or "--config-file" in args:
+        raise RuntimeError("macOS launch must keep the user's terminal configuration")
+    subprocess.run([launcher, "--shell", str(home)], env=env, check=True, capture_output=True)
     if (home / "wezterm.log").read_text().splitlines() != [
-        "--config-file", str(profile), "start", "--always-new-process", "--cwd", str(home)
+        str(personal), "start", "--always-new-process", "--cwd", str(home)
     ]:
-        raise RuntimeError("installed --shell should open the configured terminal in the requested directory")
+        raise RuntimeError("installed --shell should open the user's terminal in the requested directory")
 
-    (home / "bad-shadow").touch()
-    result = subprocess.run([*setup, "--yes"], env=env, capture_output=True, text=True)
-    if result.returncode == 0 or "shadow check failed" not in result.stderr:
-        raise RuntimeError("macOS setup accepted WezTerm without the required shadow setting")
-    (home / "bad-shadow").unlink()
     probe = parent / "clipboard-probe"
     probe.write_text('#!/bin/sh\nprintf "%s\\n" "${CROFT_CLIPBOARD:-native}" > "$HOME/clipboard-mode"\n')
     probe.chmod(0o755)
@@ -1116,7 +1102,7 @@ def check_macos_wezterm_install(parent: Path, binary: Path) -> None:
     for platform, expected in (("Darwin", "native"), ("Linux", "osc52")):
         master, slave = os.openpty()
         try:
-            subprocess.run([shutil.which("bash"), str(profile.with_name("croft.sh")), str(home)],
+            subprocess.run([shutil.which("bash"), str(assets / "croft.sh"), str(home)],
                            env={**launch_env, "FORGE_FAKE_OS": platform},
                            stdout=slave, stderr=subprocess.PIPE, check=True, timeout=5)
         finally:
@@ -1162,36 +1148,30 @@ def check_dev_launch(parent: Path) -> None:
     # checkout launcher. Use a distro name and project path that need quoting.
     host = cargo.parent / "wezterm.exe"
     host.write_text('#!/bin/sh\nset -eu\nprintf "%s\\n" "$@" > "$HOST_ARGS"\n'
-                    'if [ "$9" = --cd ]; then exit 0; fi\n'
-                    'shift 9\nexec "$@"\n')
+                    'if [ "$7" = --cd ]; then exit 0; fi\n'
+                    'shift 7\nexec "$@"\n')
     host.chmod(0o755)
-    for tool, body in (("uname", "echo Linux"), ("wslpath", 'test "$1" = -w && printf "win:%s\\n" "$2"')):
-        stub = cargo.parent / tool
-        stub.write_text(f"#!/bin/sh\n{body}\n")
-        stub.chmod(0o755)
+    uname = cargo.parent / "uname"
+    uname.write_text("#!/bin/sh\necho Linux\n")
+    uname.chmod(0o755)
     host_args = parent / "wezterm-args"
     wsl_env = {**env, "WSL_DISTRO_NAME": "Forge Test", "HOST_ARGS": str(host_args)}
     for flags in (["--dev", "--wezterm"], ["--wezterm"]):
         subprocess.run(["bash", ROOT / "forge/croft.sh", *flags, project.name],
                        env=wsl_env, cwd=parent, check=True, capture_output=True, timeout=10)
         args = host_args.read_text().splitlines()
-        if args[:10] != ["--config-file", f"win:{ROOT}/forge/wezterm.lua", "start", "--always-new-process",
-                         "--", "wsl.exe", "--distribution", "Forge Test", "--exec", "env"]:
-            raise RuntimeError("WSL must open the Forge profile on Windows and reuse the current distro")
+        if args[:8] != ["start", "--always-new-process", "--", "wsl.exe",
+                        "--distribution", "Forge Test", "--exec", "env"]:
+            raise RuntimeError("WSL must reuse the user's WezTerm configuration and the current distro")
         if "TERM_PROGRAM=WezTerm" not in args or log.read_text().strip() != str(project.resolve()):
             raise RuntimeError("the WSL guest must enable Forge shortcuts and open the requested project")
         log.unlink()
-    portable = Path(env["FORGE_CROFT_DATA_DIR"]) / "wezterm"
-    portable.mkdir(parents=True)
-    (portable / "forge-archive.sha256").touch()
-    shutil.copy2(host, portable / host.name)
-    host.unlink()  # The shell must use the portable build without a WezTerm on PATH.
     for args, cwd in (([], project), ([project.name], parent)):
         subprocess.run(["bash", ROOT / "forge/croft.sh", "--shell", *args],
                        env={**wsl_env, "FORGE_CROFT_BINARY": str(parent / "unbuilt")},
                        cwd=cwd, check=True, capture_output=True, timeout=10)
         if host_args.read_text().splitlines() != [
-            "--config-file", f"win:{ROOT}/forge/wezterm.lua", "start", "--always-new-process",
+            "start", "--always-new-process",
             "--", "wsl.exe", "--distribution", "Forge Test", "--cd", str(project.resolve())
         ] or log.exists():
             raise RuntimeError("--shell should launch a regular WSL shell without starting Croft")
@@ -1220,7 +1200,7 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         binary = install_test_binaries(parent / "compiled tools", binary)
         check_dev_launch(parent)
         if sys.platform == "linux":
-            check_macos_wezterm_install(parent, binary)
+            check_macos_install(parent, binary)
         prefix = parent / "Forge Data"
         command_dir = parent / "command bin"
         installer = ["bash", str(ROOT / "install.sh"), "--prefix", str(prefix),
@@ -1252,25 +1232,9 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
 
         doctor(0, "[OK]   Core installation is ready.")
         current = prefix / "current"
-        if sys.platform == "linux":
-            # A direct guest launch must distinguish a Windows executable on
-            # PATH from a native WezTerm and from a validated Windows profile.
-            guest_path = parent / "WSL tools"
-            guest_path.mkdir()
-            for tool in ("bash", "uname"):
-                (guest_path / tool).symlink_to(shutil.which(tool))
-            env = {**os.environ, "PATH": str(guest_path), "CARGO_HOME": str(parent / "empty-cargo"),
-                   "WSL_DISTRO_NAME": "Ubuntu"}
-            env.pop("FORGE_CROFT_WINDOWS_HOST", None)
-            for visible in (False, True):
-                if visible:
-                    (guest_path / "wezterm.exe").symlink_to(shutil.which("false"))
-                output = subprocess.check_output([launcher, "doctor", "."], env=env, text=True)
-                if ("forge-croft.cmd doctor . in PowerShell" not in output
-                        or "WezTerm was not found" in output
-                        or ("Windows WezTerm executable visible from WSL" in output) != visible
-                        or "zoxide (installation test)" not in output):
-                    raise RuntimeError(output)
+        assets = prefix / "releases" / current.read_text().strip() / "forge"
+        if (assets / "wezterm.lua").exists() or (assets / "fonts").exists():
+            raise RuntimeError("the Croft installation must leave terminal configuration to the user")
         release = current.read_text()
         config_file = prefix / "config/croft/config.json"
         settings = json.loads(config_file.read_text())
@@ -1295,16 +1259,6 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         local.write_text('{"vim_command_keys":{"о":"k"}}')
         doctor(0, "[WARN] Vim command о maps to")
         local.unlink()
-        if sys.platform == "darwin" and (shutil.which("wezterm") or any(
-            (base / "WezTerm.app/Contents/MacOS/wezterm").is_file()
-            for base in (Path("/Applications"), Path.home() / "Applications")
-        )):
-            profile = prefix / "releases" / release.strip() / "forge/wezterm.lua"
-            original = profile.read_bytes()
-            profile.write_bytes(original.replace(b"MACOS_FORCE_DISABLE_SHADOW", b"MACOS_FORCE_ENABLE_SHADOW"))
-            doctor(1, "shadow check failed")
-            profile.write_bytes(original)
-            doctor(0, "macOS WezTerm window shadow disabled")
         config_file.write_text("{bad configuration\n")
         doctor(1, "[FAIL] Preferences")
         settings["auto_save"] = False
@@ -1336,8 +1290,11 @@ def check_installation(binary: Path, *, with_terminal: bool) -> None:
         subprocess.run([sys.executable, ROOT / "forge/package_release.py", target, binary, assets], check=True)
         archive = assets / f"forge-croft-{target}.tar.gz"
         with tarfile.open(archive) as package:
-            if "croft" not in package.getnames() or "src" in package.getnames() or "Cargo.toml" in package.getnames():
+            contents = set(package.getnames())
+            if "croft" not in contents or contents.intersection(("src", "Cargo.toml")):
                 raise RuntimeError("release package must contain a prebuilt executable and runtime assets")
+            if contents.intersection(("forge/wezterm.lua", "forge/wezterm-check.lua", "forge/fonts")):
+                raise RuntimeError("the optional terminal profile belongs to the checkout")
         mock_bin = parent / "download-tools"
         mock_bin.mkdir()
         downloader = mock_bin / "curl"
@@ -1479,21 +1436,17 @@ def main() -> int:
     binary = options.binary.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"executable not found: {binary}. Build Forge Croft first")
-    if not options.install_only:
+    if options.wezterm_only:
         import wezterm_e2e
-        if wezterm_e2e.available():
-            try:
-                steps = wezterm_e2e.run(binary, fake_tools)
-            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-                print(f"FAIL WezTerm visual regression. {error}", file=sys.stderr)
-                return 1
-            print(f"OK   WezTerm editor grid, Vim edits and completion navigation ({steps} steps)", flush=True)
-            if options.wezterm_only:
-                return 0
-        elif options.wezterm_only:
-            parser.error("WezTerm CLI and wezterm-mux-server are required")
-        else:
-            print("SKIP WezTerm editor grid (WezTerm CLI or mux server missing)", flush=True)
+        if not wezterm_e2e.available():
+            parser.error("WezTerm CLI and wezterm-mux-server are required on PATH")
+        try:
+            steps = wezterm_e2e.run(binary, fake_tools)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            print(f"FAIL WezTerm visual regression. {error}", file=sys.stderr)
+            return 1
+        print(f"OK   Optional WezTerm profile, editor grid, Vim edits and completion ({steps} steps)", flush=True)
+        return 0
     if not options.install_only and not shutil.which("tmux"):
         parser.error("tmux is required (sudo apt install tmux in Ubuntu)")
 
